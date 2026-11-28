@@ -220,6 +220,17 @@ func DialRFC6455WebSocket(
 	}
 	reqBuf.WriteString("\r\n")
 
+	// Cancel the raw socket upgrade read immediately if ctx (e.g. account permit / revocation) cancels!
+	upgradeDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-upgradeDone:
+		}
+	}()
+	defer close(upgradeDone)
+
 	if _, err := io.WriteString(conn, reqBuf.String()); err != nil {
 		_ = conn.Close()
 		return nil, nil, nil, err
@@ -229,6 +240,10 @@ func DialRFC6455WebSocket(
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, nil, err
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, nil, nil, ctx.Err()
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = conn.Close()

@@ -314,6 +314,9 @@ func runHeartbeatLoop(
 		}
 		if res, err := client.HeartbeatFull(ctx, report); err == nil {
 			_ = srv.Gate().UpdateSnapshot(res.RevocationSnapshot)
+			if res.GrantLimits != nil {
+				srv.Gate().ReplaceGrantLimits(res.GrantLimits)
+			}
 			if len(res.ProbeTargets) > 0 {
 				prober.UpdateTargets(res.ProbeTargets)
 			}

@@ -37,6 +37,7 @@ type berthV2Deps struct {
 	paymentConfigService     *service.PaymentConfigService
 	stewardStore             *service.StewardStore
 	billingService           *service.BillingService
+	concurrencyService       *service.ConcurrencyService
 	concurrencyCache         service.EdgeAccountPermitCache
 	cnProviderHandler        *admin.CNProviderHandler
 	handlers                 *handler.Handlers
@@ -64,6 +65,9 @@ func validateBerthV2Deps(deps berthV2Deps) error {
 	}
 	if deps.stewardStore == nil {
 		missing = append(missing, "stewardStore")
+	}
+	if deps.concurrencyService == nil {
+		missing = append(missing, "concurrencyService")
 	}
 	if deps.concurrencyCache == nil {
 		missing = append(missing, "concurrencyCache")
@@ -106,7 +110,24 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 	refreshWAL := service.NewBerthOAuthRefreshWAL(walStore, cageService)
 	deps.oAuthRefreshAPI.SetRefreshWAL(refreshWAL)
 
-	// Track B: Adaptive Concurrency Advisor + CNProvider Steward RBAC.
+	// Track B: Adaptive Concurrency Advisor + CNProvider Steward RBAC + universal gateway cap validator.
+	deps.concurrencyService.SetAccountCapValidator(func(ctx context.Context, accountID int64) (int, bool, error) {
+		var status string
+		var schedulable bool
+		var concurrency int
+		err := deps.db.QueryRowContext(
+			ctx,
+			`SELECT status, schedulable, concurrency FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+			accountID,
+		).Scan(&status, &schedulable, &concurrency)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		return concurrency, status == service.StatusActive && schedulable, nil
+	})
 	concurrencyAdvisor := service.NewBerthConcurrencyAdvisor(deps.db)
 	managedAdmin, ok := deps.adminService.(interface {
 		SetConcurrencyAdvisor(*service.BerthConcurrencyAdvisor)

@@ -16,7 +16,7 @@ func TestWireBerthV2_FailsClosedOnMissingDependencies(t *testing.T) {
 		}
 		t.Fatal("expected wireBerthV2 to fail when required dependencies are nil")
 	}
-	for _, want := range []string{"db", "adminService", "oAuthRefreshAPI", "marketplace", "paymentService", "stewardStore", "concurrencyCache", "handlers"} {
+	for _, want := range []string{"db", "adminService", "oAuthRefreshAPI", "marketplace", "paymentService", "stewardStore", "concurrencyCache", "concurrencyService", "handlers"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("expected error to mention missing %q, got: %v", want, err)
 		}

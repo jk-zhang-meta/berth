@@ -387,6 +387,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		paymentConfigService:     paymentConfigService,
 		stewardStore:             stewardStore,
 		billingService:           billingService,
+		concurrencyService:       concurrencyService,
 		concurrencyCache:         concurrencyCache.(service.EdgeAccountPermitCache),
 		cnProviderHandler:        cnProviderHandler,
 		handlers:                 handlers,

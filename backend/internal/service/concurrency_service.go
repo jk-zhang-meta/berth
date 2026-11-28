@@ -242,10 +242,15 @@ const (
 	apiKeySlotTrackTimeout          = 2 * time.Second
 )
 
+// AccountCapValidator returns the authoritative live (maxConcurrency, active) from SQL
+// to close selection->Redis TOCTOU races across ALL Central gateway acquisition paths.
+type AccountCapValidator func(ctx context.Context, accountID int64) (maxConcurrency int, active bool, err error)
+
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
-	cache    ConcurrencyCache
-	rpmCache RPMCache
+	cache               ConcurrencyCache
+	rpmCache            RPMCache
+	accountCapValidator AccountCapValidator
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
@@ -274,6 +279,15 @@ func NewConcurrencyService(cache ConcurrencyCache) *ConcurrencyService {
 func (s *ConcurrencyService) SetRPMCache(cache RPMCache) {
 	if s != nil {
 		s.rpmCache = cache
+	}
+}
+
+// SetAccountCapValidator installs an authoritative post-acquire SQL cap validator
+// so a Web-side account concurrency shrink or disable acknowledged between selection
+// and Redis slot acquisition cannot admit over-cap work on any gateway path.
+func (s *ConcurrencyService) SetAccountCapValidator(fn AccountCapValidator) {
+	if s != nil {
+		s.accountCapValidator = fn
 	}
 }
 
@@ -395,15 +409,33 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 	}
 
 	if acquired {
-		return &AcquireResult{
-			Acquired: true,
-			ReleaseFunc: func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
+		releaseFn := func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
+				logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
+			}
+		}
+		if s.accountCapValidator != nil {
+			freshCap, active, vErr := s.accountCapValidator(ctx, accountID)
+			if vErr != nil || !active {
+				releaseFn()
+				return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+			}
+			if freshCap <= 0 {
+				freshCap = 1
+			}
+			if freshCap < maxConcurrency {
+				cur, cErr := s.cache.GetAccountConcurrency(ctx, accountID)
+				if cErr != nil || cur > freshCap {
+					releaseFn()
+					return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
 				}
-			},
+			}
+		}
+		return &AcquireResult{
+			Acquired:    true,
+			ReleaseFunc: releaseFn,
 		}, nil
 	}
 

@@ -425,7 +425,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	require.NoError(t, err)
 	go func() { _ = relaySrv.Serve(ctx, relayLn) }()
 
-	// Push fresh signed RevocationSnapshot from Central heartbeat to Relay + both Landings!
+	// Push fresh signed RevocationSnapshot + active grant limits from Central heartbeat to Relay + both Landings!
 	syncSnapshots := func() {
 		for _, pair := range []struct {
 			c *edge.CentralClient
@@ -435,9 +435,12 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 			{directCentralClient, landDirectSrv},
 			{revCentralClient, landRevSrv},
 		} {
-			snap, hbErr := pair.c.Heartbeat(ctx, "active")
+			hbRes, hbErr := pair.c.HeartbeatFull(ctx, edge.HeartbeatReport{Status: "active"})
 			require.NoError(t, hbErr)
-			require.NoError(t, pair.s.Gate().UpdateSnapshot(snap))
+			require.NoError(t, pair.s.Gate().UpdateSnapshot(hbRes.RevocationSnapshot))
+			if hbRes.GrantLimits != nil {
+				pair.s.Gate().ReplaceGrantLimits(hbRes.GrantLimits)
+			}
 		}
 	}
 	syncSnapshots()
@@ -458,6 +461,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		NodeID: landDirectNode.ID, GranteeUserID: 42, MaxBytes: 500, MaxAccounts: 1,
 	})
 	require.NoError(t, err)
+	syncSnapshots()
 
 	// Mint leases!
 	leaseDirect, err := leaseSvc.MintLease(ctx, service.MintLeaseInput{

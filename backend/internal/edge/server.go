@@ -172,9 +172,10 @@ type HeartbeatReport struct {
 	LiveReverseTunnels []int64            `json:"live_reverse_tunnels"`
 }
 
-// HeartbeatResult carries the fresh revocation snapshot, live node roles, probe targets, and optional staged release.
+// HeartbeatResult carries the fresh revocation snapshot, live node roles, grant limits, probe targets, and optional staged release.
 type HeartbeatResult struct {
 	RevocationSnapshot *edgeproto.RevocationSnapshot
+	GrantLimits        map[int64]GrantLimits
 	NodeRoles          []string
 	EdgeRelease        *EdgeReleaseInfo
 	ProbeTargets       []ProbeTarget
@@ -189,7 +190,7 @@ func (c *CentralClient) Heartbeat(ctx context.Context, status string) (*edgeprot
 	return res.RevocationSnapshot, nil
 }
 
-// HeartbeatFull reports node health + running binary metadata and returns snapshot, live roles, and staged release.
+// HeartbeatFull reports node health + running binary metadata and returns snapshot, live roles, grant limits, and staged release.
 func (c *CentralClient) HeartbeatFull(ctx context.Context, report HeartbeatReport) (*HeartbeatResult, error) {
 	code, raw, err := c.doSignedJSON(ctx, http.MethodPost, "/api/v1/internal/edge/heartbeat", report)
 	if err != nil {
@@ -204,8 +205,13 @@ func (c *CentralClient) HeartbeatFull(ctx context.Context, report HeartbeatRepor
 				Roles []string `json:"roles"`
 			} `json:"node"`
 			RevocationSnapshot *edgeproto.RevocationSnapshot `json:"revocation_snapshot"`
-			EdgeRelease        *EdgeReleaseInfo              `json:"edge_release"`
-			ProbeTargets       []ProbeTarget                 `json:"probe_targets"`
+			GrantLimits        []struct {
+				GrantID        int64 `json:"grant_id"`
+				MaxConcurrency int   `json:"max_concurrency"`
+				MaxRPM         int   `json:"max_rpm"`
+			} `json:"grant_limits"`
+			EdgeRelease  *EdgeReleaseInfo `json:"edge_release"`
+			ProbeTargets []ProbeTarget    `json:"probe_targets"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -218,6 +224,17 @@ func (c *CentralClient) HeartbeatFull(ctx context.Context, report HeartbeatRepor
 		RevocationSnapshot: env.Data.RevocationSnapshot,
 		EdgeRelease:        env.Data.EdgeRelease,
 		ProbeTargets:       env.Data.ProbeTargets,
+	}
+	if env.Data.GrantLimits != nil {
+		res.GrantLimits = make(map[int64]GrantLimits, len(env.Data.GrantLimits))
+		for _, v := range env.Data.GrantLimits {
+			if v.GrantID > 0 {
+				res.GrantLimits[v.GrantID] = GrantLimits{
+					MaxConcurrency: v.MaxConcurrency,
+					MaxRPM:         v.MaxRPM,
+				}
+			}
+		}
 	}
 	if env.Data.Node != nil && len(env.Data.Node.Roles) > 0 {
 		res.NodeRoles = append([]string(nil), env.Data.Node.Roles...)
@@ -1698,7 +1715,9 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 	isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 	buf := make([]byte, min(s.cfg.PreDebitChunkSize, 32*1024))
 	for {
-		if err := admitted.Context().Err(); err != nil {
+		if err := permitCtx.Err(); err != nil {
+			_ = upResp.Body.Close()
+			releasePermit()
 			if isSSE {
 				_, _ = io.WriteString(w, "event: error\ndata: {\"code\":\"cage_rebind_required\",\"reason\":\"stream_revoked\"}\n\n")
 				if flusher != nil {
@@ -1713,7 +1732,13 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 				ttftMs = time.Since(startTime).Milliseconds()
 			}
 			// Pre-debit up to n bytes BEFORE forwarding to stop at the exact last admitted byte!
-			allowed, _, derr := admitted.PreDebitUpTo(admitted.Context(), int64(n))
+			allowed, _, derr := admitted.PreDebitUpTo(permitCtx, int64(n))
+			exhausted := derr != nil || allowed < int64(n)
+			if exhausted {
+				// Release upstream body & account permit BEFORE flushing the final prefix/error to a potentially slow client!
+				_ = upResp.Body.Close()
+				releasePermit()
+			}
 			if allowed > 0 {
 				if _, werr := w.Write(buf[:allowed]); werr != nil {
 					break
@@ -1723,7 +1748,7 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 					flusher.Flush()
 				}
 			}
-			if derr != nil || allowed < int64(n) {
+			if exhausted {
 				// Exact byte-cap cutoff reached — fail closed immediately!
 				if isSSE {
 					_, _ = io.WriteString(w, "event: error\ndata: {\"code\":\"landing_grant_exhausted\"}\n\n")
@@ -1738,6 +1763,8 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 			break
 		}
 	}
+	_ = upResp.Body.Close()
+	releasePermit()
 
 	// DURABLY PERSIST TERMINAL RECEIPT TO OUTBOX WAL BEFORE COMPLETING (Codex Blocker #1.1).
 	s.recordReceipt(claims, ingressBytes, egressBytes, upResp.StatusCode, ttftMs, time.Since(startTime))
@@ -1879,32 +1906,47 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 	var ingressBytes, egressBytes int64
 	var bytesMu sync.Mutex
 	var writeRespMu sync.Mutex
-	respClosed := false
+	var respClosed atomic.Bool
 
 	writeRespFrame := func(op byte, payload []byte) error {
+		if respClosed.Load() {
+			return io.ErrClosedPipe
+		}
 		writeRespMu.Lock()
 		defer writeRespMu.Unlock()
-		if respClosed {
+		if respClosed.Load() {
 			return io.ErrClosedPipe
 		}
 		return edgeproto.WriteWSFrame(w, op, payload)
 	}
 
-	sendClose4009 := func(reason string) {
+	sendClose4009Bounded := func(reason string) {
 		payload := make([]byte, 2+len(reason))
 		binary.BigEndian.PutUint16(payload[:2], WSCloseCageRebind)
 		copy(payload[2:], reason)
-		_ = writeRespFrame(edgeproto.WSOpClose, payload)
+		done := make(chan struct{})
+		go func() {
+			_ = writeRespFrame(edgeproto.WSOpClose, payload)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 
 	inboundDone := make(chan struct{})
 	outboundDone := make(chan struct{})
+	var closeInOnce sync.Once
+	var closeOutOnce sync.Once
+	markInDone := func() { closeInOnce.Do(func() { close(inboundDone) }) }
+	markOutDone := func() { closeOutOnce.Do(func() { close(outboundDone) }) }
 
 	// Inbound H2 bridge -> Upstream WS (pre-debiting ingress frames!)
 	go func() {
 		defer func() {
 			_ = conn.Close()
-			close(inboundDone)
+			markInDone()
 		}()
 		for {
 			op, payload, rerr := edgeproto.ReadWSFrame(r.Body, edgeproto.DefaultMaxWSFrameBytes)
@@ -1912,18 +1954,24 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 				return
 			}
 			if len(payload) > 0 {
-				if _, derr := admitted.PreDebit(admitted.Context(), int64(len(payload))); derr != nil {
-					sendClose4009("landing_grant_exhausted")
+				if _, derr := admitted.PreDebit(permitCtx, int64(len(payload))); derr != nil {
+					_ = conn.Close()
+					releasePermit()
+					markInDone()
+					sendClose4009Bounded("landing_grant_exhausted")
 					return
 				}
 				bytesMu.Lock()
 				ingressBytes += int64(len(payload))
 				bytesMu.Unlock()
 			}
-			if werr := WriteRFC6455Frame(conn, op, payload, true); werr != nil {
+			if (op & 0x0F) == edgeproto.WSOpClose {
+				releasePermit()
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = WriteRFC6455Frame(conn, op, payload, true)
 				return
 			}
-			if (op & 0x0F) == edgeproto.WSOpClose {
+			if werr := WriteRFC6455Frame(conn, op, payload, true); werr != nil {
 				return
 			}
 		}
@@ -1931,26 +1979,44 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 
 	// Upstream WS -> Outbound H2 bridge (pre-debiting egress frames!)
 	go func() {
-		defer close(outboundDone)
+		defer markOutDone()
 		for {
 			op, payload, rerr := ReadRFC6455Frame(br, edgeproto.DefaultMaxWSFrameBytes)
 			if rerr != nil {
-				if admitted.Context().Err() != nil {
-					sendClose4009("stream_revoked")
+				if permitCtx.Err() != nil {
+					releasePermit()
+					markOutDone()
+					sendClose4009Bounded("stream_revoked")
 				}
 				return
 			}
 			if len(payload) > 0 && (op&0x0F) != edgeproto.WSOpClose {
-				if _, derr := admitted.PreDebit(admitted.Context(), int64(len(payload))); derr != nil {
-					sendClose4009("landing_grant_exhausted")
+				if _, derr := admitted.PreDebit(permitCtx, int64(len(payload))); derr != nil {
+					_ = conn.Close()
+					releasePermit()
+					markOutDone()
+					sendClose4009Bounded("landing_grant_exhausted")
 					return
 				}
 				bytesMu.Lock()
 				egressBytes += int64(len(payload))
 				bytesMu.Unlock()
 			}
-			werr := writeRespFrame(op, payload)
-			if werr != nil || (op&0x0F) == edgeproto.WSOpClose {
+			if (op & 0x0F) == edgeproto.WSOpClose {
+				releasePermit()
+				markOutDone()
+				done := make(chan struct{})
+				go func() {
+					_ = writeRespFrame(op, payload)
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+				}
+				return
+			}
+			if werr := writeRespFrame(op, payload); werr != nil {
 				return
 			}
 		}
@@ -1963,15 +2029,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		_ = WriteRFC6455Close(conn, WSCloseCageRebind, "stream_revoked", true)
 		_ = conn.Close()
 		releasePermit()
-		doneClose := make(chan struct{})
-		go func() {
-			sendClose4009("stream_revoked")
-			close(doneClose)
-		}()
-		select {
-		case <-doneClose:
-		case <-time.After(2 * time.Second):
-		}
+		sendClose4009Bounded("stream_revoked")
 	case <-inboundDone:
 		releasePermit()
 	case <-outboundDone:
@@ -1979,10 +2037,8 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		releasePermit()
 	}
 
-	// Ensure no goroutine can write to ResponseWriter after handler returns.
-	writeRespMu.Lock()
-	respClosed = true
-	writeRespMu.Unlock()
+	// Mark response closed atomically (never blocking indefinitely on a stalled writer mutex!).
+	respClosed.Store(true)
 	_ = conn.Close()
 	select {
 	case <-outboundDone:

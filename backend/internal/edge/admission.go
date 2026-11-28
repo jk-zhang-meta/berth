@@ -440,6 +440,10 @@ func (g *AdmissionGate) Admit(
 	}
 	countedGrantInflight := false
 	if isLandingHop && claims.GrantID > 0 {
+		if g.snapRefresher != nil && !g.grantPolicyLoaded {
+			g.mu.Unlock()
+			return nil, edgeproto.ErrRevocationSnapshotMissing
+		}
 		lim, ok := g.grantLimits[claims.GrantID]
 		if !ok && g.grantPolicyLoaded {
 			g.mu.Unlock()

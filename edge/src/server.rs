@@ -291,6 +291,26 @@ async fn wait_permit_lost(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+/// For `tokio::select!` arms scoped to a WebSocket session: resolves ONLY when the tagged turn
+/// generation matches `turn_gen`, preventing an old turn's detached watcher from terminating a
+/// successor turn.
+async fn wait_permit_lost_gen(
+    rx: &mut watch::Receiver<u64>,
+    turn_gen: &std::sync::atomic::AtomicU64,
+) {
+    let cur = *rx.borrow();
+    if cur != 0 && cur == turn_gen.load(Ordering::Acquire) {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        let v = *rx.borrow();
+        if v != 0 && v == turn_gen.load(Ordering::Acquire) {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 fn account_concurrency_limited_response(max: usize, current: usize) -> Response<EdgeBody> {
     let raw = serde_json::to_vec(&serde_json::json!({
         "error": {
@@ -352,12 +372,14 @@ fn ws_server_observe_event(payload: &[u8], st: &mut WsTurnState) -> bool {
         }
         Some(
             "response.completed"
+            | "response.done"
             | "response.failed"
             | "response.incomplete"
-            | "response.cancelled",
+            | "response.cancelled"
+            | "response.canceled",
         ) => {
-            if let (Some(active), Some(got)) = (&st.active_response_id, &evt_resp_id) {
-                if active != got {
+            if let Some(ref active) = st.active_response_id {
+                if evt_resp_id.as_deref() != Some(active.as_str()) {
                     return false;
                 }
             }
@@ -366,13 +388,13 @@ fn ws_server_observe_event(payload: &[u8], st: &mut WsTurnState) -> bool {
             true
         }
         // A generic `error` ends the turn only before `response.created` (immediate request rejection)
-        // AND only if its response_id (if present) does not belong to a different response.
+        // AND only if it matches any already-tracked active response_id.
         Some("error") => {
             if st.response_started {
                 return false;
             }
-            if let (Some(active), Some(got)) = (&st.active_response_id, &evt_resp_id) {
-                if active != got {
+            if let Some(ref active) = st.active_response_id {
+                if evt_resp_id.as_deref() != Some(active.as_str()) {
                     return false;
                 }
             }
@@ -1034,7 +1056,7 @@ impl EdgeServer {
                 let active_turn_permit: Mutex<Option<ActiveAccountPermit>> = Mutex::new(None);
                 let turn_state: Mutex<WsTurnState> = Mutex::new(WsTurnState::default());
                 let turn_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let (permit_lost_tx, mut permit_lost_rx) = watch::channel(false);
+                let (permit_lost_tx, mut permit_lost_rx) = watch::channel(0u64);
 
                 let mut policy_abort_tx = Some(tokio::sync::oneshot::channel::<()>());
                 let (pa_tx, pa_rx) = policy_abort_tx.take().unwrap();
@@ -1061,11 +1083,10 @@ impl EdgeServer {
                                 if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                                     let _ = tx.send(());
                                 }
-                                let mut cw = client_w.lock().await;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, "landing_grant_exhausted", false),
-                                ).await;
+                                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                    let mut cw = client_w.lock().await;
+                                    write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, "landing_grant_exhausted", false).await
+                                }).await;
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(2),
                                     write_rfc6455_close(&mut ws_w, 1000, "landing_grant_exhausted", true),
@@ -1116,11 +1137,10 @@ impl EdgeServer {
                                         if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                                             let _ = tx.send(());
                                         }
-                                        let mut cw = client_w.lock().await;
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            write_rfc6455_close(&mut *cw, 1008, "invalid_client_metadata", false),
-                                        ).await;
+                                        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                            let mut cw = client_w.lock().await;
+                                            write_rfc6455_close(&mut *cw, 1008, "invalid_client_metadata", false).await
+                                        }).await;
                                         let _ = tokio::time::timeout(
                                             Duration::from_secs(2),
                                             write_rfc6455_close(&mut ws_w, 1000, "policy_violation", true),
@@ -1151,7 +1171,7 @@ impl EdgeServer {
                                             if wait_permit_lost_status(&mut lrx).await
                                                 && gen_ref.load(Ordering::Acquire) == my_gen
                                             {
-                                                let _ = ltx.send(true);
+                                                let _ = ltx.send(my_gen);
                                             }
                                         });
                                         *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
@@ -1183,13 +1203,21 @@ impl EdgeServer {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .feed_ws_client_text(&out_payload);
                         }
+                        if opcode == WS_OP_CLOSE {
+                            // Release active turn permit BEFORE bounded close-frame forward!
+                            turn_gen.fetch_add(1, Ordering::AcqRel);
+                            let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                write_rfc6455_frame(&mut ws_w, out_op, &out_payload, true),
+                            )
+                            .await;
+                            break;
+                        }
                         if write_rfc6455_frame(&mut ws_w, out_op, &out_payload, true)
                             .await
                             .is_err()
                         {
-                            break;
-                        }
-                        if opcode == WS_OP_CLOSE {
                             break;
                         }
                     }
@@ -1216,11 +1244,10 @@ impl EdgeServer {
                             if landing_admitted.pre_debit(payload.len() as i64).await.is_err() {
                                 turn_gen.fetch_add(1, Ordering::AcqRel);
                                 let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
-                                let mut cw = client_w.lock().await;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, "landing_grant_exhausted", false),
-                                ).await;
+                                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                    let mut cw = client_w.lock().await;
+                                    write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, "landing_grant_exhausted", false).await
+                                }).await;
                                 break;
                             }
                             out_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
@@ -1271,14 +1298,22 @@ impl EdgeServer {
                                 }
                             }
                         }
+                        if u_opcode == WS_OP_CLOSE {
+                            // Release active turn permit BEFORE bounded close-frame forward!
+                            turn_gen.fetch_add(1, Ordering::AcqRel);
+                            let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                let mut cw = client_w.lock().await;
+                                write_rfc6455_frame(&mut *cw, op, &payload, false).await
+                            })
+                            .await;
+                            break;
+                        }
                         let write_res = {
                             let mut cw = client_w.lock().await;
                             write_rfc6455_frame(&mut *cw, op, &payload, false).await
                         };
                         if write_res.is_err() {
-                            break;
-                        }
-                        if u_opcode == WS_OP_CLOSE {
                             break;
                         }
                     }
@@ -1289,7 +1324,7 @@ impl EdgeServer {
                     _ = wait_revoked(&mut cancel_rx) => {
                         revoked = true;
                     }
-                    _ = wait_permit_lost(&mut permit_lost_rx) => {
+                    _ = wait_permit_lost_gen(&mut permit_lost_rx, &turn_gen) => {
                         permit_lost = true;
                     }
                     _ = pa_rx => {}
@@ -1297,17 +1332,17 @@ impl EdgeServer {
                     _ = u2c => {}
                 }
                 // Release turn permit immediately before bounded close-frame teardown!
+                turn_gen.fetch_add(1, Ordering::AcqRel);
                 let _ = active_turn_permit
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
                 if revoked || permit_lost {
                     let reason = if revoked { "stream_revoked" } else { "account_permit_lost" };
-                    let mut cw = client_w.lock().await;
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, reason, false),
-                    ).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        let mut cw = client_w.lock().await;
+                        write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, reason, false).await
+                    }).await;
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
                         write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, reason, true),
@@ -1987,27 +2022,44 @@ impl EdgeServer {
                             match debit_res {
                                 Ok(allowed) => {
                                     let n = (allowed as usize).min(out_chunk.len());
+                                    let exhausted = n < out_chunk.len();
+                                    if exhausted {
+                                        // Exhaustion is already known: drop upstream body & release renewable
+                                        // permit BEFORE sending the final funded prefix so a backpressured
+                                        // client can NEVER retain provider or account capacity!
+                                        drop(body_opt.take());
+                                        drop(permit_guard.take());
+                                    }
                                     if n > 0 {
-                                        let send_ok = tokio::select! {
-                                            _ = tx.closed() => false,
-                                            _ = wait_revoked(&mut cancel_rx) => false,
-                                            _ = async {
-                                                if let Some(ref mut prx) = permit_lost_rx {
-                                                    wait_permit_lost(prx).await;
-                                                } else {
-                                                    std::future::pending::<()>().await;
-                                                }
-                                            } => false,
-                                            res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => res.is_ok(),
+                                        let send_ok = if exhausted {
+                                            tokio::select! {
+                                                _ = tx.closed() => false,
+                                                _ = wait_revoked(&mut cancel_rx) => false,
+                                                res = tokio::time::timeout(
+                                                    Duration::from_secs(2),
+                                                    tx.send(Ok(Frame::data(out_chunk.slice(..n)))),
+                                                ) => matches!(res, Ok(Ok(()))),
+                                            }
+                                        } else {
+                                            tokio::select! {
+                                                _ = tx.closed() => false,
+                                                _ = wait_revoked(&mut cancel_rx) => false,
+                                                _ = async {
+                                                    if let Some(ref mut prx) = permit_lost_rx {
+                                                        wait_permit_lost(prx).await;
+                                                    } else {
+                                                        std::future::pending::<()>().await;
+                                                    }
+                                                } => false,
+                                                res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => res.is_ok(),
+                                            }
                                         };
                                         if !send_ok {
                                             break;
                                         }
                                         egress_bytes += n as i64;
                                     }
-                                    if n < out_chunk.len() {
-                                        drop(body_opt.take());
-                                        drop(permit_guard.take());
+                                    if exhausted {
                                         if is_sse && !is_compressed {
                                             let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
                                                 b"event: error\ndata: {\"code\":\"landing_grant_exhausted\"}\n\n"
@@ -2048,10 +2100,7 @@ impl EdgeServer {
                                         let sent = tokio::select! {
                                             _ = tx.closed() => false,
                                             _ = wait_revoked(&mut cancel_rx) => false,
-                                            res = tokio::time::timeout(
-                                                Duration::from_secs(2),
-                                                tx.send(Ok(Frame::data(Bytes::from(tail[..n].to_vec())))),
-                                            ) => matches!(res, Ok(Ok(()))),
+                                            res = tx.send(Ok(Frame::data(Bytes::from(tail[..n].to_vec())))) => res.is_ok(),
                                         };
                                         if sent {
                                             egress_bytes += n as i64;
@@ -2320,7 +2369,7 @@ impl EdgeServer {
             let active_turn_permit: Mutex<Option<ActiveAccountPermit>> = Mutex::new(None);
             let turn_state: Mutex<WsTurnState> = Mutex::new(WsTurnState::default());
             let turn_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let (permit_lost_tx, mut permit_lost_rx) = watch::channel(false);
+            let (permit_lost_tx, mut permit_lost_rx) = watch::channel(0u64);
 
             let (pa_tx, pa_rx) = tokio::sync::oneshot::channel::<()>();
             let pa_tx = Mutex::new(Some(pa_tx));
@@ -2438,7 +2487,7 @@ impl EdgeServer {
                                         if wait_permit_lost_status(&mut lrx).await
                                             && gen_ref.load(Ordering::Acquire) == my_gen
                                         {
-                                            let _ = ltx.send(true);
+                                            let _ = ltx.send(my_gen);
                                         }
                                     });
                                     *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
@@ -2474,13 +2523,21 @@ impl EdgeServer {
                             .unwrap_or_else(|e| e.into_inner())
                             .feed_ws_client_text(&out_payload);
                     }
+                    if opcode == WS_OP_CLOSE {
+                        // Release active turn permit BEFORE bounded close-frame forward!
+                        turn_gen.fetch_add(1, Ordering::AcqRel);
+                        let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            write_rfc6455_frame(&mut ws_w, out_op, &out_payload, true),
+                        )
+                        .await;
+                        break;
+                    }
                     if write_rfc6455_frame(&mut ws_w, out_op, &out_payload, true)
                         .await
                         .is_err()
                     {
-                        break;
-                    }
-                    if opcode == WS_OP_CLOSE {
                         break;
                     }
                 }
@@ -2564,6 +2621,19 @@ impl EdgeServer {
                             }
                         }
                     }
+                    if u_opcode == WS_OP_CLOSE {
+                        // Release active turn permit BEFORE bounded close-frame forward!
+                        turn_gen.fetch_add(1, Ordering::AcqRel);
+                        let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
+                                op, &payload,
+                            ))))),
+                        )
+                        .await;
+                        break;
+                    }
                     if tx
                         .send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
                             op, &payload,
@@ -2571,9 +2641,6 @@ impl EdgeServer {
                         .await
                         .is_err()
                     {
-                        break;
-                    }
-                    if u_opcode == WS_OP_CLOSE {
                         break;
                     }
                 }
@@ -2585,7 +2652,7 @@ impl EdgeServer {
                 _ = wait_revoked(&mut cancel_rx) => {
                     close_reason = Some("stream_revoked");
                 }
-                _ = wait_permit_lost(&mut permit_lost_rx) => {
+                _ = wait_permit_lost_gen(&mut permit_lost_rx, &turn_gen) => {
                     close_reason = Some("account_permit_lost");
                 }
                 _ = pa_rx => {}
@@ -2593,6 +2660,7 @@ impl EdgeServer {
                 _ = u2c => {}
             }
             // Release turn permit BEFORE bounded close-frame writes so backpressured relays never stall release!
+            turn_gen.fetch_add(1, Ordering::AcqRel);
             let _ = active_turn_permit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3354,40 +3422,58 @@ fn stream_incoming_with_revocation_mode(
     }
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
     tokio::spawn(async move {
-        let mut body = resp.into_body();
+        let mut body_opt = Some(resp.into_body());
         let mut cancel_rx = admitted.cancel_receiver();
+        let emit_revoked_notice = |tx: &mpsc::Sender<Result<Frame<Bytes>, hyper::Error>>| {
+            if is_ws_bridge {
+                let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
+                close_p.extend_from_slice(b"stream_revoked");
+                let _ = tx.try_send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
+                    0x80 | WS_OP_CLOSE,
+                    &close_p,
+                )))));
+            } else if is_sse && !is_compressed {
+                let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
+                    b"event: error\ndata: {\"code\":\"cage_rebind_required\",\"reason\":\"stream_revoked\"}\n\n"
+                ))));
+            }
+        };
         loop {
-            tokio::select! {
-                _ = tx.closed() => {
+            let frame_opt = {
+                let Some(ref mut body) = body_opt else {
                     break;
-                }
-                _ = wait_revoked(&mut cancel_rx) => {
-                    if is_ws_bridge {
-                        let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
-                        close_p.extend_from_slice(b"stream_revoked");
-                        let _ = tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
-                            0x80 | WS_OP_CLOSE,
-                            &close_p,
-                        ))))).await;
-                    } else if is_sse && !is_compressed {
-                        let _ = tx.send(Ok(Frame::data(Bytes::from_static(
-                            b"event: error\ndata: {\"code\":\"cage_rebind_required\",\"reason\":\"stream_revoked\"}\n\n"
-                        )))).await;
+                };
+                tokio::select! {
+                    _ = tx.closed() => {
+                        break;
                     }
-                    break;
+                    _ = wait_revoked(&mut cancel_rx) => {
+                        drop(body_opt.take());
+                        emit_revoked_notice(&tx);
+                        break;
+                    }
+                    f = body.frame() => f,
                 }
-                frame_opt = body.frame() => {
-                    match frame_opt {
-                        Some(Ok(frame)) => {
-                            if tx.send(Ok(frame)).await.is_err() {
-                                break;
-                            }
+            };
+            match frame_opt {
+                Some(Ok(frame)) => {
+                    let send_ok = tokio::select! {
+                        _ = tx.closed() => false,
+                        _ = wait_revoked(&mut cancel_rx) => {
+                            drop(body_opt.take());
+                            emit_revoked_notice(&tx);
+                            false
                         }
-                        Some(Err(_)) | None => break,
+                        res = tx.send(Ok(frame)) => res.is_ok(),
+                    };
+                    if !send_ok {
+                        break;
                     }
                 }
+                Some(Err(_)) | None => break,
             }
         }
+        drop(body_opt.take());
         drop(admitted);
     });
     builder.body(channel_body(rx)).unwrap()
@@ -3611,5 +3697,36 @@ mod failover_tests {
         // Rust RFC 6455 FIN=0 non-final fragment (0x41, 0x40) MUST buffer until final!
         assert!(!is_fin(0x41));
         assert!(!is_fin(0x40));
+    }
+
+    #[test]
+    fn ws_server_observe_event_enforces_strict_response_id_and_done_canceled() {
+        let mut st = WsTurnState::default();
+        assert!(!ws_server_observe_event(
+            br#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+            &mut st
+        ));
+        // Uncorrelated terminal (missing response_id) MUST NOT release active resp_1 early!
+        assert!(!ws_server_observe_event(br#"{"type":"response.completed"}"#, &mut st));
+        assert!(!ws_server_observe_event(br#"{"type":"response.done"}"#, &mut st));
+        // Mismatched response_id MUST NOT release active resp_1!
+        assert!(!ws_server_observe_event(
+            br#"{"type":"response.canceled","response":{"id":"resp_other"}}"#,
+            &mut st
+        ));
+        // Matching `response.done` MUST release active resp_1!
+        assert!(ws_server_observe_event(
+            br#"{"type":"response.done","response":{"id":"resp_1"}}"#,
+            &mut st
+        ));
+        // Matching `response.canceled` (single 'l') MUST release active resp_2!
+        assert!(!ws_server_observe_event(
+            br#"{"type":"response.created","response":{"id":"resp_2"}}"#,
+            &mut st
+        ));
+        assert!(ws_server_observe_event(
+            br#"{"type":"response.canceled","response_id":"resp_2"}"#,
+            &mut st
+        ));
     }
 }

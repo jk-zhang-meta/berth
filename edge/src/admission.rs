@@ -339,15 +339,36 @@ impl AdmissionGate {
             return Ok(());
         }
         let want = self.slice_bytes.max(min_needed);
-        let (slice_id, granted, exp_unix) = refiller(grant_id, want).await?;
-        if granted <= 0 {
-            return Err(WalError::GrantSliceExhausted {
+        // Run the refill RPC + WAL write inside a detached task so caller cancellation (disconnect/
+        // permit loss) can NEVER drop Central's committed slice before it is recorded in GrantWal!
+        let refiller_bg = Arc::clone(refiller);
+        let wal_bg = Arc::clone(wal);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let out = match refiller_bg(grant_id, want).await {
+                Ok((slice_id, granted, exp_unix)) => {
+                    if granted <= 0 {
+                        Err(WalError::GrantSliceExhausted {
+                            grant_id,
+                            need: min_needed,
+                            rem: wal_bg.remaining(grant_id),
+                        })
+                    } else {
+                        wal_bg.add_slice(&slice_id, grant_id, granted, exp_unix)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = res_tx.send(out);
+        });
+        match res_rx.await {
+            Ok(r) => r,
+            Err(_) => Err(WalError::GrantSliceExhausted {
                 grant_id,
                 need: min_needed,
                 rem: wal.remaining(grant_id),
-            });
+            }),
         }
-        wal.add_slice(&slice_id, grant_id, granted, exp_unix)
     }
 
     pub async fn admit(
