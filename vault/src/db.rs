@@ -828,7 +828,41 @@ impl VaultDb {
         vault_id: &str,
         patch: PatchMeta,
     ) -> Result<VaultSessionItem, DbError> {
-        let current = self.get_session(user_id, vault_id).await?;
+        // Validate stateless patch inputs before opening transaction.
+        let decoded_sealed_meta = if let Some(b64) = patch.sealed_meta_b64 {
+            let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+                .map_err(|_| DbError::InvalidInput("invalid base64 sealed_meta_b64".into()))?;
+            if decoded.len() > 64 * 1024 {
+                return Err(DbError::InvalidInput("sealed_meta exceeds 64 KiB".into()));
+            }
+            Some(decoded)
+        } else {
+            None
+        };
+
+        let mut client = self.pool.get().await.map_err(map_pool_err)?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        // Acquire per-user change_seq lock FIRST and read current row FOR UPDATE inside
+        // the SAME transaction so concurrent title & pin patches never overwrite each other!
+        let user_seq_lock = format!("berth_vault_user_seq:{user_id}");
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&user_seq_lock])
+            .await
+            .map_err(map_pg_err)?;
+
+        let cur_row = tx
+            .query_opt(
+                &format!(
+                    "SELECT {ITEM_COLUMNS} FROM berth_session_vault_items \
+                     WHERE user_id = $1 AND vault_id = $2 AND deleted_at IS NULL \
+                     FOR UPDATE"
+                ),
+                &[&user_id, &vault_id],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DbError::NotFound)?;
+        let current = row_to_item(&cur_row);
+
         let mut title = current.title.clone();
         let mut description = current.description.clone();
         let mut tags = current.tags.clone();
@@ -861,24 +895,13 @@ impl VaultDb {
         if let Some(p) = patch.pinned {
             pinned = p;
         }
-        if let Some(b64) = patch.sealed_meta_b64 {
-            let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
-                .map_err(|_| DbError::InvalidInput("invalid base64 sealed_meta_b64".into()))?;
-            if decoded.len() > 64 * 1024 {
-                return Err(DbError::InvalidInput("sealed_meta exceeds 64 KiB".into()));
-            }
+        if let Some(decoded) = decoded_sealed_meta {
             sealed_meta = Some(decoded);
         }
 
         let tags_json = serde_json::Value::Array(
             tags.into_iter().map(serde_json::Value::String).collect(),
         );
-        let mut client = self.pool.get().await.map_err(map_pool_err)?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        let user_seq_lock = format!("berth_vault_user_seq:{user_id}");
-        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&user_seq_lock])
-            .await
-            .map_err(map_pg_err)?;
         let row = tx
             .query_opt(
                 &format!(

@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -28,6 +29,19 @@ func RegisterGatewayRoutes(
 	compositeResolver *service.CompositeRouteResolver,
 	cfg *config.Config,
 ) {
+	// Attach a request-scoped slot-loss canceler to every gateway request so if
+	// ConcurrencyService detects definite Redis slot loss or unconfirmed TTL expiry,
+	// the active upstream HTTP/SSE/WS request is aborted fail-closed immediately.
+	r.Use(func(c *gin.Context) {
+		if c == nil || c.Request == nil {
+			c.Next()
+			return
+		}
+		slotCtx, cancelSlot := context.WithCancelCause(c.Request.Context())
+		defer cancelSlot(nil)
+		c.Request = c.Request.WithContext(service.WithAccountSlotLossCanceler(slotCtx, cancelSlot))
+		c.Next()
+	})
 	bodyMemoryBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)
 	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize, bodyMemoryBudget)
 	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize, bodyMemoryBudget)

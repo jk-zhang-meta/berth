@@ -114,46 +114,47 @@ func (w *GrantWAL) replay() error {
 	needsTruncate := false
 	for {
 		chunk, rErr := reader.ReadBytes('\n')
+		// Inspect non-EOF read errors BEFORE examining partial data so an I/O fault
+		// NEVER triggers WAL truncation or discards valid later records!
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			_ = f.Close()
+			return rErr
+		}
 		if len(chunk) > 0 {
 			endsWithNL := chunk[len(chunk)-1] == '\n'
 			trimmed := bytes.TrimSpace(chunk)
 			if len(trimmed) == 0 {
 				if endsWithNL {
 					validOffset += int64(len(chunk))
-				} else {
+				} else if errors.Is(rErr, io.EOF) {
 					needsTruncate = true
 					break
 				}
 			} else {
 				var rec grantWALRecord
 				if uErr := json.Unmarshal(trimmed, &rec); uErr != nil {
-					if !endsWithNL {
-						// Torn trailing record without newline at EOF: truncate to last
-						// verified newline boundary so future O_APPEND writes never
-						// concatenate onto malformed JSON!
+					if !endsWithNL && errors.Is(rErr, io.EOF) {
+						// Demonstrable torn trailing record at confirmed EOF: truncate to last
+						// verified newline boundary before opening with O_APPEND.
 						needsTruncate = true
 						break
 					}
-					// Ignore malformed historical line if followed by newline.
-					validOffset += int64(len(chunk))
-				} else if !endsWithNL {
-					// Valid JSON missing trailing newline at EOF: truncate before O_APPEND
-					// so the next fsynced record starts cleanly on its own line.
+					_ = f.Close()
+					return fmt.Errorf("edgeproto: grant WAL interior corruption at byte offset %d: %w", validOffset, uErr)
+				}
+				if !endsWithNL && errors.Is(rErr, io.EOF) {
+					// Unterminated trailing JSON at confirmed EOF: truncate before O_APPEND
+					// so future records start cleanly on their own line.
 					needsTruncate = true
 					break
-				} else {
-					w.applyRecordLocked(rec, true)
-					w.recordCount++
-					validOffset += int64(len(chunk))
 				}
+				w.applyRecordLocked(rec, true)
+				w.recordCount++
+				validOffset += int64(len(chunk))
 			}
 		}
 		if errors.Is(rErr, io.EOF) {
 			break
-		}
-		if rErr != nil {
-			_ = f.Close()
-			return rErr
 		}
 	}
 	_ = f.Close()
@@ -194,6 +195,10 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 		delete(w.pendingRefillOps, rec.GrantID)
 		if rec.SliceID != "" {
 			if _, dup := w.seenSlices[rec.SliceID]; dup {
+				// Even for a replayed slice_id, adopt the authoritative grant expiry
+				// (including 0 for unbounded grants) so an R6 30-minute replay expiry
+				// can never keep an unbounded grant permanently expired!
+				st.expiresAtUnix = rec.ExpiresAtUnix
 				return
 			}
 			w.seenSlices[rec.SliceID] = struct{}{}
@@ -201,9 +206,9 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 		if rec.Bytes > 0 {
 			st.remaining += rec.Bytes
 		}
-		if rec.ExpiresAtUnix > 0 {
-			st.expiresAtUnix = rec.ExpiresAtUnix
-		}
+		// Always replace cached expiry with Central's authoritative grant expiry
+		// (0 clears any stale R6 bounded timestamp for an unbounded grant!).
+		st.expiresAtUnix = rec.ExpiresAtUnix
 	case walOpRefillPending:
 		if rec.GrantID > 0 && rec.OperationID != "" {
 			w.pendingRefillOps[rec.GrantID] = rec.OperationID
@@ -309,17 +314,34 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if _, dup := w.seenSlices[sliceID]; dup {
-		delete(w.pendingRefillOps, grantID)
-		return nil
+	var expUnix int64
+	if !expiresAt.IsZero() {
+		expUnix = expiresAt.Unix()
 	}
 	st := w.getOrCreateLocked(grantID)
 	if st.revoked {
 		return ErrGrantWALRevoked
 	}
-	var expUnix int64
-	if !expiresAt.IsZero() {
-		expUnix = expiresAt.Unix()
+	if _, dup := w.seenSlices[sliceID]; dup {
+		delete(w.pendingRefillOps, grantID)
+		// If Central replayed an already-seen slice with a corrected grant expiry
+		// (e.g., clearing a stale R6 30-minute timestamp to 0 for an unbounded grant),
+		// persist the expiry update with 0 extra bytes so restart preserves recovery!
+		if st.expiresAtUnix != expUnix {
+			rec := grantWALRecord{
+				Op:            walOpSliceGranted,
+				SliceID:       sliceID,
+				GrantID:       grantID,
+				Bytes:         0,
+				ExpiresAtUnix: expUnix,
+				TimestampUnix: time.Now().Unix(),
+			}
+			if err := w.appendDurableLocked(rec); err != nil {
+				return err
+			}
+			w.applyRecordLocked(rec, false)
+		}
+		return nil
 	}
 	rec := grantWALRecord{
 		Op:            walOpSliceGranted,

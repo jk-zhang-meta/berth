@@ -7,10 +7,13 @@ import (
 	"time"
 )
 
-// Verifies R7:
-// 1. A torn trailing WAL JSON line without trailing '\n' is truncated cleanly during replay
-//    so a subsequent fsynced refill_pending operation_id survives restart intact.
-// 2. PreDebitSettled never inserts into activeDebits (zero unbounded memory growth).
+// Verifies R7 & R8:
+// 1. A torn trailing WAL JSON line without trailing '\n' at confirmed EOF is truncated cleanly
+//    during replay so a subsequent fsynced refill_pending operation_id survives restart intact.
+// 2. Interior malformed newline-terminated WAL lines fail recovery closed (never silently skipped).
+// 3. PreDebitSettled never inserts into activeDebits (zero unbounded memory growth).
+// 4. An unbounded slice (expiresAt == zero) — including a replayed slice_id — clears a stale
+//    R6 expired timestamp and persists cleanly across restart.
 func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	dir := t.TempDir()
 	walPath := filepath.Join(dir, "grant.wal")
@@ -34,6 +37,23 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	if activeCount != 0 {
 		t.Fatalf("expected 0 activeDebits after PreDebitSettled, got %d", activeCount)
 	}
+
+	// Simulate R6 expired bounded slice on grant 9, then recover via replayed unbounded slice (time.Time{}).
+	if err := w.AddSlice("slice-r6-exp", 9, 4096, now.Add(-time.Minute)); err != nil {
+		t.Fatalf("add expired r6 slice: %v", err)
+	}
+	if rem := w.Remaining(9); rem != 0 {
+		t.Fatalf("expected remaining=0 for expired r6 slice, got %d", rem)
+	}
+	if !w.NeedsRefill(9, 100) {
+		t.Fatalf("expected NeedsRefill=true for expired r6 slice")
+	}
+	if err := w.AddSlice("slice-r6-exp", 9, 4096, time.Time{}); err != nil {
+		t.Fatalf("replay unbounded slice-r6-exp: %v", err)
+	}
+	if rem := w.Remaining(9); rem != 4096 {
+		t.Fatalf("expected remaining=4096 after clearing stale R6 expiry, got %d", rem)
+	}
 	if err := w.Close(); err != nil {
 		t.Fatalf("close wal: %v", err)
 	}
@@ -48,13 +68,16 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	}
 	_ = f.Close()
 
-	// Reopen: replay must truncate torn tail before appending refill_pending!
+	// Reopen: replay must truncate torn EOF tail before appending refill_pending!
 	w2, err := OpenGrantWAL(walPath)
 	if err != nil {
 		t.Fatalf("reopen wal after torn tail: %v", err)
 	}
 	if rem := w2.Remaining(7); rem != 500 {
 		t.Fatalf("expected remaining=500 after torn-tail replay, got %d", rem)
+	}
+	if rem9 := w2.Remaining(9); rem9 != 4096 {
+		t.Fatalf("expected grant 9 recovered unbounded balance=4096 after restart, got %d", rem9)
 	}
 	opID, err := w2.GetOrCreatePendingRefillOp(7)
 	if err != nil || opID == "" {
@@ -76,5 +99,19 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	}
 	if opIDAgain != opID {
 		t.Fatalf("persisted refill_pending lost after torn-tail recovery: got %q want %q", opIDAgain, opID)
+	}
+
+	// Interior malformed newline-terminated record MUST fail recovery closed without truncating!
+	badPath := filepath.Join(dir, "bad-interior.wal")
+	rawBad := "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{CORRUPT\n{\"op\":\"pre_debit\",\"grant_id\":1,\"bytes\":50}\n"
+	if err := os.WriteFile(badPath, []byte(rawBad), 0o600); err != nil {
+		t.Fatalf("write bad interior wal: %v", err)
+	}
+	if _, err := OpenGrantWAL(badPath); err == nil {
+		t.Fatalf("expected interior malformed newline-terminated WAL record to fail closed")
+	}
+	afterRaw, err := os.ReadFile(badPath)
+	if err != nil || string(afterRaw) != rawBad {
+		t.Fatalf("failed recovery must preserve file intact without truncating")
 	}
 }

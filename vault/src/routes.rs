@@ -491,6 +491,14 @@ async fn delete_session(
         Ok(p) => p,
         Err(e) => return auth_err_response(e),
     };
+    if let Some(exp) = q.expected_change_seq {
+        if exp <= 0 {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "expected_change_seq must be a positive integer",
+            );
+        }
+    }
     let sha_hint = match state
         .db
         .get_session_sha256(principal.user_id, vault_id.trim())

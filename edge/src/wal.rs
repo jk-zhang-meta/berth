@@ -226,12 +226,36 @@ impl GrantWal {
             return Err(WalError::InvalidAmount);
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.seen_slices.contains(slice_id) {
-            inner.pending_refill_ops.remove(&grant_id);
-            return Ok(());
-        }
         if inner.grants.get(&grant_id).is_some_and(|st| st.revoked) {
             return Err(WalError::GrantRevoked);
+        }
+        if inner.seen_slices.contains(slice_id) {
+            inner.pending_refill_ops.remove(&grant_id);
+            // If Central replayed an already-seen slice with a corrected grant expiry
+            // (e.g., clearing a stale R6 30-minute timestamp to 0 for an unbounded grant),
+            // durably persist the expiry correction with 0 extra bytes!
+            let cur_exp = inner
+                .grants
+                .get(&grant_id)
+                .map(|st| st.expires_at_unix)
+                .unwrap_or(0);
+            if cur_exp != expires_at_unix {
+                let rec = GrantWalRecord {
+                    op: "slice_granted".into(),
+                    slice_id: slice_id.to_string(),
+                    debit_id: String::new(),
+                    operation_id: String::new(),
+                    grant_id,
+                    bytes: 0,
+                    expires_at_unix,
+                    revoked: false,
+                    ts: now_unix(),
+                };
+                append_durable(&mut inner.file, &rec)?;
+                inner.record_count += 1;
+                apply_grant_record(&mut inner, &rec, false);
+            }
+            return Ok(());
         }
         let rec = GrantWalRecord {
             op: "slice_granted".into(),
@@ -470,14 +494,16 @@ fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord, replaying
         "slice_granted" => {
             inner.pending_refill_ops.remove(&rec.grant_id);
             if !rec.slice_id.is_empty() && !inner.seen_slices.insert(rec.slice_id.clone()) {
+                // Replayed slice still updates authoritative grant expiry (including 0
+                // for unbounded grants) so a stale R6 expiry never traps the balance!
+                st.expires_at_unix = rec.expires_at_unix;
                 return;
             }
             if rec.bytes > 0 {
                 st.remaining += rec.bytes;
             }
-            if rec.expires_at_unix > 0 {
-                st.expires_at_unix = rec.expires_at_unix;
-            }
+            // Unconditionally adopt Central's authoritative grant expiry (0 = unbounded).
+            st.expires_at_unix = rec.expires_at_unix;
         }
         "refill_pending" => {
             if rec.grant_id > 0 && !rec.operation_id.is_empty() {
@@ -813,9 +839,14 @@ mod tests {
         assert_eq!(wal.active_debits_len(), 0);
         assert_eq!(wal.remaining(42), 10_000 - 2500 - 500 - 300);
 
-        // Expired balance must return remaining=0 and needs_refill=true.
+        // Expired balance must return remaining=0 and needs_refill=true, AND a subsequent
+        // unbounded slice (expires_at_unix == 0) — even for a replayed slice_id — must clear
+        // the stale expired timestamp and make the balance usable again!
         wal.add_slice("slice-exp", 99, 50_000, now - 10).unwrap();
         assert_eq!(wal.remaining(99), 0);
         assert!(wal.needs_refill(99, 100));
+        wal.add_slice("slice-exp", 99, 50_000, 0).unwrap();
+        assert_eq!(wal.remaining(99), 50_000);
+        assert!(!wal.needs_refill(99, 100));
     }
 }

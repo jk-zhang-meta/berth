@@ -23,16 +23,26 @@ func TestWave4_K4_IdempotentGrantSliceAndCrossNodeReceiptCheck(t *testing.T) {
 		svc := NewBerthLandingGrantService(db)
 		exp := now.Add(20 * time.Minute)
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT slice_id, grant_id, node_id, granted_bytes, expires_at\\s+FROM berth_landing_grant_slices").
+		mock.ExpectQuery("SELECT status, max_bytes_month, used_bytes_month, reserved_bytes_month\\s+FROM berth_edge_nodes").
+			WithArgs(int64(2)).
+			WillReturnRows(sqlmock.NewRows([]string{"status", "max_bytes_month", "used_bytes_month", "reserved_bytes_month"}).
+				AddRow(EdgeNodeStatusActive, int64(10485760), int64(0), int64(1048576)))
+		mock.ExpectQuery("SELECT node_id, status, expires_at, max_bytes, used_bytes, reserved_bytes\\s+FROM berth_landing_node_grants").
+			WithArgs(int64(5)).
+			WillReturnRows(sqlmock.NewRows([]string{"node_id", "status", "expires_at", "max_bytes", "used_bytes", "reserved_bytes"}).
+				AddRow(int64(2), GrantStatusActive, exp, int64(10485760), int64(0), int64(1048576)))
+		mock.ExpectQuery("SELECT slice_id, grant_id, node_id, granted_bytes\\s+FROM berth_landing_grant_slices").
 			WithArgs("slice-op-1").
-			WillReturnRows(sqlmock.NewRows([]string{"slice_id", "grant_id", "node_id", "granted_bytes", "expires_at"}).
-				AddRow("existing-slice-uuid", int64(5), int64(2), int64(1048576), exp))
+			WillReturnRows(sqlmock.NewRows([]string{"slice_id", "grant_id", "node_id", "granted_bytes"}).
+				AddRow("existing-slice-uuid", int64(5), int64(2), int64(1048576)))
 		mock.ExpectRollback()
 
 		res, err := svc.ReserveGrantByteSliceWithOp(context.Background(), 5, 2, 1048576, "slice-op-1", now)
 		require.NoError(t, err)
 		require.Equal(t, "existing-slice-uuid", res.SliceID)
 		require.Equal(t, int64(1048576), res.GrantedBytes)
+		require.NotNil(t, res.ExpiresAt)
+		require.True(t, res.ExpiresAt.Equal(exp))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 

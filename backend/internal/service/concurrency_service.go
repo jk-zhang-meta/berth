@@ -391,10 +391,36 @@ const (
 	AcquireBlockRPM
 )
 
+// ErrAccountSlotLost is reported via AcquireResult.SlotCtx and any registered
+// request-level AccountSlotLossCanceler when Redis reports definite slot ownership
+// loss or stays unreachable past the last confirmed slot TTL deadline.
+var ErrAccountSlotLost = errors.New("concurrency: account slot lease lost")
+
+type accountSlotLossCancelerKey struct{}
+
+// WithAccountSlotLossCanceler attaches a request-scoped cancel callback to ctx so
+// ConcurrencyService.AcquireAccountSlot automatically aborts the running upstream
+// request if its regular child/parent Redis slot loses ownership or expires unconfirmed.
+func WithAccountSlotLossCanceler(ctx context.Context, cancel context.CancelCauseFunc) context.Context {
+	if ctx == nil || cancel == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, accountSlotLossCancelerKey{}, cancel)
+}
+
+func accountSlotLossCancelerFromContext(ctx context.Context) context.CancelCauseFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(accountSlotLossCancelerKey{}).(context.CancelCauseFunc)
+	return fn
+}
+
 // AcquireResult represents the result of acquiring account request capacity.
 type AcquireResult struct {
 	Acquired    bool
-	ReleaseFunc func() // Must be called when done (typically via defer)
+	ReleaseFunc func()          // Must be called when done (typically via defer)
+	SlotCtx     context.Context // Cancelled with ErrAccountSlotLost if active slot ownership is lost or expires unconfirmed
 	BlockReason AcquireBlockReason
 }
 
@@ -460,6 +486,7 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 
 	// Generate unique request ID for this slot
 	requestID := generateRequestID()
+	acquireStart := time.Now()
 
 	var acquired bool
 	var err error
@@ -478,7 +505,10 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 
 	if acquired {
 		stopRenew := make(chan struct{})
+		var released atomic.Bool
 		var releaseOnce sync.Once
+		slotCtx, cancelSlot := context.WithCancelCause(ctx)
+		reqLossCancel := accountSlotLossCancelerFromContext(ctx)
 		releaseRedis := func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -496,8 +526,10 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		}
 		releaseFn := func() {
 			releaseOnce.Do(func() {
+				released.Store(true)
 				close(stopRenew)
 				releaseRedis()
+				cancelSlot(nil)
 			})
 		}
 		if s.accountCapValidator != nil {
@@ -535,23 +567,77 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 				}
 			}
 		}
-		// Keep active regular child (+ shadow parent) slots fresh while the request is running
-		// so a short configured concurrency_slot_ttl_minutes cannot prune an in-flight call.
+		// Keep active regular child (+ shadow parent) slots fresh while the request is running,
+		// AND fail closed by cancelling SlotCtx (+ any registered request canceler) on definite
+		// ownership loss or when repeated Redis errors reach the last confirmed lease deadline!
 		if renewer, ok := s.cache.(RenewableAccountSlotCache); ok {
 			if ttlSec := renewer.AccountSlotTTLSeconds(); ttlSec > 0 {
-				interval := time.Duration(max(ttlSec/3, 5)) * time.Second
+				safeTTL := time.Duration(max(ttlSec-2, 1)) * time.Second
+				interval := time.Duration(max(ttlSec/3, 1)) * time.Second
+				if interval > safeTTL/2 && safeTTL >= 2*time.Second {
+					interval = safeTTL / 2
+				}
+				if interval < 200*time.Millisecond {
+					interval = 200 * time.Millisecond
+				}
+				signalLoss := func() {
+					if released.Load() {
+						return
+					}
+					cancelSlot(ErrAccountSlotLost)
+					if reqLossCancel != nil {
+						reqLossCancel(ErrAccountSlotLost)
+					}
+				}
 				go func() {
+					deadline := acquireStart.Add(safeTTL)
 					ticker := time.NewTicker(interval)
 					defer ticker.Stop()
+					initialWait := time.Until(deadline)
+					if initialWait < time.Millisecond {
+						initialWait = time.Millisecond
+					}
+					deadlineTimer := time.NewTimer(initialWait)
+					defer deadlineTimer.Stop()
 					for {
 						select {
 						case <-stopRenew:
 							return
+						case <-deadlineTimer.C:
+							signalLoss()
+							return
 						case <-ticker.C:
-							rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+							rem := time.Until(deadline)
+							if rem <= 0 {
+								signalLoss()
+								return
+							}
+							refreshStart := time.Now()
+							rTimeout := 3 * time.Second
+							if rem < rTimeout {
+								rTimeout = rem
+							}
+							rCtx, rCancel := context.WithTimeout(context.Background(), rTimeout)
 							owned, rErr := renewer.RefreshAccountSlot(rCtx, accountID, parentID, requestID)
 							rCancel()
-							if rErr == nil && !owned {
+							if released.Load() {
+								return
+							}
+							if rErr == nil && owned {
+								deadline = refreshStart.Add(safeTTL)
+								if !deadlineTimer.Stop() {
+									select {
+									case <-deadlineTimer.C:
+									default:
+									}
+								}
+								nextWait := time.Until(deadline)
+								if nextWait < time.Millisecond {
+									nextWait = time.Millisecond
+								}
+								deadlineTimer.Reset(nextWait)
+							} else if rErr == nil && !owned {
+								signalLoss()
 								return
 							}
 						}
@@ -562,6 +648,7 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		return &AcquireResult{
 			Acquired:    true,
 			ReleaseFunc: releaseFn,
+			SlotCtx:     slotCtx,
 		}, nil
 	}
 

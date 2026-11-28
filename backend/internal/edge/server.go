@@ -993,8 +993,11 @@ func (s *EdgeServer) handleIngressHTTP(
 			return
 		}
 
-		// Pre-commit failover on 429/529 (Codex Blocker #7: strictly BEFORE writing client headers!).
-		if attempt == 0 && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529) && s.central != nil {
+		// Pre-commit failover on upstream 429/529 (strictly BEFORE writing client headers!).
+		// Local concurrency saturation (`X-Berth-Local-Limit`) MUST NOT switch accounts —
+		// return 429 directly to the caller, matching Rust ingress (`edge/src/server.rs`).
+		isLocalLimit := strings.TrimSpace(resp.Header.Get("X-Berth-Local-Limit")) != ""
+		if attempt == 0 && !isLocalLimit && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529) && s.central != nil {
 			_ = resp.Body.Close()
 			var cands []FailoverCandidateDTO
 			if s.failoverLookup != nil {
@@ -1420,6 +1423,23 @@ func (s *EdgeServer) handleLandingConnect(w http.ResponseWriter, r *http.Request
 
 	startTime := time.Now()
 	leaseToken := extractBearerLease(r)
+	rc := http.NewResponseController(w)
+	var rcMu sync.Mutex
+	rcDisarmed := false
+	interruptIO := func() {
+		rcMu.Lock()
+		if !rcDisarmed {
+			now := time.Now()
+			_ = rc.SetReadDeadline(now)
+			_ = rc.SetWriteDeadline(now)
+		}
+		rcMu.Unlock()
+	}
+	defer func() {
+		rcMu.Lock()
+		rcDisarmed = true
+		rcMu.Unlock()
+	}()
 	var targetMu sync.Mutex
 	var targetConn net.Conn
 
@@ -1430,6 +1450,7 @@ func (s *EdgeServer) handleLandingConnect(w http.ResponseWriter, r *http.Request
 		if c != nil {
 			_ = c.Close()
 		}
+		interruptIO()
 	})
 	if err != nil {
 		writeAdmissionError(w, err)
@@ -1502,31 +1523,41 @@ func (s *EdgeServer) handleLandingConnect(w http.ResponseWriter, r *http.Request
 		}
 	}()
 
-	// Target TCP -> Client (pre-debiting egress bytes)
+	// Target TCP -> Client (pre-debiting egress bytes and settling/refunding every debitID!)
 	go func() {
 		defer close(outboundDone)
 		buf := make([]byte, min(s.cfg.PreDebitChunkSize, 32*1024))
 		for {
 			n, rerr := conn.Read(buf)
 			if n > 0 {
-				allowed, _, derr := admitted.PreDebitUpTo(admitted.Context(), int64(n))
+				allowed, debitID, derr := admitted.PreDebitUpTo(admitted.Context(), int64(n))
 				if allowed > 0 {
 					writeRespMu.Lock()
 					closed := respClosed
+					var written int
 					var werr error
 					if !closed {
-						_, werr = w.Write(buf[:allowed])
+						written, werr = w.Write(buf[:allowed])
 						if werr == nil && flusher != nil {
 							flusher.Flush()
 						}
 					}
 					writeRespMu.Unlock()
+					if written > 0 {
+						bytesMu.Lock()
+						egressBytes += int64(written)
+						bytesMu.Unlock()
+					}
+					if int64(written) < allowed {
+						admitted.RefundConfirmedUnsent(debitID, allowed-int64(written))
+					} else {
+						admitted.MarkDebitSettled(debitID)
+					}
 					if closed || werr != nil {
 						return
 					}
-					bytesMu.Lock()
-					egressBytes += allowed
-					bytesMu.Unlock()
+				} else if debitID != "" {
+					admitted.MarkDebitSettled(debitID)
 				}
 				if derr != nil || allowed < int64(n) {
 					return
@@ -1540,16 +1571,23 @@ func (s *EdgeServer) handleLandingConnect(w http.ResponseWriter, r *http.Request
 
 	select {
 	case <-admitted.Context().Done():
+		// Release grant concurrency slot & unblock downstream write BEFORE waiting for outbound!
+		admitted.Release()
+		interruptIO()
 		_ = conn.Close()
 	case <-outboundDone:
+		admitted.Release()
 		_ = conn.Close()
 	case <-inboundDone:
 		// Wait briefly for target's remaining response bytes before closing.
 		select {
 		case <-outboundDone:
 		case <-admitted.Context().Done():
+			admitted.Release()
+			interruptIO()
 			_ = conn.Close()
 		case <-time.After(10 * time.Second):
+			interruptIO()
 			_ = conn.Close()
 		}
 	}
@@ -2076,6 +2114,12 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 
 	select {
 	case <-permitCtx.Done():
+		if ordinaryClose.Load() {
+			releasePermit()
+			admitted.Release()
+			_ = conn.Close()
+			break
+		}
 		// Terminate upstream and release permit+grant FIRST, then bound downstream write and join owner!
 		setAbortReason("stream_revoked")
 		releasePermit()
