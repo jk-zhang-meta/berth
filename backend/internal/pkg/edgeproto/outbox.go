@@ -2,9 +2,12 @@ package edgeproto
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -100,38 +103,98 @@ func (o *OutboxWAL) replay() error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var validOffset int64
+	needsTruncate := false
+	for {
+		chunk, rErr := reader.ReadBytes('\n')
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			_ = f.Close()
+			return rErr
 		}
-		var ent outboxEntry
-		if err := json.Unmarshal(line, &ent); err != nil {
-			continue
+		if len(chunk) > 0 {
+			endsWithNL := chunk[len(chunk)-1] == '\n'
+			trimmed := bytes.TrimSpace(chunk)
+			if len(trimmed) == 0 {
+				if endsWithNL {
+					validOffset += int64(len(chunk))
+				} else if errors.Is(rErr, io.EOF) {
+					needsTruncate = true
+					break
+				}
+			} else {
+				var ent outboxEntry
+				if uErr := json.Unmarshal(trimmed, &ent); uErr != nil {
+					if !endsWithNL && errors.Is(rErr, io.EOF) {
+						// Demonstrable torn trailing record at confirmed EOF.
+						needsTruncate = true
+						break
+					}
+					_ = f.Close()
+					return fmt.Errorf("edgeproto: outbox WAL interior corruption at byte offset %d: %w", validOffset, uErr)
+				}
+				if !endsWithNL && errors.Is(rErr, io.EOF) {
+					needsTruncate = true
+					break
+				}
+				switch ent.Op {
+				case "put":
+					if ent.Receipt == nil || ent.Receipt.ReceiptID == "" {
+						_ = f.Close()
+						return fmt.Errorf("edgeproto: outbox WAL corrupt put at byte offset %d: missing receipt or receipt_id", validOffset)
+					}
+					if _, exists := o.pending[ent.Receipt.ReceiptID]; !exists {
+						o.order = append(o.order, ent.Receipt.ReceiptID)
+					}
+					o.pending[ent.Receipt.ReceiptID] = *ent.Receipt
+				case "ack":
+					if len(ent.AckIDs) == 0 {
+						_ = f.Close()
+						return fmt.Errorf("edgeproto: outbox WAL corrupt ack at byte offset %d: empty ack_ids", validOffset)
+					}
+					for _, id := range ent.AckIDs {
+						if id == "" {
+							_ = f.Close()
+							return fmt.Errorf("edgeproto: outbox WAL corrupt ack at byte offset %d: empty receipt id", validOffset)
+						}
+						if _, exists := o.pending[id]; exists {
+							delete(o.pending, id)
+							o.ackedCount++
+						}
+					}
+				default:
+					_ = f.Close()
+					return fmt.Errorf("edgeproto: outbox WAL unknown op %q at byte offset %d", ent.Op, validOffset)
+				}
+				validOffset += int64(len(chunk))
+			}
 		}
-		switch ent.Op {
-		case "put":
-			if ent.Receipt != nil && ent.Receipt.ReceiptID != "" {
-				if _, exists := o.pending[ent.Receipt.ReceiptID]; !exists {
-					o.order = append(o.order, ent.Receipt.ReceiptID)
-				}
-				o.pending[ent.Receipt.ReceiptID] = *ent.Receipt
-			}
-		case "ack":
-			for _, id := range ent.AckIDs {
-				if _, exists := o.pending[id]; exists {
-					delete(o.pending, id)
-					o.ackedCount++
-				}
-			}
+		if errors.Is(rErr, io.EOF) {
+			break
+		}
+	}
+	_ = f.Close()
+	if needsTruncate {
+		wf, oErr := os.OpenFile(o.path, os.O_WRONLY, 0o600)
+		if oErr != nil {
+			return oErr
+		}
+		tErr := wf.Truncate(validOffset)
+		sErr := wf.Sync()
+		cErr := wf.Close()
+		if tErr != nil {
+			return tErr
+		}
+		if sErr != nil {
+			return sErr
+		}
+		if cErr != nil {
+			return cErr
 		}
 	}
 	o.rebuildOrderLocked()
-	return scanner.Err()
+	return nil
 }
 
 func (o *OutboxWAL) rebuildOrderLocked() {

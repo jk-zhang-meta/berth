@@ -338,44 +338,52 @@ impl AdmissionGate {
         if !wal.needs_refill(grant_id, threshold) {
             return Ok(());
         }
-        let op_id = wal.get_or_create_pending_refill_op(grant_id)?;
         let sync_only_first = wal.has_expired_local_balance(grant_id);
         let want = self.slice_bytes.max(min_needed);
         // Move `OwnedMutexGuard` INTO the detached refill task so:
         // 1) Caller cancellation can NEVER drop Central's committed slice before WAL commit.
         // 2) Concurrent refills for the same grant stay strictly serialized until this refill finishes.
-        // 3) Transport/body failures leave `op_id` durably persisted so the next attempt replays it idempotently.
+        // 3) Expiry sync persists via `sync_expiry` with empty `operation_id`, NEVER clearing an
+        //    unacknowledged durable `pending_refill_ops` ID before idempotent replay!
         let refiller_bg = Arc::clone(refiller);
         let wal_bg = Arc::clone(wal);
         let (res_tx, res_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _guard = guard;
-            let mut active_op_id = op_id;
             if sync_only_first {
-                if let Ok((slice_id, granted, exp_unix)) =
-                    refiller_bg(grant_id, 0, active_op_id.clone()).await
+                if let Ok((_slice_id, _granted, exp_unix)) =
+                    refiller_bg(grant_id, 0, String::new()).await
                 {
-                    if let Err(e) = wal_bg.add_slice(&slice_id, grant_id, granted, exp_unix) {
+                    if let Err(e) = wal_bg.sync_expiry(grant_id, exp_unix) {
                         let _ = res_tx.send(Err(e));
                         return;
                     }
-                    if !wal_bg.needs_refill(grant_id, threshold) {
-                        let _ = res_tx.send(Ok(()));
-                        return;
-                    }
-                    match wal_bg.get_or_create_pending_refill_op(grant_id) {
-                        Ok(next_op) => active_op_id = next_op,
-                        Err(e) => {
-                            let _ = res_tx.send(Err(e));
-                            return;
-                        }
-                    }
                 }
             }
+            let existing_pending_op = wal_bg.pending_refill_op(grant_id);
+            let still_needs_refill = wal_bg.needs_refill(grant_id, threshold);
+            if existing_pending_op.is_none() && !still_needs_refill {
+                let _ = res_tx.send(Ok(()));
+                return;
+            }
+            let active_op_id = match existing_pending_op {
+                Some(op) => op,
+                None => match wal_bg.get_or_create_pending_refill_op(grant_id) {
+                    Ok(op) => op,
+                    Err(e) => {
+                        if wal_bg.remaining(grant_id) >= min_needed {
+                            let _ = res_tx.send(Ok(()));
+                        } else {
+                            let _ = res_tx.send(Err(e));
+                        }
+                        return;
+                    }
+                },
+            };
             let out = match refiller_bg(grant_id, want, active_op_id).await {
                 Ok((slice_id, granted, exp_unix)) => {
                     if granted == 0 {
-                        match wal_bg.add_slice(&slice_id, grant_id, 0, exp_unix) {
+                        match wal_bg.sync_expiry(grant_id, exp_unix) {
                             Ok(()) if wal_bg.remaining(grant_id) >= min_needed => Ok(()),
                             Ok(()) => Err(WalError::GrantSliceExhausted {
                                 grant_id,
@@ -385,16 +393,26 @@ impl AdmissionGate {
                             Err(e) => Err(e),
                         }
                     } else if granted < 0 {
-                        Err(WalError::GrantSliceExhausted {
-                            grant_id,
-                            need: min_needed,
-                            rem: wal_bg.remaining(grant_id),
-                        })
+                        if wal_bg.remaining(grant_id) >= min_needed {
+                            Ok(())
+                        } else {
+                            Err(WalError::GrantSliceExhausted {
+                                grant_id,
+                                need: min_needed,
+                                rem: wal_bg.remaining(grant_id),
+                            })
+                        }
                     } else {
                         wal_bg.add_slice(&slice_id, grant_id, granted, exp_unix)
                     }
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    if wal_bg.remaining(grant_id) >= min_needed {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                }
             };
             let _ = res_tx.send(out);
         });

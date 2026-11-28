@@ -67,3 +67,100 @@ func TestAdmissionGate_RecoversStrandedExpiredR6BalanceViaZeroByteSync(t *testin
 		t.Fatalf("expected recovered 50000 bytes after restart, got %d", rem)
 	}
 }
+
+// Verifies R10 P1 #3 & P2 #3:
+// 1. Restart with BOTH an expired local balance (100 KiB) AND an unacknowledged durable
+//    pending refill operation_id already committed on Central (50 KiB, leaving Central at 0
+//    unreserved bytes) MUST:
+//    - sync expiry via empty operation_id + SyncExpiry WITHOUT clearing the pending operation_id,
+//    - replay that EXACT pending operation_id idempotently to recover the 50 KiB slice once,
+//    - yield total 150 KiB (and never double-credit on subsequent calls).
+// 2. When recovered balance (50 KiB) covers minNeeded (4 KiB) while staying below lowWatermark
+//    (1 MiB) and Central rejects fresh byte allocation as quota-exhausted, the current admission
+//    MUST succeed using the recovered 50 KiB!
+func TestAdmissionGate_ExpirySyncPreservesPendingOpAndAdmitsBelowWatermark(t *testing.T) {
+	t.Run("restart recovers expired balance AND committed pending refill exactly once", func(t *testing.T) {
+		dir := t.TempDir()
+		walPath := filepath.Join(dir, "grant.wal")
+		wal, err := edgeproto.OpenGrantWAL(walPath)
+		if err != nil {
+			t.Fatalf("open wal: %v", err)
+		}
+		now := time.Now()
+		if err := wal.AddSlice("slice-old", 77, 100_000, now.Add(-5*time.Minute)); err != nil {
+			t.Fatalf("seed expired balance: %v", err)
+		}
+		committedOp, err := wal.GetOrCreatePendingRefillOp(77)
+		if err != nil || committedOp == "" {
+			t.Fatalf("create pending op: %v", err)
+		}
+		if err := wal.Close(); err != nil {
+			t.Fatalf("close before restart: %v", err)
+		}
+
+		wal2, err := edgeproto.OpenGrantWAL(walPath)
+		if err != nil {
+			t.Fatalf("reopen wal: %v", err)
+		}
+		defer func() { _ = wal2.Close() }()
+
+		var syncOpSeen string
+		var replayedOpSeen string
+		gate := NewAdmissionGate(nil, wal2, func(_ context.Context, grantID, wantBytes int64, opID string) (string, int64, time.Time, error) {
+			if wantBytes == 0 {
+				syncOpSeen = opID
+				return "exp-sync-77", 0, time.Time{}, nil
+			}
+			if opID == committedOp {
+				replayedOpSeen = opID
+				// Central idempotent lookup returns the committed 50 KiB even though grant quota is 100% reserved!
+				return "slice-committed-final", 50_000, time.Time{}, nil
+			}
+			return "", 0, time.Time{}, edgeproto.ErrGrantSliceExhausted
+		}, 1024, 16384)
+
+		if err := gate.ensureSliceCapacity(context.Background(), 77, 4096); err != nil {
+			t.Fatalf("expected restart recovery to succeed: %v", err)
+		}
+		if syncOpSeen != "" {
+			t.Fatalf("expiry sync must NOT consume pending opID, got %q", syncOpSeen)
+		}
+		if replayedOpSeen != committedOp {
+			t.Fatalf("expected committed pending opID %q to be replayed, got %q", committedOp, replayedOpSeen)
+		}
+		if rem := wal2.RemainingAt(77, now); rem != 150_000 {
+			t.Fatalf("expected 100000 + 50000 = 150000 recovered bytes, got %d", rem)
+		}
+		if pending := wal2.PendingRefillOp(77); pending != "" {
+			t.Fatalf("expected pending op cleared after committed slice applied, got %q", pending)
+		}
+	})
+
+	t.Run("recovered balance below lowWatermark still admits minNeeded when Central is full", func(t *testing.T) {
+		dir := t.TempDir()
+		walPath := filepath.Join(dir, "grant-low.wal")
+		wal, err := edgeproto.OpenGrantWAL(walPath)
+		if err != nil {
+			t.Fatalf("open wal: %v", err)
+		}
+		defer func() { _ = wal.Close() }()
+		now := time.Now()
+		// Recovered balance (50 KiB) is well above minNeeded (4 KiB) yet below lowWatermark (1 MiB).
+		if err := wal.AddSlice("slice-small-exp", 88, 50_000, now.Add(-time.Minute)); err != nil {
+			t.Fatalf("seed expired slice: %v", err)
+		}
+		gate := NewAdmissionGate(nil, wal, func(_ context.Context, grantID, wantBytes int64, _ string) (string, int64, time.Time, error) {
+			if wantBytes == 0 {
+				return "exp-sync-88", 0, time.Time{}, nil
+			}
+			return "", 0, time.Time{}, edgeproto.ErrGrantSliceExhausted
+		}, 1024*1024, 4*1024*1024)
+
+		if err := gate.ensureSliceCapacity(context.Background(), 88, 4096); err != nil {
+			t.Fatalf("expected admission for 4096 bytes to succeed using recovered 50000 bytes despite Central exhaustion, got: %v", err)
+		}
+		if rem := wal.RemainingAt(88, now); rem != 50_000 {
+			t.Fatalf("expected remaining=50000, got %d", rem)
+		}
+	})
+}

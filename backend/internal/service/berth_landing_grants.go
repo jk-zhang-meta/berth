@@ -247,7 +247,7 @@ func (s *BerthLandingGrantService) RefreshGrantExpiry(
 	if syncStore, ok := s.store.(landingGrantExpirySyncStore); ok {
 		return syncStore.RefreshGrantExpiry(ctx, grantID, nodeID, now)
 	}
-	return s.store.ReserveGrantByteSlice(ctx, grantID, nodeID, DefaultGrantSliceBytes, now)
+	return nil, errors.New("berth landing grant store does not support expiry-only refresh")
 }
 
 type landingGrantIdempotentSliceStore interface {

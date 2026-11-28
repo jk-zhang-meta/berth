@@ -466,6 +466,41 @@ impl GrantWal {
             .unwrap_or(0)
     }
 
+    /// Returns any durably recorded pending refill `operation_id` without creating a new one.
+    pub fn pending_refill_op(&self, grant_id: i64) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_refill_ops.get(&grant_id).cloned()
+    }
+
+    /// Durably updates authoritative grant expiry WITHOUT adding bytes or clearing any
+    /// durable `pending_refill_ops[grant_id]` entry (so a pending committed slice replay is
+    /// never discarded by a 0-byte expiry sync!).
+    pub fn sync_expiry(&self, grant_id: i64, expires_at_unix: i64) -> Result<(), WalError> {
+        if grant_id <= 0 || expires_at_unix < 0 {
+            return Err(WalError::InvalidAmount);
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.grants.get(&grant_id).is_some_and(|st| st.revoked) {
+            return Err(WalError::GrantRevoked);
+        }
+        let rec = GrantWalRecord {
+            op: "expiry_synced".into(),
+            slice_id: String::new(),
+            debit_id: String::new(),
+            operation_id: String::new(),
+            grant_id,
+            bytes: 0,
+            expires_at_unix,
+            revoked: false,
+            ts: now_unix(),
+        };
+        append_durable(&mut inner.file, &rec)?;
+        inner.record_count += 1;
+        apply_grant_record(&mut inner, &rec, false)
+            .map_err(|msg| WalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)))?;
+        Ok(())
+    }
+
     /// Returns true if `grant_id` holds unspent local bytes trapped behind an expired
     /// cached timestamp (e.g., an R6 30-minute replay expiry), signaling AdmissionGate to
     /// issue a 0-byte expiry-sync request before attempting fresh byte allocation.
@@ -507,9 +542,15 @@ fn apply_grant_record(
     rec: &GrantWalRecord,
     replaying: bool,
 ) -> Result<(), String> {
-    let st = inner.grants.entry(rec.grant_id).or_default();
     match rec.op.as_str() {
         "slice_granted" => {
+            if rec.grant_id <= 0 || rec.bytes < 0 || rec.expires_at_unix < 0 {
+                return Err(format!(
+                    "corrupt slice_granted record (grant_id={}, bytes={}, expires_at_unix={})",
+                    rec.grant_id, rec.bytes, rec.expires_at_unix
+                ));
+            }
+            let st = inner.grants.entry(rec.grant_id).or_default();
             inner.pending_refill_ops.remove(&rec.grant_id);
             if !rec.slice_id.is_empty() && !inner.seen_slices.insert(rec.slice_id.clone()) {
                 // Replayed slice still updates authoritative grant expiry (including 0
@@ -523,29 +564,59 @@ fn apply_grant_record(
             // Unconditionally adopt Central's authoritative grant expiry (0 = unbounded).
             st.expires_at_unix = rec.expires_at_unix;
         }
-        "refill_pending" => {
-            if rec.grant_id > 0 && !rec.operation_id.is_empty() {
-                inner
-                    .pending_refill_ops
-                    .insert(rec.grant_id, rec.operation_id.clone());
+        "expiry_synced" => {
+            if rec.grant_id <= 0 || rec.expires_at_unix < 0 {
+                return Err(format!(
+                    "corrupt expiry_synced record (grant_id={}, expires_at_unix={})",
+                    rec.grant_id, rec.expires_at_unix
+                ));
             }
+            let st = inner.grants.entry(rec.grant_id).or_default();
+            // Updates ONLY authoritative grant expiry; intentionally preserves pending_refill_ops!
+            st.expires_at_unix = rec.expires_at_unix;
+        }
+        "refill_pending" => {
+            if rec.grant_id <= 0 || rec.operation_id.is_empty() {
+                return Err(format!(
+                    "corrupt refill_pending record (grant_id={}, operation_id_empty={})",
+                    rec.grant_id,
+                    rec.operation_id.is_empty()
+                ));
+            }
+            inner
+                .pending_refill_ops
+                .insert(rec.grant_id, rec.operation_id.clone());
         }
         "pre_debit" => {
-            if rec.bytes > 0 {
-                st.remaining = (st.remaining - rec.bytes).max(0);
-                st.consumed += rec.bytes;
-                if !replaying && !rec.debit_id.is_empty() {
-                    inner.active_debits.insert(rec.debit_id.clone(), rec.bytes);
-                }
+            if rec.grant_id <= 0 || rec.bytes <= 0 {
+                return Err(format!(
+                    "corrupt pre_debit record (grant_id={}, bytes={})",
+                    rec.grant_id, rec.bytes
+                ));
+            }
+            let st = inner.grants.entry(rec.grant_id).or_default();
+            st.remaining = (st.remaining - rec.bytes).max(0);
+            st.consumed += rec.bytes;
+            if !replaying && !rec.debit_id.is_empty() {
+                inner.active_debits.insert(rec.debit_id.clone(), rec.bytes);
             }
         }
         "refund_unused" => {
-            if rec.bytes > 0 {
-                st.remaining += rec.bytes;
-                st.consumed = (st.consumed - rec.bytes).max(0);
+            if rec.grant_id <= 0 || rec.bytes <= 0 {
+                return Err(format!(
+                    "corrupt refund_unused record (grant_id={}, bytes={})",
+                    rec.grant_id, rec.bytes
+                ));
             }
+            let st = inner.grants.entry(rec.grant_id).or_default();
+            st.remaining += rec.bytes;
+            st.consumed = (st.consumed - rec.bytes).max(0);
         }
         "revoke_grant" => {
+            if rec.grant_id <= 0 {
+                return Err(format!("corrupt revoke_grant record (grant_id={})", rec.grant_id));
+            }
+            let st = inner.grants.entry(rec.grant_id).or_default();
             inner.pending_refill_ops.remove(&rec.grant_id);
             st.revoked = true;
             st.remaining = 0;
@@ -553,11 +624,21 @@ fn apply_grant_record(
         "snapshot_state" => {
             if !rec.slice_id.is_empty() {
                 inner.seen_slices.insert(rec.slice_id.clone());
-            } else if !rec.operation_id.is_empty() && rec.grant_id > 0 {
+            } else if !rec.operation_id.is_empty() {
+                if rec.grant_id <= 0 {
+                    return Err("corrupt snapshot_state pending op with non-positive grant_id".into());
+                }
                 inner
                     .pending_refill_ops
                     .insert(rec.grant_id, rec.operation_id.clone());
             } else {
+                if rec.grant_id <= 0 || rec.bytes < 0 || rec.expires_at_unix < 0 {
+                    return Err(format!(
+                        "corrupt snapshot_state grant record (grant_id={}, bytes={}, expires_at_unix={})",
+                        rec.grant_id, rec.bytes, rec.expires_at_unix
+                    ));
+                }
+                let st = inner.grants.entry(rec.grant_id).or_default();
                 st.remaining = rec.bytes;
                 st.expires_at_unix = rec.expires_at_unix;
                 st.revoked = rec.revoked;
@@ -609,18 +690,26 @@ impl OutboxWal {
         };
         replay_jsonl_verified::<OutboxEntry, _>(&path, |ent| match ent.op.as_str() {
             "put" => {
-                if let Some(r) = ent.receipt {
-                    if !r.receipt_id.is_empty() {
-                        if !inner.pending.contains_key(&r.receipt_id) {
-                            inner.order.push(r.receipt_id.clone());
-                        }
-                        inner.pending.insert(r.receipt_id.clone(), r);
-                    }
+                let Some(r) = ent.receipt else {
+                    return Err("outbox WAL put missing receipt".into());
+                };
+                if r.receipt_id.is_empty() {
+                    return Err("outbox WAL put has empty receipt_id".into());
                 }
+                if !inner.pending.contains_key(&r.receipt_id) {
+                    inner.order.push(r.receipt_id.clone());
+                }
+                inner.pending.insert(r.receipt_id.clone(), r);
                 Ok(())
             }
             "ack" => {
+                if ent.ack_ids.is_empty() {
+                    return Err("outbox WAL ack missing ack_ids".into());
+                }
                 for id in ent.ack_ids {
+                    if id.is_empty() {
+                        return Err("outbox WAL ack contains empty receipt_id".into());
+                    }
                     if inner.pending.remove(&id).is_some() {
                         inner.acked_count += 1;
                     }
@@ -869,17 +958,36 @@ mod tests {
         assert_eq!(wal.remaining(99), 0);
         assert!(wal.has_expired_local_balance(99));
         assert!(wal.needs_refill(99, 100));
-        // Zero-byte expiry-sync slice (when Central quota is 100% reserved) unlocks stranded balance!
-        wal.add_slice("exp-sync-1", 99, 0, 0).unwrap();
+        // Zero-byte expiry-sync slice (when Central quota is 100% reserved) unlocks stranded balance
+        // AND MUST preserve any durable pending refill operation_id for idempotent replay!
+        let op99 = wal.get_or_create_pending_refill_op(99).unwrap();
+        wal.sync_expiry(99, 0).unwrap();
         assert_eq!(wal.remaining(99), 50_000);
         assert!(!wal.has_expired_local_balance(99));
         assert!(!wal.needs_refill(99, 100));
+        assert_eq!(
+            wal.pending_refill_op(99).as_deref(),
+            Some(op99.as_str()),
+            "sync_expiry must preserve durable pending_refill_op for idempotent replay"
+        );
 
-        // Unrecognized accounting op in a valid-JSON WAL line MUST fail open closed without truncating!
+        // Unrecognized accounting op OR corrupt missing-amount pre_debit MUST fail closed without truncating!
         let unk_path = dir.path().join("unknown_op.wal");
         let raw_unk = "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"pre_debit_corrupted\",\"grant_id\":1,\"bytes\":50}\n";
         fs::write(&unk_path, raw_unk).unwrap();
         assert!(GrantWal::open(&unk_path).is_err(), "unknown WAL op must fail recovery closed");
         assert_eq!(fs::read_to_string(&unk_path).unwrap(), raw_unk, "failed WAL open must preserve file intact");
+
+        let zero_debit_path = dir.path().join("zero_pre_debit.wal");
+        let raw_zero = "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"pre_debit\",\"grant_id\":1}\n";
+        fs::write(&zero_debit_path, raw_zero).unwrap();
+        assert!(GrantWal::open(&zero_debit_path).is_err(), "pre_debit with missing/zero bytes must fail recovery closed");
+        assert_eq!(fs::read_to_string(&zero_debit_path).unwrap(), raw_zero);
+
+        let bad_outbox_path = dir.path().join("bad_outbox.wal");
+        let raw_bad_outbox = "{\"op\":\"put\"}\n";
+        fs::write(&bad_outbox_path, raw_bad_outbox).unwrap();
+        assert!(OutboxWal::open(&bad_outbox_path).is_err(), "outbox put missing receipt must fail recovery closed");
+        assert_eq!(fs::read_to_string(&bad_outbox_path).unwrap(), raw_bad_outbox);
     }
 }

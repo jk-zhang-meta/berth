@@ -307,11 +307,6 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 		<-refillSem
 		return nil
 	}
-	opID, err := g.wal.GetOrCreatePendingRefillOp(grantID)
-	if err != nil {
-		<-refillSem
-		return err
-	}
 	syncOnlyFirst := g.wal.HasExpiredLocalBalance(grantID, g.nowFn())
 	want := max(g.sliceBytes, minNeeded)
 	// Run the refill RPC + WAL write in a detached goroutine that OWNS refillSem until completion,
@@ -322,34 +317,53 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 		defer func() { <-refillSem }()
 		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
+		// 1. If unused local bytes are trapped behind a stale cached expiry, sync authoritative
+		//    expiry independently (empty operation_id + wal.SyncExpiry) WITHOUT touching any
+		//    durable pending refill operation_id!
 		if syncOnlyFirst {
-			sliceID, granted, exp, sErr := g.refiller(rpcCtx, grantID, 0, opID)
+			_, _, exp, sErr := g.refiller(rpcCtx, grantID, 0, "")
 			if sErr == nil {
-				if aErr := g.wal.AddSlice(sliceID, grantID, granted, exp); aErr != nil {
+				if aErr := g.wal.SyncExpiry(grantID, exp); aErr != nil {
 					done <- aErr
 					return
 				}
-				if !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
+			}
+		}
+		// 2. If a prior pending refill operation_id exists (e.g., lost reply after Central commit),
+		//    replay THAT exact operation_id first so committed bytes are recovered idempotently
+		//    exactly once even when Central's remaining quota is 0!
+		existingPendingOp := g.wal.PendingRefillOp(grantID)
+		needsRefillNow := g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn())
+		if existingPendingOp == "" && !needsRefillNow {
+			done <- nil
+			return
+		}
+		opID := existingPendingOp
+		if opID == "" {
+			var oErr error
+			opID, oErr = g.wal.GetOrCreatePendingRefillOp(grantID)
+			if oErr != nil {
+				if g.wal.RemainingAt(grantID, g.nowFn()) >= minNeeded {
 					done <- nil
 					return
 				}
-				// Expiry sync unlocked (or confirmed) balance, but we still need fresh bytes;
-				// allocate a fresh pending opID for the byte reservation.
-				nextOp, oErr := g.wal.GetOrCreatePendingRefillOp(grantID)
-				if oErr != nil {
-					done <- oErr
-					return
-				}
-				opID = nextOp
+				done <- oErr
+				return
 			}
 		}
 		sliceID, granted, exp, rErr := g.refiller(rpcCtx, grantID, want, opID)
 		if rErr != nil {
+			// Decide current admission strictly against minNeeded: if recovered/existing
+			// balance already covers minNeeded, treat proactive refill failure as best-effort!
+			if g.wal.RemainingAt(grantID, g.nowFn()) >= minNeeded {
+				done <- nil
+				return
+			}
 			done <- rErr
 			return
 		}
 		if granted == 0 {
-			if aErr := g.wal.AddSlice(sliceID, grantID, 0, exp); aErr != nil {
+			if aErr := g.wal.SyncExpiry(grantID, exp); aErr != nil {
 				done <- aErr
 				return
 			}
@@ -361,6 +375,10 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 			return
 		}
 		if granted < 0 {
+			if g.wal.RemainingAt(grantID, g.nowFn()) >= minNeeded {
+				done <- nil
+				return
+			}
 			done <- edgeproto.ErrGrantSliceExhausted
 			return
 		}

@@ -629,11 +629,15 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 					signalLoss()
 				}
 				deadlineMu.Lock()
+				initialWait := time.Until(deadline)
+				if initialWait <= 0 {
+					deadlineMu.Unlock()
+					// Post-acquisition validation already consumed the entire safeTTL budget:
+					// fail closed synchronously rather than publishing an expired acquisition!
+					releaseFn()
+					return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+				}
 				if !released.Load() {
-					initialWait := time.Until(deadline)
-					if initialWait < time.Millisecond {
-						initialWait = time.Millisecond
-					}
 					deadlineTimer = time.AfterFunc(initialWait, onDeadline)
 				}
 				deadlineMu.Unlock()

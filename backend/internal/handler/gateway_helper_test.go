@@ -2,11 +2,14 @@ package handler
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	pkghttputil "github.com/jk-zhang-meta/berth/internal/pkg/httputil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,4 +158,79 @@ func BenchmarkWrapReleaseOnDone(b *testing.B) {
 		release := wrapReleaseOnDone(ctx, func() {})
 		release()
 	}
+}
+
+// TestWrapReleaseOnDone_DisconnectFirstHoldsSlotUntilUpstreamDrainFinishes verifies R10 P1 #2:
+// When a client disconnects FIRST while a real upstream HTTP request is pending/draining under
+// DetachUpstreamContext + UpstreamSlotFence, wrapReleaseOnDone MUST keep the account slot HELD
+// (blocking sibling acquisition) until the upstream transport attempt finishes & releases!
+func TestWrapReleaseOnDone_DisconnectFirstHoldsSlotUntilUpstreamDrainFinishes(t *testing.T) {
+	headersPending := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(headersPending)
+		select {
+		case <-releaseUpstream:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	fencedCtx := pkghttputil.WithUpstreamSlotFence(clientCtx)
+
+	var slotHeld atomic.Bool
+	slotHeld.Store(true)
+	var releaseCount atomic.Int32
+	accountRelease := wrapReleaseOnDone(fencedCtx, func() {
+		releaseCount.Add(1)
+		slotHeld.Store(false)
+	})
+
+	detached := pkghttputil.DetachUpstreamContext(fencedCtx, 5*time.Second)
+	attemptCtx, attemptRelease := pkghttputil.NewUpstreamAttemptContext(detached, 5*time.Second)
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, srv.URL, nil)
+	require.NoError(t, err)
+
+	doDone := make(chan error, 1)
+	go func() {
+		resp, doErr := srv.Client().Do(req)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		attemptRelease()
+		doDone <- doErr
+	}()
+
+	select {
+	case <-headersPending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive request")
+	}
+
+	// Client disconnects FIRST while upstream headers are still pending (draining).
+	cancelClient()
+	time.Sleep(80 * time.Millisecond)
+
+	// Account slot MUST STILL BE HELD (sibling cannot acquire while provider work runs)!
+	require.True(t, slotHeld.Load(), "account slot must remain held during post-disconnect upstream drain")
+	require.Equal(t, int32(0), releaseCount.Load())
+
+	// Allow upstream to complete its response & release attempt.
+	close(releaseUpstream)
+	select {
+	case doErr := <-doDone:
+		require.NoError(t, doErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("draining upstream request did not complete")
+	}
+
+	// Slot MUST release cleanly once upstream transport finishes, and explicit handler defer is idempotent.
+	require.Eventually(t, func() bool {
+		return !slotHeld.Load() && releaseCount.Load() == 1
+	}, time.Second, 5*time.Millisecond)
+	accountRelease()
+	require.Equal(t, int32(1), releaseCount.Load())
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	pkghttputil "github.com/jk-zhang-meta/berth/internal/pkg/httputil"
 	middleware2 "github.com/jk-zhang-meta/berth/internal/server/middleware"
 	"github.com/jk-zhang-meta/berth/internal/service"
 
@@ -193,6 +194,8 @@ func NewConcurrencyHelper(concurrencyService *service.ConcurrencyService, pingFo
 // wrapReleaseOnDone ensures release runs at most once and still triggers on context cancellation.
 // 用于避免客户端断开或上游超时导致的并发槽位泄漏。
 // 优化：基于 context.AfterFunc 注册回调，避免每请求额外守护 goroutine。
+// 当请求上下文绑定了 UpstreamSlotFence 且仍有上游 HTTP 传输在排空（drain）时，
+// 客户端断开不会提前把并发槽归还 Redis，而是保持持有并续租直至上游尝试结束。
 func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	if releaseFunc == nil {
 		return nil
@@ -201,11 +204,14 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	releaseOnce := func() {
 		once.Do(releaseFunc)
 	}
-	stop := context.AfterFunc(ctx, releaseOnce)
+	fence := pkghttputil.UpstreamSlotFenceFromContext(ctx)
+	stop := context.AfterFunc(ctx, func() {
+		fence.ReleaseOnClientCancel(releaseOnce)
+	})
 
 	return func() {
 		_ = stop()
-		releaseOnce()
+		fence.ReleaseOnReturn(releaseOnce)
 	}
 }
 

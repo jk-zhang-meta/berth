@@ -39,7 +39,8 @@ func RegisterGatewayRoutes(
 		}
 		slotCtx, cancelSlot := context.WithCancelCause(c.Request.Context())
 		defer cancelSlot(nil)
-		c.Request = c.Request.WithContext(service.WithAccountSlotLossCanceler(slotCtx, cancelSlot))
+		fencedCtx := pkghttputil.WithUpstreamSlotFence(service.WithAccountSlotLossCanceler(slotCtx, cancelSlot))
+		c.Request = c.Request.WithContext(fencedCtx)
 		c.Next()
 	})
 	bodyMemoryBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)

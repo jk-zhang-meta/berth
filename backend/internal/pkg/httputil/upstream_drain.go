@@ -20,6 +20,129 @@ type upstreamDrainPolicy struct {
 	timeout time.Duration
 }
 
+type upstreamSlotFenceKey struct{}
+
+// UpstreamSlotFence coordinates gateway account/user concurrency slot release with
+// detached upstream HTTP transport attempts so a client disconnect can NEVER release
+// an account slot back to Redis while an upstream HTTP request is still in-flight or
+// draining for billing!
+//
+// Invariant enforced under mu:
+//   - While active > 0, ReleaseOnClientCancel/ReleaseOnReturn defers slot release until
+//     active drops to 0 (when the upstream attempt finishes / response body closes).
+//   - Once clientReleased == true (client cancelled while active == 0), any racing
+//     TryEnter returns false so NewUpstreamAttemptContext immediately cancels before
+//     sending any bytes upstream.
+type UpstreamSlotFence struct {
+	mu             sync.Mutex
+	active         int
+	clientReleased bool
+	deferred       []func()
+}
+
+// WithUpstreamSlotFence attaches a request-scoped UpstreamSlotFence to ctx.
+// Because DetachUpstreamContext uses context.WithoutCancel, the fence automatically
+// propagates into detached upstream HTTP transport attempts.
+func WithUpstreamSlotFence(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(upstreamSlotFenceKey{}).(*UpstreamSlotFence); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, upstreamSlotFenceKey{}, &UpstreamSlotFence{})
+}
+
+// UpstreamSlotFenceFromContext returns the request's UpstreamSlotFence, if any.
+func UpstreamSlotFenceFromContext(ctx context.Context) *UpstreamSlotFence {
+	if ctx == nil {
+		return nil
+	}
+	fence, _ := ctx.Value(upstreamSlotFenceKey{}).(*UpstreamSlotFence)
+	return fence
+}
+
+// TryEnter registers an in-flight upstream transport attempt. Returns false if the
+// request's client-disconnect slot release has already completed, meaning no new
+// upstream attempt may begin without holding accounted capacity.
+func (f *UpstreamSlotFence) TryEnter() bool {
+	if f == nil {
+		return true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.clientReleased {
+		return false
+	}
+	f.active++
+	return true
+}
+
+// Leave marks an upstream transport attempt finished (error or response body closed).
+// When the final active attempt finishes, any deferred slot releases execute immediately.
+func (f *UpstreamSlotFence) Leave() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	if f.active > 0 {
+		f.active--
+	}
+	var toRun []func()
+	if f.active == 0 && len(f.deferred) > 0 {
+		toRun = f.deferred
+		f.deferred = nil
+	}
+	f.mu.Unlock()
+	for _, fn := range toRun {
+		fn()
+	}
+}
+
+// ReleaseOnClientCancel is invoked when the client request context cancels.
+// If any upstream transport attempt is currently active/draining, release is deferred
+// until Leave() drops active to 0 (keeping capacity accounted & renewed throughout drain).
+// If no upstream attempt is active, clientReleased is set and release executes immediately.
+func (f *UpstreamSlotFence) ReleaseOnClientCancel(fn func()) {
+	if fn == nil {
+		return
+	}
+	if f == nil {
+		fn()
+		return
+	}
+	f.mu.Lock()
+	f.clientReleased = true
+	if f.active > 0 {
+		f.deferred = append(f.deferred, fn)
+		f.mu.Unlock()
+		return
+	}
+	f.mu.Unlock()
+	fn()
+}
+
+// ReleaseOnReturn is invoked when the handler explicitly releases a slot (normal exit or
+// failover retry). It defers release if an upstream attempt is still open, without marking
+// clientReleased so healthy failover retries on the same request can still start attempts.
+func (f *UpstreamSlotFence) ReleaseOnReturn(fn func()) {
+	if fn == nil {
+		return
+	}
+	if f == nil {
+		fn()
+		return
+	}
+	f.mu.Lock()
+	if f.active > 0 {
+		f.deferred = append(f.deferred, fn)
+		f.mu.Unlock()
+		return
+	}
+	f.mu.Unlock()
+	fn()
+}
+
 // DetachUpstreamContext keeps billing reads alive after the client leaves. It
 // records the original cancellation signal without starting a timer or changing
 // existing construction-time release semantics. The transport owns the actual
@@ -44,13 +167,31 @@ func DetachUpstreamContext(ctx context.Context, timeout ...time.Duration) contex
 // throughout the drain window. release must run on error or response-body close.
 func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
+	fence := UpstreamSlotFenceFromContext(parent)
+	if !fence.TryEnter() {
+		cancel()
+		return ctx, cancel
+	}
+	var leaveOnce sync.Once
+	leaveFence := func() {
+		leaveOnce.Do(func() {
+			fence.Leave()
+		})
+	}
 	policy, ok := parent.Value(upstreamDrainKey{}).(upstreamDrainPolicy)
 	if !ok || policy.client.Done() == nil {
-		return ctx, cancel
+		return ctx, func() {
+			cancel()
+			leaveFence()
+		}
 	}
 	if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) {
 		cancel()
-		return ctx, cancel
+		leaveFence()
+		return ctx, func() {
+			cancel()
+			leaveFence()
+		}
 	}
 	timeout := policy.timeout
 	if timeout <= 0 {
@@ -86,5 +227,6 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 		}
 		mu.Unlock()
 		cancel()
+		leaveFence()
 	}
 }

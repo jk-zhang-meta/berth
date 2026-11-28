@@ -26,6 +26,7 @@ type grantWALOp string
 
 const (
 	walOpSliceGranted  grantWALOp = "slice_granted"
+	walOpExpirySynced  grantWALOp = "expiry_synced"
 	walOpPreDebit      grantWALOp = "pre_debit"
 	walOpRefundUnused  grantWALOp = "refund_unused"
 	walOpRevokeGrant   grantWALOp = "revoke_grant"
@@ -192,9 +193,12 @@ func (w *GrantWAL) getOrCreateLocked(grantID int64) *grantState {
 }
 
 func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
-	st := w.getOrCreateLocked(rec.GrantID)
 	switch rec.Op {
 	case walOpSliceGranted:
+		if rec.GrantID <= 0 || rec.Bytes < 0 || rec.ExpiresAtUnix < 0 {
+			return fmt.Errorf("corrupt slice_granted record (grant_id=%d, bytes=%d, expires_at_unix=%d)", rec.GrantID, rec.Bytes, rec.ExpiresAtUnix)
+		}
+		st := w.getOrCreateLocked(rec.GrantID)
 		delete(w.pendingRefillOps, rec.GrantID)
 		if rec.SliceID != "" {
 			if _, dup := w.seenSlices[rec.SliceID]; dup {
@@ -212,41 +216,64 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 		// Always replace cached expiry with Central's authoritative grant expiry
 		// (0 clears any stale R6 bounded timestamp for an unbounded grant!).
 		st.expiresAtUnix = rec.ExpiresAtUnix
-	case walOpRefillPending:
-		if rec.GrantID > 0 && rec.OperationID != "" {
-			w.pendingRefillOps[rec.GrantID] = rec.OperationID
+	case walOpExpirySynced:
+		if rec.GrantID <= 0 || rec.ExpiresAtUnix < 0 {
+			return fmt.Errorf("corrupt expiry_synced record (grant_id=%d, expires_at_unix=%d)", rec.GrantID, rec.ExpiresAtUnix)
 		}
+		st := w.getOrCreateLocked(rec.GrantID)
+		// Persists authoritative expiry WITHOUT clearing pendingRefillOps!
+		st.expiresAtUnix = rec.ExpiresAtUnix
+	case walOpRefillPending:
+		if rec.GrantID <= 0 || rec.OperationID == "" {
+			return fmt.Errorf("corrupt refill_pending record (grant_id=%d, empty_op=%v)", rec.GrantID, rec.OperationID == "")
+		}
+		w.pendingRefillOps[rec.GrantID] = rec.OperationID
 	case walOpPreDebit:
-		if rec.Bytes > 0 {
-			if st.remaining >= rec.Bytes {
-				st.remaining -= rec.Bytes
-			} else {
-				st.remaining = 0
-			}
-			st.consumed += rec.Bytes
-			if !replaying && rec.DebitID != "" {
-				w.activeDebits[rec.DebitID] = rec.Bytes
-			}
+		if rec.GrantID <= 0 || rec.Bytes <= 0 {
+			return fmt.Errorf("corrupt pre_debit record (grant_id=%d, bytes=%d)", rec.GrantID, rec.Bytes)
+		}
+		st := w.getOrCreateLocked(rec.GrantID)
+		if st.remaining >= rec.Bytes {
+			st.remaining -= rec.Bytes
+		} else {
+			st.remaining = 0
+		}
+		st.consumed += rec.Bytes
+		if !replaying && rec.DebitID != "" {
+			w.activeDebits[rec.DebitID] = rec.Bytes
 		}
 	case walOpRefundUnused:
-		if rec.Bytes > 0 {
-			st.remaining += rec.Bytes
-			if st.consumed >= rec.Bytes {
-				st.consumed -= rec.Bytes
-			} else {
-				st.consumed = 0
-			}
+		if rec.GrantID <= 0 || rec.Bytes <= 0 {
+			return fmt.Errorf("corrupt refund_unused record (grant_id=%d, bytes=%d)", rec.GrantID, rec.Bytes)
+		}
+		st := w.getOrCreateLocked(rec.GrantID)
+		st.remaining += rec.Bytes
+		if st.consumed >= rec.Bytes {
+			st.consumed -= rec.Bytes
+		} else {
+			st.consumed = 0
 		}
 	case walOpRevokeGrant:
+		if rec.GrantID <= 0 {
+			return fmt.Errorf("corrupt revoke_grant record (grant_id=%d)", rec.GrantID)
+		}
+		st := w.getOrCreateLocked(rec.GrantID)
 		delete(w.pendingRefillOps, rec.GrantID)
 		st.revoked = true
 		st.remaining = 0
 	case walOpSnapshotState:
 		if rec.SliceID != "" {
 			w.seenSlices[rec.SliceID] = struct{}{}
-		} else if rec.OperationID != "" && rec.GrantID > 0 {
+		} else if rec.OperationID != "" {
+			if rec.GrantID <= 0 {
+				return fmt.Errorf("corrupt snapshot_state pending op (grant_id=%d)", rec.GrantID)
+			}
 			w.pendingRefillOps[rec.GrantID] = rec.OperationID
 		} else {
+			if rec.GrantID <= 0 || rec.Bytes < 0 || rec.ExpiresAtUnix < 0 {
+				return fmt.Errorf("corrupt snapshot_state grant record (grant_id=%d, bytes=%d, expires_at_unix=%d)", rec.GrantID, rec.Bytes, rec.ExpiresAtUnix)
+			}
+			st := w.getOrCreateLocked(rec.GrantID)
 			st.remaining = rec.Bytes
 			st.expiresAtUnix = rec.ExpiresAtUnix
 			st.revoked = rec.Revoked
@@ -280,6 +307,46 @@ func newRandomHexID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// PendingRefillOp returns any durably recorded pending refill operation_id without creating one.
+func (w *GrantWAL) PendingRefillOp(grantID int64) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pendingRefillOps[grantID]
+}
+
+// SyncExpiry durably persists Central's authoritative grant expiry WITHOUT adding bytes
+// or clearing any durable pendingRefillOps[grantID] identity!
+func (w *GrantWAL) SyncExpiry(grantID int64, expiresAt time.Time) error {
+	if grantID <= 0 {
+		return ErrGrantInvalidAmount
+	}
+	var expiresAtUnix int64
+	if !expiresAt.IsZero() {
+		expiresAtUnix = expiresAt.Unix()
+		if expiresAtUnix < 0 {
+			return ErrGrantInvalidAmount
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if st, ok := w.grants[grantID]; ok && st.revoked {
+		return ErrGrantWALRevoked
+	}
+	rec := grantWALRecord{
+		Op:            walOpExpirySynced,
+		GrantID:       grantID,
+		ExpiresAtUnix: expiresAtUnix,
+		TimestampUnix: time.Now().Unix(),
+	}
+	if err := w.appendDurableLocked(rec); err != nil {
+		return err
+	}
+	if err := w.applyRecordLocked(rec, false); err != nil {
+		return err
+	}
+	return nil
 }
 
 // GetOrCreatePendingRefillOp durably persists an idempotent operation_id for grantID BEFORE

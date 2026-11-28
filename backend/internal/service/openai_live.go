@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/logger"
@@ -32,11 +33,21 @@ const (
 	liveSidebandDialTimeout       = 15 * time.Second
 )
 
-// liveLeaseRefreshInterval、liveObserverStoreRetryInterval 与 liveObserverRetryInterval 是 var 以便测试覆盖。
+// liveLeaseRefreshInterval、liveObserverStoreRetryInterval、liveObserverRetryInterval
+// 与 liveProviderMaxSessionDuration 是 var 以便测试覆盖。
 var (
 	liveLeaseRefreshInterval       = 20 * time.Second
 	liveObserverStoreRetryInterval = time.Second
 	liveObserverRetryInterval      = time.Second
+	liveProviderMaxSessionDuration = defaultLiveMaxSessionDuration
+
+	// errLiveProviderClosed marks confirmed upstream media termination (either
+	// an upstream session.closed/ended/normal-close frame or a confirmed
+	// session.close WriteFrame to the sideband).
+	errLiveProviderClosed = errors.New("openai live provider media closed")
+	// errLiveCloseUnconfirmed marks that termination was requested (local
+	// expiry or lease loss) but upstream sideband delivery could not be confirmed.
+	errLiveCloseUnconfirmed = errors.New("openai live close unconfirmed")
 )
 
 type liveLeaseRefreshResult uint8
@@ -257,9 +268,45 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			return nil, ErrLiveConcurrencyFull
 		}
 
+		// Start Live lease renewal IMMEDIATELY upon acquisition (BEFORE the upstream SDP
+		// handshake and SaveLiveCall) and hand off cleanly into observeLiveCall so a slow
+		// provider response or controller claim can NEVER let the 60s Live lease expire!
+		provisional := &LiveCallRecord{
+			AccountID:       account.ID,
+			ParentAccountID: parentAccountID,
+			APIKeyID:        identity.APIKeyID,
+			UserID:          identity.UserID,
+			LeaseID:         leaseID,
+		}
+		createKeepAliveStop := make(chan struct{})
+		createKeepAliveDone := make(chan struct{})
+		var stopCreateOnce sync.Once
+		stopCreateKeepAlive := func() {
+			stopCreateOnce.Do(func() {
+				close(createKeepAliveStop)
+			})
+		}
+		go func(rec *LiveCallRecord) {
+			defer close(createKeepAliveDone)
+			ticker := time.NewTicker(liveLeaseRefreshInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-createKeepAliveStop:
+					return
+				case <-ticker.C:
+					if s.refreshLiveLeaseDetailed(rec) == liveLeaseRefreshLost {
+						return
+					}
+				}
+			}
+		}(provisional)
+
 		created, createErr := s.createUpstreamLiveCall(ctx, account, request, attestation)
 		selection.ReleaseFunc()
 		if createErr != nil {
+			stopCreateKeepAlive()
+			<-createKeepAliveDone
 			s.releaseLiveLease(account.ID, parentAccountID, identity.UserID, identity.APIKeyID, leaseID)
 			if !s.shouldFailoverLiveCreateError(account, createErr) {
 				return nil, createErr
@@ -295,11 +342,13 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 		mappingTTL := s.liveMaxSessionDuration() + 5*time.Minute
 		if saveErr := store.SaveLiveCall(ctx, record, mappingTTL); saveErr != nil {
+			stopCreateKeepAlive()
+			<-createKeepAliveDone
 			s.releaseLiveLease(account.ID, parentAccountID, identity.UserID, identity.APIKeyID, leaseID)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
 		created.Account = account
-		go s.observeLiveCall(record)
+		go s.observeLiveCallWithHandoff(record, stopCreateKeepAlive)
 		return created, nil
 	}
 	if lastErr != nil {
@@ -577,11 +626,34 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 	}
 
 	// observer 轮询到接管状态后会关闭旧控制连接；同一个 call 可重新加入。
+	// Keep Live lease renewal active across controller handoff so neither a slow
+	// handoff nor a transient Redis error drops capacity prematurely.
+	handoffStop := make(chan struct{})
+	handoffDone := make(chan struct{})
+	var handoffLost int32
+	go func() {
+		defer close(handoffDone)
+		ticker := time.NewTicker(liveLeaseRefreshInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-handoffStop:
+				return
+			case <-ticker.C:
+				if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
+					handoffLost = 1
+					return
+				}
+			}
+		}
+	}()
 	time.Sleep(liveObserverPollInterval)
+	close(handoffStop)
+	<-handoffDone
 	if _, cacheErr := s.liveConcurrencyCache(); cacheErr == nil {
-		if !s.refreshLiveLease(record) {
+		if handoffLost != 0 || s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
 			_, _ = store.ReleaseLiveController(context.Background(), record.CallHash, owner)
-			s.finalizeLiveCall(record)
+			go s.confirmLiveCloseAndFinalize(record)
 			return ErrLiveUnavailable
 		}
 	}
@@ -590,6 +662,10 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 	dialCancel()
 	if err != nil {
 		_, _ = store.ReleaseLiveController(context.Background(), record.CallHash, owner)
+		if errors.Is(err, ErrLiveCallNotFound) {
+			s.finalizeLiveCall(record)
+			return err
+		}
 		go s.observeLiveCall(record)
 		return err
 	}
@@ -636,24 +712,59 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 	runErr := s.runLiveController(proxyCtx, record, upstream, errCh)
 	cancel()
 	_, _ = store.ReleaseLiveController(context.Background(), record.CallHash, owner)
-	if liveSessionEnded(runErr) || !time.Now().Before(record.ExpiresAt) {
+	confirmedClosed := errors.Is(runErr, ErrLiveCallNotFound) || errors.Is(runErr, errLiveProviderClosed)
+	hardExpired := !time.Now().Before(s.liveProviderHardExpiry(record))
+	if confirmedClosed || hardExpired {
 		s.finalizeLiveCall(record)
+		return runErr
+	}
+	if liveSessionEnded(runErr) || !time.Now().Before(record.ExpiresAt) {
+		go s.confirmLiveCloseAndFinalize(record)
 		return runErr
 	}
 	go s.observeLiveCall(record)
 	return runErr
 }
 
-// liveSessionEnded 判断控制连接的退出原因是否意味着会话已终结（应 finalize：写
-// usage log 并释放租约），而不是可以交给 observer 重连的临时错误。
-//
-// ErrLiveUnavailable 在控制循环里只会来自租约续租失败。RefreshLiveLease 的 Lua 在
-// leaseID 被 GC 后不会重新写入，重连也拿不回并发槽 —— 若按临时错误重试，会话会以
-// 约 1 秒一轮的节奏空转到 ExpiresAt，期间持着上游连接却不计入任何并发限制。
+func sendLiveSessionClose(upstream liveFrameConn) bool {
+	if upstream == nil {
+		return false
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return upstream.WriteFrame(closeCtx, coderws.MessageText, []byte(`{"type":"session.close"}`)) == nil
+}
+
+// liveProviderHardExpiry returns the provider-enforced maximum lifetime for a Live
+// media call. When local Gateway.Live.MaxSessionDurationSeconds is configured shorter
+// than liveProviderMaxSessionDuration, record.ExpiresAt triggers active session.close
+// while liveProviderHardExpiry prevents releasing capacity early if sideband close
+// cannot be confirmed during an outage.
+func (s *OpenAIGatewayService) liveProviderHardExpiry(record *LiveCallRecord) time.Time {
+	if record == nil {
+		return time.Time{}
+	}
+	if s != nil && s.cfg != nil && s.cfg.Gateway.Live.MaxSessionDurationSeconds > 0 {
+		configured := time.Duration(s.cfg.Gateway.Live.MaxSessionDurationSeconds) * time.Second
+		if configured < liveProviderMaxSessionDuration && !record.CreatedAt.IsZero() {
+			hard := record.CreatedAt.Add(liveProviderMaxSessionDuration)
+			if record.ExpiresAt.After(hard) {
+				return record.ExpiresAt
+			}
+			return hard
+		}
+	}
+	return record.ExpiresAt
+}
+
+// liveSessionEnded 判断控制连接的退出原因是否意味着会话已终结（应触发终止与 finalize），
+// 而不是可以交给 observer 重连的临时错误。
 func liveSessionEnded(err error) bool {
 	return errors.Is(err, ErrLiveCallNotFound) ||
 		errors.Is(err, ErrLiveUnavailable) ||
-		errors.Is(err, context.DeadlineExceeded)
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errLiveProviderClosed) ||
+		errors.Is(err, errLiveCloseUnconfirmed)
 }
 
 func (s *OpenAIGatewayService) runLiveController(
@@ -673,19 +784,35 @@ func (s *OpenAIGatewayService) runLiveController(
 		case err := <-errCh:
 			return err
 		case <-maxTimer.C:
-			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = upstream.WriteFrame(closeCtx, coderws.MessageText, []byte(`{"type":"session.close"}`))
-			cancel()
-			return context.DeadlineExceeded
+			if sendLiveSessionClose(upstream) {
+				return fmt.Errorf("%w: %w", errLiveProviderClosed, context.DeadlineExceeded)
+			}
+			return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, context.DeadlineExceeded)
 		case <-refreshTicker.C:
-			if !s.refreshLiveLease(record) {
-				return ErrLiveUnavailable
+			// Only terminate on definite ownership loss; transient Redis errors MUST keep
+			// retrying instead of finalizing an active WebRTC media call prematurely!
+			if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
+				if sendLiveSessionClose(upstream) {
+					return fmt.Errorf("%w: %w", errLiveProviderClosed, ErrLiveUnavailable)
+				}
+				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, ErrLiveUnavailable)
 			}
 		}
 	}
 }
 
 func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
+	s.observeLiveCallWithHandoff(record, nil)
+}
+
+func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord, stopCreateKeepAlive func()) {
+	stopHandoff := func() {
+		if stopCreateKeepAlive != nil {
+			stopCreateKeepAlive()
+			stopCreateKeepAlive = nil
+		}
+	}
+	defer stopHandoff()
 	if record == nil {
 		return
 	}
@@ -696,10 +823,8 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 	owner := uuid.NewString()
 	claimed, claimErr := store.ClaimLiveController(context.Background(), record.CallHash, LiveControllerObserver, owner)
 	if claimErr != nil {
-		// store 报错时无法确认控制权归属，不能静默退出：若 claim 实际已生效而
-		// observer 消失，租约与 usage log 都会丢。兜底 finalize 是幂等的，即使
-		// 控制权在他人手上也只会在到期后落一次库。
-		s.finalizeLiveCallAfterExpiry(record)
+		// store 报错时无法确认控制权归属，不能静默退出：保持续租并移交给兜底关闭/到期逻辑。
+		s.finalizeLiveCallAfterExpiryWithHandoff(record, stopHandoff)
 		return
 	}
 	if !claimed {
@@ -711,10 +836,12 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 	obsCtx, cancelObs := context.WithCancelCause(context.Background())
 	defer cancelObs(nil)
 	leaseKeeperDone := make(chan struct{})
+	keeperStarted := make(chan struct{})
 	go func(initial *LiveCallRecord) {
 		defer close(leaseKeeperDone)
 		ticker := time.NewTicker(liveLeaseRefreshInterval)
 		defer ticker.Stop()
+		close(keeperStarted)
 		for {
 			select {
 			case <-obsCtx.Done():
@@ -724,7 +851,7 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 					cancelObs(context.DeadlineExceeded)
 					return
 				}
-				// Only cancel & finalize on definite lease loss (or unparented legacy record);
+				// Only cancel on definite lease loss (or unparented legacy record);
 				// keep retrying across transient Redis I/O blips so live WebRTC media never
 				// drops its child/parent reservation prematurely while still running!
 				if s.refreshLiveLeaseDetailed(initial) == liveLeaseRefreshLost {
@@ -734,12 +861,26 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 			}
 		}
 	}(record)
+	<-keeperStarted
+	stopHandoff()
+
+	endOrConfirmClose := func(runErr error) {
+		confirmedClosed := errors.Is(runErr, ErrLiveCallNotFound) || errors.Is(runErr, errLiveProviderClosed)
+		hardExpired := !time.Now().Before(s.liveProviderHardExpiry(record))
+		if confirmedClosed || hardExpired {
+			s.finalizeLiveCall(record)
+			return
+		}
+		cancelObs(nil)
+		<-leaseKeeperDone
+		s.confirmLiveCloseAndFinalize(record)
+	}
 
 	storeErrStreak := 0
 	for {
 		if obsErr := context.Cause(obsCtx); obsErr != nil {
 			if liveSessionEnded(obsErr) {
-				s.finalizeLiveCall(record)
+				endOrConfirmClose(obsErr)
 			}
 			return
 		}
@@ -749,8 +890,7 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 			if errors.Is(getErr, ErrLiveCallNotFound) {
 				return
 			}
-			// store 抖动不等于控制权被接管：有限次重试；仍失败则按
-			// record.ExpiresAt 兜底 finalize，保证 usage log 与租约释放不丢。
+			// store 抖动不等于控制权被接管：有限次重试；仍失败则转入续租+确认关闭/硬到期兜底。
 			storeErrStreak++
 			if storeErrStreak >= liveObserverStoreRetryLimit {
 				cancelObs(nil)
@@ -760,8 +900,8 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 			}
 			select {
 			case <-obsCtx.Done():
-				if liveSessionEnded(context.Cause(obsCtx)) {
-					s.finalizeLiveCall(record)
+				if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
+					endOrConfirmClose(cause)
 				}
 				return
 			case <-time.After(liveObserverStoreRetryInterval):
@@ -774,22 +914,26 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 			return
 		}
 		if !time.Now().Before(record.ExpiresAt) {
-			s.finalizeLiveCall(record)
+			endOrConfirmClose(context.DeadlineExceeded)
 			return
 		}
 		dialCtx, dialCancel := context.WithTimeout(obsCtx, liveSidebandDialTimeout)
 		upstream, dialErr := s.dialLiveSideband(dialCtx, record)
 		dialCancel()
 		if dialErr != nil {
+			if errors.Is(dialErr, ErrLiveCallNotFound) {
+				s.finalizeLiveCall(record)
+				return
+			}
 			if obsErr := context.Cause(obsCtx); obsErr != nil {
 				if liveSessionEnded(obsErr) {
-					s.finalizeLiveCall(record)
+					endOrConfirmClose(obsErr)
 				}
 				return
 			}
 			if !s.waitForLiveObserverRetryCtx(obsCtx, record) {
-				if liveSessionEnded(context.Cause(obsCtx)) {
-					s.finalizeLiveCall(record)
+				if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
+					endOrConfirmClose(cause)
 				}
 				return
 			}
@@ -801,12 +945,16 @@ func (s *OpenAIGatewayService) observeLiveCall(record *LiveCallRecord) {
 			return
 		}
 		if liveSessionEnded(runErr) || liveSessionEnded(context.Cause(obsCtx)) {
-			s.finalizeLiveCall(record)
+			if liveSessionEnded(runErr) {
+				endOrConfirmClose(runErr)
+			} else {
+				endOrConfirmClose(context.Cause(obsCtx))
+			}
 			return
 		}
 		if !s.waitForLiveObserverRetryCtx(obsCtx, record) {
-			if liveSessionEnded(context.Cause(obsCtx)) {
-				s.finalizeLiveCall(record)
+			if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
+				endOrConfirmClose(cause)
 			}
 			return
 		}
@@ -842,15 +990,18 @@ func (s *OpenAIGatewayService) runLiveObserverConnection(parentCtx context.Conte
 	maxTimer := time.NewTimer(time.Until(record.ExpiresAt))
 	defer maxTimer.Stop()
 	store, _ := s.liveStore()
+	attemptClose := func(cause error) error {
+		if sendLiveSessionClose(upstream) {
+			return fmt.Errorf("%w: %w", errLiveProviderClosed, cause)
+		}
+		return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+	}
 	for {
 		select {
 		case <-parentCtx.Done():
 			cause := context.Cause(parentCtx)
 			if liveSessionEnded(cause) {
-				// Best-effort upstream media termination before releasing local capacity!
-				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = upstream.WriteFrame(closeCtx, coderws.MessageText, []byte(`{"type":"session.close"}`))
-				closeCancel()
+				return attemptClose(cause)
 			}
 			return cause
 		case payload := <-frameCh:
@@ -859,6 +1010,15 @@ func (s *OpenAIGatewayService) runLiveObserverConnection(parentCtx context.Conte
 				return ErrLiveCallNotFound
 			}
 		case err := <-errCh:
+			if errors.Is(err, ErrLiveCallNotFound) {
+				return ErrLiveCallNotFound
+			}
+			// Prioritize parentCtx termination over a racing reader error caused by
+			// ctx cancellation so we still attempt session.close and NEVER discard
+			// a failed close write!
+			if cause := context.Cause(parentCtx); liveSessionEnded(cause) {
+				return attemptClose(cause)
+			}
 			return err
 		case <-controllerTicker.C:
 			controller, err := store.GetLiveController(context.Background(), record.CallHash)
@@ -869,10 +1029,7 @@ func (s *OpenAIGatewayService) runLiveObserverConnection(parentCtx context.Conte
 				return ErrLiveControllerChanged
 			}
 		case <-maxTimer.C:
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = upstream.WriteFrame(closeCtx, coderws.MessageText, []byte(`{"type":"session.close"}`))
-			closeCancel()
-			return context.DeadlineExceeded
+			return attemptClose(context.DeadlineExceeded)
 		}
 	}
 }
@@ -900,23 +1057,105 @@ func (s *OpenAIGatewayService) waitForLiveObserverRetryCtx(ctx context.Context, 
 	return getErr == nil && controller == LiveControllerObserver
 }
 
-// finalizeLiveCallAfterExpiry 是 store 持续报错、observer 无法继续观察时的兜底：
-// 在等待会话最长时限 ExpiresAt 期间仍按 liveLeaseRefreshInterval 持续尝试续租，
-// 避免 Redis 恢复后 60 秒 Live 租约过早过期而允许并发超发；若检测到控制权已交接
-// 给 proxy 或会话已关闭则提前退出，最迟在到期时 finalize。
-func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiry(record *LiveCallRecord) {
+// tryConfirmLiveProviderClose dials the upstream sideband and attempts to deliver
+// {"type":"session.close"}. Returns true ONLY when the provider confirms closure
+// (ErrLiveCallNotFound on dial OR WriteFrame succeeds).
+func (s *OpenAIGatewayService) tryConfirmLiveProviderClose(record *LiveCallRecord) bool {
+	if s == nil || record == nil || s.openaiWSPassthroughDialer == nil || s.accountRepo == nil {
+		return false
+	}
+	dialCtx, cancel := context.WithTimeout(context.Background(), liveSidebandDialTimeout)
+	upstream, err := s.dialLiveSideband(dialCtx, record)
+	cancel()
+	if err != nil {
+		return errors.Is(err, ErrLiveCallNotFound)
+	}
+	ok := sendLiveSessionClose(upstream)
+	_ = upstream.Close()
+	return ok
+}
+
+// confirmLiveCloseAndFinalize actively retries upstream sideband termination while
+// keeping child+parent Live lease renewal alive until EITHER upstream termination is
+// confirmed OR the provider-enforced maximum lifetime (liveProviderHardExpiry) elapses.
+func (s *OpenAIGatewayService) confirmLiveCloseAndFinalize(record *LiveCallRecord) {
 	if record == nil {
 		return
 	}
-	if wait := time.Until(record.ExpiresAt); wait > 0 {
+	if s.tryConfirmLiveProviderClose(record) {
+		s.finalizeLiveCall(record)
+		return
+	}
+	hardExpiry := s.liveProviderHardExpiry(record)
+	if wait := time.Until(hardExpiry); wait > 0 {
+		hardTimer := time.NewTimer(wait)
+		defer hardTimer.Stop()
+		refreshTicker := time.NewTicker(liveLeaseRefreshInterval)
+		defer refreshTicker.Stop()
+		retryTicker := time.NewTicker(liveObserverRetryInterval)
+		defer retryTicker.Stop()
+		store, _ := s.liveStore()
+		for {
+			select {
+			case <-hardTimer.C:
+				_ = s.tryConfirmLiveProviderClose(record)
+				s.finalizeLiveCall(record)
+				return
+			case <-refreshTicker.C:
+				if store != nil {
+					ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
+					if errors.Is(err, ErrLiveCallNotFound) || (err == nil && ctrl == LiveControllerClosed) {
+						return
+					}
+				}
+				_ = s.refreshLiveLeaseDetailed(record)
+			case <-retryTicker.C:
+				if store != nil {
+					ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
+					if errors.Is(err, ErrLiveCallNotFound) || (err == nil && ctrl == LiveControllerClosed) {
+						return
+					}
+				}
+				if s.tryConfirmLiveProviderClose(record) {
+					s.finalizeLiveCall(record)
+					return
+				}
+			}
+		}
+	}
+	s.finalizeLiveCall(record)
+}
+
+// finalizeLiveCallAfterExpiry 是 store 持续报错、observer 无法继续观察时的兜底：
+// 在等待提供商硬性会话上限 liveProviderHardExpiry 期间持续按 liveLeaseRefreshInterval
+// 尝试续租；到达本地 ExpiresAt 或检测到租约丢失时先尝试通过 sideband 确认关闭上游媒体，
+// 仅在确认关闭或达到提供商硬性生命周期上限时才释放并发容量。
+func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiry(record *LiveCallRecord) {
+	s.finalizeLiveCallAfterExpiryWithHandoff(record, nil)
+}
+
+func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithHandoff(record *LiveCallRecord, onStarted func()) {
+	if record == nil {
+		if onStarted != nil {
+			onStarted()
+		}
+		return
+	}
+	hardExpiry := s.liveProviderHardExpiry(record)
+	if wait := time.Until(hardExpiry); wait > 0 {
 		expTimer := time.NewTimer(wait)
 		defer expTimer.Stop()
 		refreshTicker := time.NewTicker(liveLeaseRefreshInterval)
 		defer refreshTicker.Stop()
+		if onStarted != nil {
+			onStarted()
+			onStarted = nil
+		}
 		store, _ := s.liveStore()
 		for {
 			select {
 			case <-expTimer.C:
+				_ = s.tryConfirmLiveProviderClose(record)
 				s.finalizeLiveCall(record)
 				return
 			case <-refreshTicker.C:
@@ -929,13 +1168,21 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiry(record *LiveCallRecor
 						return
 					}
 				}
-				if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
-					s.finalizeLiveCall(record)
-					return
+				leaseRes := s.refreshLiveLeaseDetailed(record)
+				localExpired := !time.Now().Before(record.ExpiresAt)
+				if leaseRes == liveLeaseRefreshLost || localExpired {
+					if s.tryConfirmLiveProviderClose(record) {
+						s.finalizeLiveCall(record)
+						return
+					}
 				}
 			}
 		}
 	}
+	if onStarted != nil {
+		onStarted()
+	}
+	_ = s.tryConfirmLiveProviderClose(record)
 	s.finalizeLiveCall(record)
 }
 

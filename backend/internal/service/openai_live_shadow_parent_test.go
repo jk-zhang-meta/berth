@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	coderws "github.com/coder/websocket"
 	"github.com/jk-zhang-meta/berth/internal/config"
 	pkghttputil "github.com/jk-zhang-meta/berth/internal/pkg/httputil"
 	"github.com/stretchr/testify/require"
@@ -235,12 +236,55 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		ExpiresAt: time.Now().Add(time.Minute),
 	}, conn)
 	require.ErrorIs(t, runErr, ErrLiveUnavailable)
+	require.ErrorIs(t, runErr, errLiveProviderClosed)
 	select {
 	case frame := <-conn.writes:
 		require.JSONEq(t, `{"type":"session.close"}`, string(frame.payload))
 	default:
 		t.Fatal("expected connected observer to send upstream session.close on lease loss")
 	}
+
+	// Verify runLiveController does NOT terminate on transient Redis refresh errors, AND
+	// if session.close WriteFrame fails, returns errLiveCloseUnconfirmed instead of claiming closed!
+	transientCache := &liveRefreshErrorTestCache{errOnce: errors.New("redis blip")}
+	transientSvc := &OpenAIGatewayService{
+		concurrencyService: NewConcurrencyService(transientCache),
+	}
+	ctrlConn := newLiveTestFrameConn()
+	ctrlErrCh := make(chan error, 1)
+	ctrlDone := make(chan error, 1)
+	go func() {
+		ctrlDone <- transientSvc.runLiveController(context.Background(), &LiveCallRecord{
+			CallID:          "call-transient",
+			CallHash:        hashLiveCallID("call-transient"),
+			AccountID:       child1ID,
+			ParentAccountID: 0,
+			LeaseID:         "lease-transient",
+			CreatedAt:       time.Now(),
+			ExpiresAt:       time.Now().Add(200 * time.Millisecond),
+		}, ctrlConn, ctrlErrCh)
+	}()
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case err := <-ctrlDone:
+		t.Fatalf("transient Redis refresh error must NOT terminate active Live controller, got: %v", err)
+	default:
+	}
+	ctrlErrCh <- ErrLiveCallNotFound
+	require.ErrorIs(t, <-ctrlDone, ErrLiveCallNotFound)
+	require.GreaterOrEqual(t, transientCache.calls.Load(), int32(2), "controller must retry refresh after transient Redis error")
+
+	// Verify failed session.close WriteFrame before provider hard expiry returns errLiveCloseUnconfirmed!
+	failingConn := &liveFailingWriteFrameConn{writeErr: errors.New("broken pipe")}
+	failCtx, cancelFail := context.WithCancelCause(context.Background())
+	cancelFail(ErrLiveUnavailable)
+	failErr := svc.runLiveObserverConnection(failCtx, &LiveCallRecord{
+		CallID:    "call-fail-close",
+		CallHash:  hashLiveCallID("call-fail-close"),
+		ExpiresAt: time.Now().Add(time.Minute),
+	}, failingConn)
+	require.ErrorIs(t, failErr, errLiveCloseUnconfirmed)
+	require.NotErrorIs(t, failErr, errLiveProviderClosed)
 
 	// Surviving pre-R7 legacy shadow record (`ParentAccountID == 0`) MUST fail closed on refresh!
 	legacyRec := &LiveCallRecord{
@@ -267,6 +311,34 @@ type liveTestDialerFunc func(ctx context.Context, targetURL string, headers http
 func (f liveTestDialerFunc) Dial(ctx context.Context, targetURL string, headers http.Header, proxyURL string) (openAIWSClientConn, int, http.Header, error) {
 	return f(ctx, targetURL, headers, proxyURL)
 }
+
+type liveRefreshErrorTestCache struct {
+	liveTestConcurrencyCache
+	errOnce error
+	calls   atomic.Int32
+}
+
+func (c *liveRefreshErrorTestCache) RefreshLiveLease(_ context.Context, _, _, _ int64, _ string) (bool, error) {
+	if c.calls.Add(1) == 1 && c.errOnce != nil {
+		return false, c.errOnce
+	}
+	return true, nil
+}
+
+type liveFailingWriteFrameConn struct {
+	writeErr error
+}
+
+func (c *liveFailingWriteFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	<-ctx.Done()
+	return 0, nil, ctx.Err()
+}
+
+func (c *liveFailingWriteFrameConn) WriteFrame(_ context.Context, _ coderws.MessageType, _ []byte) error {
+	return c.writeErr
+}
+
+func (c *liveFailingWriteFrameConn) Close() error { return nil }
 
 type renewableLossTestCache struct {
 	ConcurrencyCache
@@ -370,14 +442,35 @@ func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing
 		}
 
 		// Independent watchdog MUST cancel BOTH SlotCtx and reqCtx BEFORE unblock is closed!
+		// Await BOTH Done channels under one deadline so valid scheduling between cancelSlot
+		// and reqLossCancel can never flake the assertion.
+		deadline := time.After(time.Second)
 		select {
 		case <-res.SlotCtx.Done():
 			require.ErrorIs(t, context.Cause(res.SlotCtx), ErrAccountSlotLost)
-		case <-time.After(time.Second):
+		case <-deadline:
 			t.Fatal("expected safeTTL watchdog to cancel SlotCtx while RefreshAccountSlot is blocked")
 		}
-		require.ErrorIs(t, context.Cause(reqCtx), ErrAccountSlotLost)
+		select {
+		case <-reqCtx.Done():
+			require.ErrorIs(t, context.Cause(reqCtx), ErrAccountSlotLost)
+		case <-deadline:
+			t.Fatal("expected safeTTL watchdog to cancel reqCtx while RefreshAccountSlot is blocked")
+		}
 		require.Equal(t, int32(1), cache.refreshHits.Load())
+	})
+
+	t.Run("post-acquisition validation consuming full safeTTL fails closed synchronously", func(t *testing.T) {
+		cache := &renewableLossTestCache{ttlSec: 30}
+		svc := NewConcurrencyService(cache)
+		svc.SetAccountCapValidator(func(_ context.Context, _ int64) (AccountCapSnapshot, error) {
+			// Exceed the 200ms test safeTTL so deadline is already expired before watchdog setup.
+			time.Sleep(240 * time.Millisecond)
+			return AccountCapSnapshot{Active: true, MaxConcurrency: 2}, nil
+		})
+		res, err := svc.AcquireAccountSlot(context.Background(), 26, 2)
+		require.NoError(t, err)
+		require.False(t, res.Acquired, "must NOT publish Acquired=true when safeTTL already elapsed during validation")
 	})
 
 	t.Run("ErrAccountSlotLost aborts real upstream HTTP request waiting on headers immediately", func(t *testing.T) {
