@@ -41,6 +41,7 @@ var (
 	liveObserverRetryInterval      = time.Second
 	liveProviderMaxSessionDuration = defaultLiveMaxSessionDuration
 	liveCloseAckTimeout            = 2 * time.Second
+	liveClaimRPCTimeout            = 15 * time.Second
 
 	// errLiveProviderClosed marks confirmed upstream media termination (either
 	// an upstream session.closed/ended/normal-close frame, HTTP 404/410 sideband
@@ -386,6 +387,27 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
+		// Re-check definite lease loss AFTER SaveLiveCall too: if the keeper signaled loss
+		// during the Redis save RPC, NEVER publish SDP to the HTTP handler! Mark the mapping
+		// closed immediately and hand off directly to provider close confirmation!
+		postSaveLost := false
+		select {
+		case <-createLeaseLost:
+			postSaveLost = true
+		default:
+		}
+		if !postSaveLost {
+			if _, cacheErr := s.liveConcurrencyCache(); cacheErr == nil {
+				if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
+					postSaveLost = true
+				}
+			}
+		}
+		if postSaveLost {
+			_, _ = store.MarkLiveCallClosed(context.Background(), record.CallHash, liveClosedRecordTTL)
+			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
+			return nil, ErrLiveUnavailable
+		}
 		created.Account = account
 		go s.observeLiveCallWithHandoff(record, stopCreateKeepAlive)
 		return created, nil
@@ -689,24 +711,30 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 		return err
 	}
 	owner := uuid.NewString()
-	claimed, err := store.ClaimLiveController(ctx, record.CallHash, LiveControllerProxy, owner)
+	// Start Live lease renewal BEFORE ClaimLiveController AND bound the claim RPC timeout
+	// well below the 60s Live lease TTL: if Redis commits controller=proxy (causing the
+	// observer to exit) while the claim reply stalls or drops, lease renewal stays continuous
+	// with ZERO gap!
+	stopClaimKeepAlive, claimLeaseLost, claimKeepAliveDone := s.startLiveLeaseKeepAlive(record)
+	claimCtx, claimCancel := context.WithTimeout(ctx, liveClaimRPCTimeout)
+	claimed, err := store.ClaimLiveController(claimCtx, record.CallHash, LiveControllerProxy, owner)
+	claimCancel()
 	if err != nil {
-		// Ambiguous Redis reply: Redis may have committed controller=proxy with `owner`
-		// before dropping the connection, causing the observer to observe `proxy` and exit!
-		// Start an independent keepalive + owner-aware recovery worker so the Live lease
-		// continues renewing while ReleaseLiveController(owner) retries and restores observer!
-		stopClaimRecovery, _, _ := s.startLiveLeaseKeepAlive(record)
-		go s.finalizeLiveCallAfterExpiryWithOwner(record, stopClaimRecovery, owner)
+		// Ambiguous Redis reply: hand off to the single bounded per-callHash recovery worker
+		// so repeated reconnect failures never multiply recovery goroutines/keepers while
+		// preserving every outstanding owner release!
+		s.enqueueAmbiguousClaimRecovery(record, stopClaimKeepAlive, owner)
 		return err
 	}
 	if !claimed {
+		stopClaimKeepAlive()
+		<-claimKeepAliveDone
 		return ErrLiveControllerChanged
 	}
 
 	// observer 轮询到接管状态后会关闭旧控制连接；同一个 call 可重新加入。
-	// Keep Live lease renewal active across controller handoff AND dialLiveSideband so neither
-	// a slow handoff nor a slow upstream sideband dial drops capacity prematurely.
-	stopDialKeepAlive, dialLeaseLost, dialKeepAliveDone := s.startLiveLeaseKeepAlive(record)
+	// Reuse the already-running lease keeper across controller handoff AND dialLiveSideband.
+	stopDialKeepAlive, dialLeaseLost, dialKeepAliveDone := stopClaimKeepAlive, claimLeaseLost, claimKeepAliveDone
 	time.Sleep(liveObserverPollInterval)
 	if _, cacheErr := s.liveConcurrencyCache(); cacheErr == nil {
 		lostDuringWait := false
@@ -1361,6 +1389,198 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiry(record *LiveCallRecor
 
 func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithHandoff(record *LiveCallRecord, onStarted func()) {
 	s.finalizeLiveCallAfterExpiryWithOwner(record, onStarted, "")
+}
+
+type liveCallClaimRecovery struct {
+	mu      sync.Mutex
+	owners  []string
+	stopped bool
+}
+
+// enqueueAmbiguousClaimRecovery bounds ambiguous ProxyLiveSideband claim recovery to AT MOST
+// ONE active keeper/release worker per callHash while preserving every outstanding ambiguous
+// owner decision so repeated Redis write failures can never multiply recovery goroutines.
+func (s *OpenAIGatewayService) enqueueAmbiguousClaimRecovery(
+	record *LiveCallRecord,
+	onStarted func(),
+	staleProxyOwner string,
+) {
+	if record == nil || staleProxyOwner == "" {
+		if onStarted != nil {
+			onStarted()
+		}
+		return
+	}
+	for {
+		if existingAny, ok := s.liveClaimRecovery.Load(record.CallHash); ok {
+			state := existingAny.(*liveCallClaimRecovery)
+			state.mu.Lock()
+			if !state.stopped {
+				dup := false
+				for _, cur := range state.owners {
+					if cur == staleProxyOwner {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					state.owners = append(state.owners, staleProxyOwner)
+				}
+				state.mu.Unlock()
+				// Single existing worker already owns the lease keeper for this callHash.
+				if onStarted != nil {
+					onStarted()
+				}
+				return
+			}
+			state.mu.Unlock()
+		}
+		fresh := &liveCallClaimRecovery{owners: []string{staleProxyOwner}}
+		if _, loaded := s.liveClaimRecovery.LoadOrStore(record.CallHash, fresh); !loaded {
+			go s.runAmbiguousClaimRecovery(record, onStarted, fresh)
+			return
+		}
+	}
+}
+
+func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
+	record *LiveCallRecord,
+	onStarted func(),
+	state *liveCallClaimRecovery,
+) {
+	stopHandoff := func() {
+		if onStarted != nil {
+			onStarted()
+			onStarted = nil
+		}
+	}
+	defer stopHandoff()
+	if record == nil {
+		return
+	}
+	stopKeeper, leaseLostCh, keeperDone := s.startLiveLeaseKeepAlive(record)
+	stopHandoff()
+	handedOff := false
+	stopAndWaitKeeper := func() {
+		stopKeeper()
+		<-keeperDone
+	}
+	tryFinish := func() bool {
+		state.mu.Lock()
+		if len(state.owners) > 0 {
+			state.mu.Unlock()
+			return false
+		}
+		state.stopped = true
+		s.liveClaimRecovery.Delete(record.CallHash)
+		state.mu.Unlock()
+		return true
+	}
+	forceCleanup := func() {
+		state.mu.Lock()
+		state.owners = nil
+		state.stopped = true
+		s.liveClaimRecovery.Delete(record.CallHash)
+		state.mu.Unlock()
+	}
+	defer func() {
+		forceCleanup()
+		if !handedOff {
+			stopAndWaitKeeper()
+		}
+	}()
+
+	hardExpiry := s.liveProviderHardExpiry(record)
+	if wait := time.Until(hardExpiry); wait > 0 {
+		expTimer := time.NewTimer(wait)
+		defer expTimer.Stop()
+		retryTicker := time.NewTicker(liveObserverRetryInterval)
+		defer retryTicker.Stop()
+		store, _ := s.liveStore()
+		leaseLost := false
+		for {
+			select {
+			case <-expTimer.C:
+				_ = s.tryConfirmLiveProviderClose(record)
+				stopAndWaitKeeper()
+				s.finalizeLiveCall(record)
+				return
+			case <-leaseLostCh:
+				leaseLost = true
+				leaseLostCh = nil
+				if s.tryConfirmLiveProviderClose(record) {
+					stopAndWaitKeeper()
+					s.finalizeLiveCall(record)
+					return
+				}
+			case <-retryTicker.C:
+				if store != nil {
+					state.mu.Lock()
+					pendingOwners := append([]string(nil), state.owners...)
+					state.mu.Unlock()
+
+					anyReleased := false
+					var remaining []string
+					for _, owner := range pendingOwners {
+						released, relErr := store.ReleaseLiveController(context.Background(), record.CallHash, owner)
+						if relErr != nil {
+							remaining = append(remaining, owner)
+							continue
+						}
+						if released {
+							anyReleased = true
+						}
+					}
+					state.mu.Lock()
+					// Preserve any newly enqueued owners that arrived during the Redis calls.
+					extra := state.owners[len(pendingOwners):]
+					state.owners = append(remaining, extra...)
+					ownersEmpty := len(state.owners) == 0
+					state.mu.Unlock()
+
+					if anyReleased && ownersEmpty {
+						if !leaseLost && time.Now().Before(record.ExpiresAt) {
+							if tryFinish() {
+								handedOff = true
+								s.observeLiveCallWithHandoff(record, stopKeeper)
+								return
+							}
+							continue
+						}
+					} else if ownersEmpty {
+						ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
+						if errors.Is(err, ErrLiveCallNotFound) ||
+							(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
+							if tryFinish() {
+								return
+							}
+							continue
+						}
+						if err == nil && ctrl == LiveControllerPending {
+							if !leaseLost && time.Now().Before(record.ExpiresAt) {
+								if tryFinish() {
+									handedOff = true
+									s.observeLiveCallWithHandoff(record, stopKeeper)
+									return
+								}
+								continue
+							}
+						}
+					}
+				}
+				if leaseLost || !time.Now().Before(record.ExpiresAt) {
+					if s.tryConfirmLiveProviderClose(record) {
+						stopAndWaitKeeper()
+						s.finalizeLiveCall(record)
+						return
+					}
+				}
+			}
+		}
+	}
+	_ = s.tryConfirmLiveProviderClose(record)
+	stopAndWaitKeeper()
+	s.finalizeLiveCall(record)
 }
 
 func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(

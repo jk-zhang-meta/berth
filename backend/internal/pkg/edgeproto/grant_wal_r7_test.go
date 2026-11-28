@@ -244,11 +244,24 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected IngressBytes+EgressBytes overflow in OutboxWAL.Append to be rejected before append")
 	}
+	if err := negOut.Append(UsageReceipt{
+		ReceiptID:    "r-overflow-nonzero-total",
+		NodeID:       1,
+		LeaseID:      "l1",
+		GrantID:      1,
+		AccountID:    1,
+		Platform:     "claude",
+		IngressBytes: math.MaxInt64,
+		EgressBytes:  10,
+		TotalBytes:   123,
+	}); err == nil {
+		t.Fatalf("expected IngressBytes+EgressBytes overflow even with nonzero TotalBytes to be rejected")
+	}
 	_ = negOut.Close()
 	if _, err := OpenOutboxWAL(negOutPath); err != nil {
 		t.Fatalf("rejected OutboxWAL.Append must not poison WAL on disk: %v", err)
 	}
-	// Replay MUST also reject negative optional token fields!
+	// Replay MUST also reject negative optional token fields AND overflowing ingress+egress!
 	negTokReplayPath := filepath.Join(dir, "outbox-neg-tok-replay.wal")
 	rawNegTok := `{"op":"put","receipt":{"receipt_id":"r1","node_id":1,"lease_id":"l1","grant_id":1,"user_id":1,"api_key_id":1,"account_id":1,"work_session_id":1,"platform":"claude","input_tokens":-1,"ingress_bytes":5,"egress_bytes":5,"total_bytes":10,"request_count":1,"status_code":200,"ttft_ms":1,"duration_ms":1,"created_at":1}}` + "\n"
 	if err := os.WriteFile(negTokReplayPath, []byte(rawNegTok), 0o600); err != nil {
@@ -256,5 +269,68 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	}
 	if _, err := OpenOutboxWAL(negTokReplayPath); err == nil {
 		t.Fatalf("expected negative optional input_tokens in outbox replay to fail closed")
+	}
+	overflowReplayPath := filepath.Join(dir, "outbox-overflow-replay.wal")
+	rawOverflow := `{"op":"put","receipt":{"receipt_id":"r1","node_id":1,"lease_id":"l1","grant_id":1,"user_id":1,"api_key_id":1,"account_id":1,"work_session_id":1,"platform":"claude","ingress_bytes":9223372036854775807,"egress_bytes":10,"total_bytes":100,"request_count":1,"status_code":200,"ttft_ms":1,"duration_ms":1,"created_at":1}}` + "\n"
+	if err := os.WriteFile(overflowReplayPath, []byte(rawOverflow), 0o600); err != nil {
+		t.Fatalf("write overflow replay wal: %v", err)
+	}
+	if _, err := OpenOutboxWAL(overflowReplayPath); err == nil {
+		t.Fatalf("expected overflowing ingress_bytes+egress_bytes in outbox replay to fail closed")
+	}
+
+	// GrantWAL aggregate balance overflow MUST be rejected BEFORE persisting to disk AND on replay!
+	ovGrantPath := filepath.Join(dir, "grant-overflow.wal")
+	ovGrant, err := OpenGrantWAL(ovGrantPath)
+	if err != nil {
+		t.Fatalf("open ovGrant: %v", err)
+	}
+	if err := ovGrant.AddSlice("s-huge-1", 7, math.MaxInt64-5, time.Time{}); err != nil {
+		t.Fatalf("add first huge slice: %v", err)
+	}
+	if err := ovGrant.AddSlice("s-huge-2", 7, 100, time.Time{}); err == nil {
+		t.Fatalf("expected overflowing aggregate slice balance to be rejected before append")
+	}
+	if err := ovGrant.Close(); err != nil {
+		t.Fatalf("close ovGrant: %v", err)
+	}
+	if _, err := OpenGrantWAL(ovGrantPath); err != nil {
+		t.Fatalf("rejected overflowing AddSlice must not poison WAL on disk: %v", err)
+	}
+	ovGrantReplayPath := filepath.Join(dir, "grant-overflow-replay.wal")
+	rawGrantOv := `{"op":"slice_granted","slice_id":"s1","grant_id":7,"bytes":9223372036854775807,"ts":1}` + "\n" +
+		`{"op":"slice_granted","slice_id":"s2","grant_id":7,"bytes":100,"ts":2}` + "\n"
+	if err := os.WriteFile(ovGrantReplayPath, []byte(rawGrantOv), 0o600); err != nil {
+		t.Fatalf("write ovGrantReplay: %v", err)
+	}
+	if _, err := OpenGrantWAL(ovGrantReplayPath); err == nil {
+		t.Fatalf("expected overflowing aggregate balance on GrantWAL replay to fail closed")
+	}
+
+	// OutboxWAL durable write failure MUST mark degraded, preserve receipt in Pending(), and allow FlushOnce delivery!
+	failOutPath := filepath.Join(dir, "outbox-fail.wal")
+	failOut, err := OpenOutboxWAL(failOutPath)
+	if err != nil {
+		t.Fatalf("open failOut: %v", err)
+	}
+	_ = failOut.Close() // simulate disk/handle write failure
+	if err := failOut.Append(UsageReceipt{
+		ReceiptID:    "r-survived-disk-err",
+		NodeID:       1,
+		LeaseID:      "l1",
+		GrantID:      1,
+		AccountID:    1,
+		Platform:     "claude",
+		IngressBytes: 10,
+		EgressBytes:  20,
+		TotalBytes:   30,
+	}); err == nil {
+		t.Fatalf("expected Append on closed/failed WAL to return error")
+	}
+	if !failOut.IsDegraded() {
+		t.Fatalf("expected OutboxWAL.IsDegraded() == true after durable append failure")
+	}
+	if failOut.PendingCount() != 1 || failOut.Pending()[0].ReceiptID != "r-survived-disk-err" {
+		t.Fatalf("expected valid receipt to be preserved in unpersisted pending queue after disk failure")
 	}
 }

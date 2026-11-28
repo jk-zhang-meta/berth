@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,6 +219,9 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 			w.seenSlices[rec.SliceID] = struct{}{}
 		}
 		if rec.Bytes > 0 {
+			if st.remaining > math.MaxInt64-rec.Bytes {
+				return fmt.Errorf("%w: grant_id=%d remaining balance overflow", ErrGrantInvalidAmount, rec.GrantID)
+			}
 			st.remaining += rec.Bytes
 		}
 		// Always replace cached expiry with Central's authoritative grant expiry
@@ -245,7 +249,11 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 		} else {
 			st.remaining = 0
 		}
-		st.consumed += rec.Bytes
+		if st.consumed <= math.MaxInt64-rec.Bytes {
+			st.consumed += rec.Bytes
+		} else {
+			st.consumed = math.MaxInt64
+		}
 		if !replaying && rec.DebitID != "" {
 			w.activeDebits[rec.DebitID] = rec.Bytes
 		}
@@ -254,6 +262,9 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 			return fmt.Errorf("corrupt refund_unused record (grant_id=%d, bytes=%d, empty_debit=%v)", rec.GrantID, rec.Bytes, rec.DebitID == "")
 		}
 		st := w.getOrCreateLocked(rec.GrantID)
+		if st.remaining > math.MaxInt64-rec.Bytes {
+			return fmt.Errorf("%w: grant_id=%d refund balance overflow", ErrGrantInvalidAmount, rec.GrantID)
+		}
 		st.remaining += rec.Bytes
 		if st.consumed >= rec.Bytes {
 			st.consumed -= rec.Bytes
@@ -430,6 +441,9 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 		}
 		return nil
 	}
+	if bytes > 0 && st.remaining > math.MaxInt64-bytes {
+		return fmt.Errorf("%w: grant_id=%d remaining balance overflow", ErrGrantInvalidAmount, grantID)
+	}
 	rec := grantWALRecord{
 		Op:            walOpSliceGranted,
 		SliceID:       sliceID,
@@ -548,6 +562,9 @@ func (w *GrantWAL) RefundConfirmedUnsent(debitID string, grantID int64, unusedBy
 	if st.revoked {
 		delete(w.activeDebits, debitID)
 		return nil
+	}
+	if st.remaining > math.MaxInt64-unusedBytes {
+		return fmt.Errorf("%w: grant_id=%d refund balance overflow", ErrGrantInvalidAmount, grantID)
 	}
 	rec := grantWALRecord{
 		Op:            walOpRefundUnused,

@@ -518,6 +518,9 @@ type OpenAIGatewayService struct {
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
 	openaiCodexTurnStateOrigins sync.Map
 	openaiCodexTurnStateWrites  atomic.Uint64
+	// liveClaimRecovery bounds ambiguous ProxyLiveSideband claim recovery to at most ONE
+	// active keeper/release worker per Live callHash while tracking every outstanding owner.
+	liveClaimRecovery sync.Map // key: callHash string -> *liveCallClaimRecovery
 }
 
 func (s *OpenAIGatewayService) SetWorkSessions(store *WorkSessionStore) {

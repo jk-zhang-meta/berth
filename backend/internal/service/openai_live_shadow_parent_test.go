@@ -561,6 +561,118 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		t.Fatal("expected confirmLiveCloseAndFinalizeWithHandoff to close provider allocation after create lease loss")
 	}
 
+	// 9) Verify CreateLiveCall ALSO refuses to return SDP (marks mapping closed & tears down
+	//    provider allocation) when definite lease loss occurs DURING SaveLiveCall!
+	saveEvictCloseDone := make(chan struct{})
+	var saveEvictOnce sync.Once
+	var saveEvictDialURL atomic.Value
+	saveEvictStore := &liveTestStore{
+		GatewayCache: &schedulerTestGatewayCache{},
+		onSave: func() {
+			cache.mu.Lock()
+			clear(cache.childLive[child1ID])
+			clear(cache.parentLive[parentID])
+			cache.mu.Unlock()
+		},
+	}
+	okCreateUpstream := &liveCustomHTTPUpstream{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusCreated,
+				Header: http.Header{
+					"Location": {"/backend-api/codex/call_lost_during_save"},
+				},
+				Body: io.NopCloser(strings.NewReader("v=0\r\n")),
+			}, nil
+		},
+	}
+	svcSaveLoss := &OpenAIGatewayService{
+		cfg:                   createCfg,
+		cache:                 saveEvictStore,
+		concurrencyService:    concSvc,
+		httpUpstream:          okCreateUpstream,
+		liveAttestation:       liveAttestationStub{header: `{"v":1,"s":0,"t":"v1.test"}`},
+		liveAttestationCipher: attestationCipher,
+		accountRepo:           schedulerTestOpenAIAccountRepo{accounts: []Account{*createAccount}},
+		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, targetURL string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+			saveEvictDialURL.Store(targetURL)
+			saveEvictOnce.Do(func() { close(saveEvictCloseDone) })
+			return nil, http.StatusNotFound, nil, errors.New("404 closed")
+		}),
+	}
+	createdSaveLost, errSaveLost := svcSaveLoss.CreateLiveCall(
+		context.Background(),
+		&LiveCallRequest{SDP: "v=0\r\n", Session: []byte(`{"model":"gpt-live"}`)},
+		LiveCallIdentity{UserID: 1, APIKeyID: 10},
+		5,
+	)
+	require.Nil(t, createdSaveLost, "CreateLiveCall MUST NOT return SDP after lease loss during SaveLiveCall")
+	require.ErrorIs(t, errSaveLost, ErrLiveUnavailable)
+	savedRec, savedErr := saveEvictStore.GetLiveCall(context.Background(), hashLiveCallID("call_lost_during_save"))
+	require.True(t, errors.Is(savedErr, ErrLiveCallNotFound) || (savedErr == nil && savedRec.Controller == LiveControllerClosed),
+		"mapping saved before post-save loss check must be marked closed")
+	select {
+	case <-saveEvictCloseDone:
+		require.Contains(t, saveEvictDialURL.Load().(string), "call_lost_during_save")
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected provider close dial after lease loss during SaveLiveCall")
+	}
+
+	// 10) Verify ProxyLiveSideband renews the Live lease DURING a slow ClaimLiveController RPC
+	//     AND repeated ambiguous claim errors coalesce onto ONE bounded recovery worker per callHash!
+	okClaimLease, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-r14-claim", true)
+	require.NoError(t, err)
+	require.True(t, okClaimLease)
+	var duringClaimRefreshes atomic.Int32
+	refAtClaimStart := cache.refreshes.Load()
+	r14ClaimStore := &liveTestStore{
+		claimErr:   errors.New("redis write error"),
+		releaseErr: errors.New("redis release still down"),
+		onClaim: func() {
+			time.Sleep(85 * time.Millisecond)
+			duringClaimRefreshes.Store(cache.refreshes.Load() - refAtClaimStart)
+		},
+	}
+	r14ClaimRec := &LiveCallRecord{
+		CallID:          "call-r14-bounded-claim",
+		CallHash:        hashLiveCallID("call-r14-bounded-claim"),
+		AccountID:       child1ID,
+		ParentAccountID: parentID,
+		UserID:          1,
+		APIKeyID:        10,
+		LeaseID:         "lease-r14-claim",
+		CreatedAt:       time.Now(),
+		ExpiresAt:       time.Now().Add(4 * time.Second),
+		Controller:      LiveControllerObserver,
+	}
+	require.NoError(t, r14ClaimStore.SaveLiveCall(context.Background(), r14ClaimRec, time.Minute))
+	svcBounded := &OpenAIGatewayService{
+		cache:              r14ClaimStore,
+		concurrencyService: concSvc,
+	}
+	for i := 0; i < 4; i++ {
+		cErr := svcBounded.ProxyLiveSideband(context.Background(), r14ClaimRec, new(coderws.Conn))
+		require.Error(t, cErr)
+	}
+	require.GreaterOrEqual(t, duringClaimRefreshes.Load(), int32(2), "Live lease MUST renew DURING an outstanding ClaimLiveController RPC")
+	recAny, loaded := svcBounded.liveClaimRecovery.Load(r14ClaimRec.CallHash)
+	require.True(t, loaded, "expected single per-call recovery worker")
+	recState := recAny.(*liveCallClaimRecovery)
+	recState.mu.Lock()
+	ownerCount := len(recState.owners)
+	recState.mu.Unlock()
+	require.Equal(t, 4, ownerCount, "repeated ambiguous claims must coalesce onto ONE worker preserving all 4 owners")
+	// Recover Redis: worker must release all 4 owners, hand off/exit cleanly, and delete its map entry!
+	r14ClaimStore.mu.Lock()
+	r14ClaimStore.releaseErr = nil
+	r14ClaimStore.record.Controller = LiveControllerClosed
+	r14ClaimStore.mu.Unlock()
+	require.Eventually(t, func() bool {
+		_, stillPresent := svcBounded.liveClaimRecovery.Load(r14ClaimRec.CallHash)
+		return !stillPresent
+	}, 2*time.Second, 15*time.Millisecond, "bounded claim recovery worker must drain all queued owners and exit cleanly")
+	_ = cache.ReleaseLiveLeaseWithParent(context.Background(), child1ID, parentID, 1, 10, "lease-r14-claim")
+
 	// Verify runLiveController does NOT terminate on transient Redis refresh errors, AND
 	// if session.close WriteFrame fails, returns errLiveCloseUnconfirmed instead of claiming closed!
 	transientCache := &liveRefreshErrorTestCache{errOnce: errors.New("redis blip")}

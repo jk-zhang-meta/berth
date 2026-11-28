@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -693,8 +695,9 @@ type EdgeServer struct {
 	srv     *http.Server
 	rolesMu sync.RWMutex
 	roles   []string
-	credMu  sync.RWMutex
-	creds   map[string]cachedUpstreamCred
+	credMu              sync.RWMutex
+	creds               map[string]cachedUpstreamCred
+	outboxWriteFailures atomic.Int64
 }
 
 // EdgeServerOptions configures an EdgeServer cleanly for production or E2E tests.
@@ -833,6 +836,9 @@ func (s *EdgeServer) Gate() *AdmissionGate { return s.gate }
 
 // Outbox exposes the node's durable UsageReceipt outbox WAL.
 func (s *EdgeServer) Outbox() *edgeproto.OutboxWAL { return s.outbox }
+
+// OutboxWriteFailures returns the count of failed durable outbox receipt appends observed.
+func (s *EdgeServer) OutboxWriteFailures() int64 { return s.outboxWriteFailures.Load() }
 
 // Handler returns the unified HTTP/1.1 + h2c HTTP/2 handler for this EdgeServer.
 func (s *EdgeServer) Handler() http.Handler {
@@ -1441,6 +1447,10 @@ func (s *EdgeServer) handleLandingConnect(w http.ResponseWriter, r *http.Request
 		http.Error(w, "landing/compat role not enabled", http.StatusForbidden)
 		return
 	}
+	if s.outbox != nil && s.outbox.IsDegraded() {
+		http.Error(w, "durable usage outbox unavailable; failing closed", http.StatusServiceUnavailable)
+		return
+	}
 
 	startTime := time.Now()
 	leaseToken := extractBearerLease(r)
@@ -1677,6 +1687,10 @@ func (s *EdgeServer) handleTunnelExecute(w http.ResponseWriter, r *http.Request)
 func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request) {
 	if !s.HasRole(RoleLanding) && !s.HasRole(RoleCompat) {
 		http.Error(w, "landing/compat role not enabled", http.StatusForbidden)
+		return
+	}
+	if s.outbox != nil && s.outbox.IsDegraded() {
+		http.Error(w, "durable usage outbox unavailable; failing closed", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -1935,6 +1949,10 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 	// Final Landing / Compat WS hop — passes through the SAME single AdmissionGate!
 	if !s.HasRole(RoleLanding) && !s.HasRole(RoleCompat) {
 		http.Error(w, "landing/compat role not enabled", http.StatusForbidden)
+		return
+	}
+	if s.outbox != nil && s.outbox.IsDegraded() {
+		http.Error(w, "durable usage outbox unavailable; failing closed", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -2222,8 +2240,13 @@ func (s *EdgeServer) recordReceipt(claims *edgeproto.SessionLeaseClaims, inB, ou
 	if s.outbox == nil || claims == nil {
 		return
 	}
-	_ = s.outbox.Append(edgeproto.UsageReceipt{
-		ReceiptID:     newReceiptID(),
+	receiptID := newReceiptID()
+	var totalBytes int64
+	if inB >= 0 && outB >= 0 && inB <= math.MaxInt64-outB {
+		totalBytes = inB + outB
+	}
+	if err := s.outbox.Append(edgeproto.UsageReceipt{
+		ReceiptID:     receiptID,
 		NodeID:        s.cfg.NodeID,
 		LeaseID:       claims.LeaseID,
 		GrantID:       claims.GrantID,
@@ -2234,13 +2257,17 @@ func (s *EdgeServer) recordReceipt(claims *edgeproto.SessionLeaseClaims, inB, ou
 		Platform:      claims.Platform,
 		IngressBytes:  inB,
 		EgressBytes:   outB,
-		TotalBytes:    inB + outB,
+		TotalBytes:    totalBytes,
 		RequestCount:  1,
 		StatusCode:    statusCode,
 		TTFTMs:        ttftMs,
 		DurationMs:    dur.Milliseconds(),
 		CreatedAtUnix: time.Now().Unix(),
-	})
+	}); err != nil {
+		failures := s.outboxWriteFailures.Add(1)
+		log.Printf("[berth-edge] failed to durably append usage receipt %s (grant=%d account=%d failures=%d): %v",
+			receiptID, claims.GrantID, claims.AccountID, failures, err)
+	}
 }
 
 func writeAdmissionError(w http.ResponseWriter, err error) {

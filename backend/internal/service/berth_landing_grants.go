@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -419,7 +420,12 @@ func (s *BerthLandingGrantService) CommitGrantUsageReceipt(ctx context.Context, 
 	if strings.TrimSpace(receipt.ReceiptID) == "" || receipt.GrantID <= 0 || receipt.NodeID <= 0 {
 		return nil, ErrLandingGrantInvalid
 	}
-	if receipt.IngressBytes < 0 || receipt.EgressBytes < 0 || receipt.TotalBytes < 0 {
+	if receipt.IngressBytes < 0 || receipt.EgressBytes < 0 || receipt.TotalBytes < 0 ||
+		receipt.InputTokens < 0 || receipt.OutputTokens < 0 ||
+		receipt.CacheCreationTokens < 0 || receipt.CacheReadTokens < 0 {
+		return nil, ErrLandingGrantInvalid
+	}
+	if receipt.IngressBytes > math.MaxInt64-receipt.EgressBytes {
 		return nil, ErrLandingGrantInvalid
 	}
 	if receipt.TotalBytes == 0 {

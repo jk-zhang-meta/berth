@@ -23,7 +23,7 @@ use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::admission::{AdmissionError, AdmissionGate, AdmittedStream};
 use crate::cage::{LandingCageExecutor, rewrite_url_for_credential_base_strict};
@@ -426,6 +426,7 @@ pub struct EdgeServer {
     conn_sem: Arc<Semaphore>,
     oauth_sem: Arc<Semaphore>,
     oauth_inflight: Mutex<HashSet<String>>,
+    outbox_write_failures: AtomicI64,
 }
 
 impl EdgeServer {
@@ -465,7 +466,12 @@ impl EdgeServer {
             conn_sem: Arc::new(Semaphore::new(conn_limit)),
             oauth_sem: Arc::new(Semaphore::new(8)),
             oauth_inflight: Mutex::new(HashSet::new()),
+            outbox_write_failures: AtomicI64::new(0),
         })
+    }
+
+    pub fn outbox_write_failures(&self) -> i64 {
+        self.outbox_write_failures.load(Ordering::Relaxed)
     }
 
     pub fn gate(&self) -> &Arc<AdmissionGate> {
@@ -1551,6 +1557,12 @@ impl EdgeServer {
             return Err(text_response(401, "missing session lease token"));
         }
         let is_landing_hop = hop_idx == hdr_route.len() - 1;
+        if is_landing_hop && self.outbox.as_ref().is_some_and(|o| o.is_degraded()) {
+            return Err(text_response(
+                503,
+                "durable usage outbox unavailable; failing closed",
+            ));
+        }
         let expected_landing = if is_landing_hop { self.cfg.node_id } else { 0 };
         let admitted = self
             .gate
@@ -3221,8 +3233,10 @@ impl EdgeServer {
         let req_count = u.request_count.max(1);
         let mut rb = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut rb);
-        let _ = outbox.append(UsageReceipt {
-            receipt_id: format!("rcpt-{}", hex::encode(rb)),
+        let receipt_id = format!("rcpt-{}", hex::encode(rb));
+        let total_bytes = in_b.checked_add(out_b).unwrap_or(0);
+        if let Err(err) = outbox.append(UsageReceipt {
+            receipt_id: receipt_id.clone(),
             node_id: self.cfg.node_id,
             lease_id: claims.lease_id.clone(),
             grant_id: claims.grant_id,
@@ -3239,13 +3253,23 @@ impl EdgeServer {
             stream: u.stream,
             ingress_bytes: in_b,
             egress_bytes: out_b,
-            total_bytes: in_b + out_b,
+            total_bytes,
             request_count: req_count,
             status_code: status_code as i32,
             ttft_ms,
             duration_ms: dur.as_millis() as i64,
             created_at: now_unix(),
-        });
+        }) {
+            let count = self.outbox_write_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            error!(
+                receipt_id = %receipt_id,
+                grant_id = claims.grant_id,
+                account_id = claims.account_id,
+                failures = count,
+                error = %err,
+                "failed to durably append landing usage receipt to outbox WAL (outbox degraded; failing closed on future landing admissions)"
+            );
+        }
     }
 }
 

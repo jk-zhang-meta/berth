@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -263,6 +264,12 @@ impl GrantWal {
             }
             return Ok(());
         }
+        if bytes > 0 {
+            let cur_rem = inner.grants.get(&grant_id).map(|st| st.remaining).unwrap_or(0);
+            if cur_rem.checked_add(bytes).is_none() {
+                return Err(WalError::InvalidAmount);
+            }
+        }
         let rec = GrantWalRecord {
             op: "slice_granted".into(),
             slice_id: slice_id.to_string(),
@@ -410,6 +417,10 @@ impl GrantWal {
         if inner.grants.get(&grant_id).is_some_and(|st| st.revoked) {
             inner.active_debits.remove(debit_id);
             return Ok(());
+        }
+        let cur_rem = inner.grants.get(&grant_id).map(|st| st.remaining).unwrap_or(0);
+        if cur_rem.checked_add(unused_bytes).is_none() {
+            return Err(WalError::InvalidAmount);
         }
         let rec = GrantWalRecord {
             op: "refund_unused".into(),
@@ -569,7 +580,9 @@ fn apply_grant_record(
                 return Ok(());
             }
             if rec.bytes > 0 {
-                st.remaining += rec.bytes;
+                st.remaining = st.remaining.checked_add(rec.bytes).ok_or_else(|| {
+                    format!("grant_id={} remaining balance overflow", rec.grant_id)
+                })?;
             }
             // Unconditionally adopt Central's authoritative grant expiry (0 = unbounded).
             st.expires_at_unix = rec.expires_at_unix;
@@ -606,7 +619,7 @@ fn apply_grant_record(
             }
             let st = inner.grants.entry(rec.grant_id).or_default();
             st.remaining = (st.remaining - rec.bytes).max(0);
-            st.consumed += rec.bytes;
+            st.consumed = st.consumed.saturating_add(rec.bytes);
             if !replaying && !rec.debit_id.is_empty() {
                 inner.active_debits.insert(rec.debit_id.clone(), rec.bytes);
             }
@@ -621,7 +634,9 @@ fn apply_grant_record(
                 ));
             }
             let st = inner.grants.entry(rec.grant_id).or_default();
-            st.remaining += rec.bytes;
+            st.remaining = st.remaining.checked_add(rec.bytes).ok_or_else(|| {
+                format!("grant_id={} refund balance overflow", rec.grant_id)
+            })?;
             st.consumed = (st.consumed - rec.bytes).max(0);
         }
         "revoke_grant" => {
@@ -678,6 +693,8 @@ struct OutboxInner {
     file: Option<File>,
     pending: HashMap<String, UsageReceipt>,
     order: Vec<String>,
+    unpersisted: HashMap<String, UsageReceipt>,
+    unpersisted_order: Vec<String>,
     acked_count: usize,
 }
 
@@ -685,6 +702,7 @@ pub struct OutboxWal {
     path: PathBuf,
     compact_hint: usize,
     inner: Mutex<OutboxInner>,
+    degraded: AtomicBool,
     notify: Notify,
 }
 
@@ -698,6 +716,8 @@ impl OutboxWal {
             file: None,
             pending: HashMap::new(),
             order: Vec::new(),
+            unpersisted: HashMap::new(),
+            unpersisted_order: Vec::new(),
             acked_count: 0,
         };
         replay_jsonl_verified::<OutboxEntry, _>(&path, |ent| match ent.op.as_str() {
@@ -718,6 +738,7 @@ impl OutboxWal {
                     || r.cache_read_tokens < 0
                     || r.ingress_bytes < 0
                     || r.egress_bytes < 0
+                    || r.ingress_bytes.checked_add(r.egress_bytes).is_none()
                     || r.total_bytes < 0
                     || r.request_count < 0
                     || r.status_code < 0
@@ -758,8 +779,46 @@ impl OutboxWal {
             path,
             compact_hint: 64,
             inner: Mutex::new(inner),
+            degraded: AtomicBool::new(false),
             notify: Notify::new(),
         })
+    }
+
+    /// Returns true after a durable WAL write/fsync failure until disk persistence recovers
+    /// and all unpersisted receipts have been committed or ACKed. Landing admission fails closed.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
+    }
+
+    fn retry_unpersisted_locked(inner: &mut OutboxInner) -> bool {
+        if inner.unpersisted.is_empty() {
+            return true;
+        }
+        let prev_order = std::mem::take(&mut inner.unpersisted_order);
+        let mut kept = Vec::with_capacity(prev_order.len());
+        let mut all_ok = true;
+        for id in prev_order {
+            let Some(r) = inner.unpersisted.get(&id).cloned() else {
+                continue;
+            };
+            let ent = OutboxEntry {
+                op: "put".into(),
+                receipt: Some(r.clone()),
+                ack_ids: Vec::new(),
+            };
+            if append_durable(&mut inner.file, &ent).is_err() {
+                all_ok = false;
+                kept.push(id);
+                continue;
+            }
+            if !inner.pending.contains_key(&id) {
+                inner.order.push(id.clone());
+            }
+            inner.pending.insert(id.clone(), r);
+            inner.unpersisted.remove(&id);
+        }
+        inner.unpersisted_order = kept;
+        all_ok
     }
 
     pub fn append(&self, mut receipt: UsageReceipt) -> Result<(), WalError> {
@@ -785,18 +844,21 @@ impl OutboxWal {
         {
             return Err(WalError::InvalidAmount);
         }
+        let byte_sum = receipt
+            .ingress_bytes
+            .checked_add(receipt.egress_bytes)
+            .ok_or(WalError::InvalidAmount)?;
         if receipt.created_at == 0 {
             receipt.created_at = now_unix();
         }
         if receipt.total_bytes == 0 && (receipt.ingress_bytes > 0 || receipt.egress_bytes > 0) {
-            receipt.total_bytes = receipt
-                .ingress_bytes
-                .checked_add(receipt.egress_bytes)
-                .ok_or(WalError::InvalidAmount)?;
+            receipt.total_bytes = byte_sum;
         }
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.pending.contains_key(&receipt.receipt_id) {
+            if inner.pending.contains_key(&receipt.receipt_id)
+                || inner.unpersisted.contains_key(&receipt.receipt_id)
+            {
                 return Ok(());
             }
             let ent = OutboxEntry {
@@ -804,9 +866,21 @@ impl OutboxWal {
                 receipt: Some(receipt.clone()),
                 ack_ids: Vec::new(),
             };
-            append_durable(&mut inner.file, &ent)?;
+            if let Err(err) = append_durable(&mut inner.file, &ent) {
+                self.degraded.store(true, Ordering::Release);
+                inner.unpersisted_order.push(receipt.receipt_id.clone());
+                inner
+                    .unpersisted
+                    .insert(receipt.receipt_id.clone(), receipt);
+                drop(inner);
+                self.notify.notify_one();
+                return Err(err);
+            }
             inner.order.push(receipt.receipt_id.clone());
             inner.pending.insert(receipt.receipt_id.clone(), receipt);
+            if self.degraded.load(Ordering::Acquire) && Self::retry_unpersisted_locked(&mut inner) {
+                self.degraded.store(false, Ordering::Release);
+            }
         }
         self.notify.notify_one();
         Ok(())
@@ -814,15 +888,24 @@ impl OutboxWal {
 
     pub fn pending(&self) -> Vec<UsageReceipt> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
+        let mut out: Vec<UsageReceipt> = inner
             .order
             .iter()
             .filter_map(|id| inner.pending.get(id).cloned())
-            .collect()
+            .collect();
+        for id in &inner.unpersisted_order {
+            if !inner.pending.contains_key(id) {
+                if let Some(r) = inner.unpersisted.get(id) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn pending_count(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending.len() + inner.unpersisted.len()
     }
 
     pub fn ack(&self, ids: &[String]) -> Result<(), WalError> {
@@ -835,6 +918,20 @@ impl OutboxWal {
             .filter(|id| inner.pending.contains_key(id.as_str()))
             .cloned()
             .collect();
+        let mut unpersisted_removed = false;
+        for id in ids {
+            if inner.unpersisted.remove(id.as_str()).is_some() {
+                unpersisted_removed = true;
+            }
+        }
+        if unpersisted_removed {
+            let OutboxInner {
+                ref mut unpersisted_order,
+                ref unpersisted,
+                ..
+            } = *inner;
+            unpersisted_order.retain(|id| unpersisted.contains_key(id));
+        }
         if matched.is_empty() {
             return Ok(());
         }
@@ -843,7 +940,10 @@ impl OutboxWal {
             receipt: None,
             ack_ids: matched.clone(),
         };
-        append_durable(&mut inner.file, &ent)?;
+        if let Err(err) = append_durable(&mut inner.file, &ent) {
+            self.degraded.store(true, Ordering::Release);
+            return Err(err);
+        }
         for id in &matched {
             if inner.pending.remove(id).is_some() {
                 inner.acked_count += 1;
@@ -855,6 +955,9 @@ impl OutboxWal {
             ..
         } = *inner;
         order.retain(|id| pending.contains_key(id));
+        if self.degraded.load(Ordering::Acquire) && Self::retry_unpersisted_locked(&mut inner) {
+            self.degraded.store(false, Ordering::Release);
+        }
         if inner.acked_count >= self.compact_hint || inner.pending.is_empty() {
             self.compact_locked(&mut inner)?;
         }
@@ -892,6 +995,15 @@ impl OutboxWal {
         Fut: std::future::Future<Output = anyhow::Result<Vec<String>>>,
     {
         let max_batch = if max_batch == 0 { 100 } else { max_batch };
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.degraded.load(Ordering::Acquire)
+                && !inner.unpersisted.is_empty()
+                && Self::retry_unpersisted_locked(&mut inner)
+            {
+                self.degraded.store(false, Ordering::Release);
+            }
+        }
         let pending = self.pending();
         if pending.is_empty() {
             return Ok(0);
@@ -1109,14 +1221,53 @@ mod tests {
         neg_tok_rcpt.created_at = 1;
         neg_tok_rcpt.input_tokens = -3;
         assert!(neg_outbox.append(neg_tok_rcpt).is_err());
-        let mut overflow_rcpt = bad_ts_rcpt;
+        let mut overflow_rcpt = bad_ts_rcpt.clone();
         overflow_rcpt.receipt_id = "r-overflow".into();
         overflow_rcpt.created_at = 1;
         overflow_rcpt.ingress_bytes = i64::MAX;
         overflow_rcpt.egress_bytes = 10;
         overflow_rcpt.total_bytes = 0;
+        assert!(neg_outbox.append(overflow_rcpt.clone()).is_err());
+        overflow_rcpt.receipt_id = "r-overflow-nonzero".into();
+        overflow_rcpt.total_bytes = 123;
         assert!(neg_outbox.append(overflow_rcpt).is_err());
         drop(neg_outbox);
-        assert!(OutboxWal::open(&neg_outbox_path).is_ok(), "rejected append must not poison outbox WAL");
+        assert!(OutboxWal::open(&neg_outbox_path).is_ok());
+
+        // Replay must reject overflowing ingress_bytes + egress_bytes even with nonzero total_bytes!
+        let ov_outbox_path = dir.path().join("overflow_outbox_replay.wal");
+        fs::write(
+            &ov_outbox_path,
+            "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"lease_id\":\"l1\",\"grant_id\":1,\"user_id\":1,\"api_key_id\":1,\"account_id\":1,\"work_session_id\":1,\"platform\":\"claude\",\"ingress_bytes\":9223372036854775807,\"egress_bytes\":10,\"total_bytes\":50,\"request_count\":1,\"status_code\":200,\"ttft_ms\":1,\"duration_ms\":1,\"created_at\":1}}\n",
+        )
+        .unwrap();
+        assert!(OutboxWal::open(&ov_outbox_path).is_err());
+
+        // GrantWal must reject aggregate remaining balance overflow on both add_slice and replay!
+        let ov_grant_path = dir.path().join("ov_grant.wal");
+        let ov_grant = GrantWal::open(&ov_grant_path).unwrap();
+        ov_grant.add_slice("s1", 7, i64::MAX - 5, 0).unwrap();
+        assert!(ov_grant.add_slice("s2", 7, 100, 0).is_err());
+        drop(ov_grant);
+        assert!(GrantWal::open(&ov_grant_path).is_ok());
+        let ov_grant_replay_path = dir.path().join("ov_grant_replay.wal");
+        fs::write(
+            &ov_grant_replay_path,
+            "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":7,\"bytes\":9223372036854775807,\"ts\":1}\n{\"op\":\"slice_granted\",\"slice_id\":\"s2\",\"grant_id\":7,\"bytes\":100,\"ts\":2}\n",
+        )
+        .unwrap();
+        assert!(GrantWal::open(&ov_grant_replay_path).is_err());
+
+        // OutboxWal durable write failure must set is_degraded() and retain valid receipt in pending()!
+        let fail_outbox_path = dir.path().join("fail_outbox.wal");
+        let fail_outbox = OutboxWal::open(&fail_outbox_path).unwrap();
+        fail_outbox.inner.lock().unwrap().file = None;
+        let mut ok_rcpt = bad_ts_rcpt;
+        ok_rcpt.receipt_id = "r-retained-on-io-err".into();
+        ok_rcpt.created_at = 1;
+        assert!(fail_outbox.append(ok_rcpt).is_err());
+        assert!(fail_outbox.is_degraded());
+        assert_eq!(fail_outbox.pending_count(), 1);
+        assert_eq!(fail_outbox.pending()[0].receipt_id, "r-retained-on-io-err");
     }
 }

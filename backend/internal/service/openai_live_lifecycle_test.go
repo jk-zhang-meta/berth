@@ -117,13 +117,19 @@ type liveTestStore struct {
 	releaseErr         error
 	getCallErr         error
 	getControllerErr   error
+	onSave             func()
+	onClaim            func()
 }
 
 func (s *liveTestStore) SaveLiveCall(_ context.Context, record *LiveCallRecord, _ time.Duration) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	copy := *record
 	s.record = &copy
+	cb := s.onSave
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	return nil
 }
 
@@ -141,6 +147,12 @@ func (s *liveTestStore) GetLiveCall(_ context.Context, callHash string) (*LiveCa
 }
 
 func (s *liveTestStore) ClaimLiveController(_ context.Context, callHash, controller, owner string) (bool, error) {
+	s.mu.Lock()
+	cb := s.onClaim
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.claimErr != nil {

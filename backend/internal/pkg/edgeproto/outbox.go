@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -108,6 +109,7 @@ func validateReplayPutJSON(trimmed []byte) error {
 		(r.CacheReadTokens != nil && *r.CacheReadTokens < 0) ||
 		r.IngressBytes == nil || *r.IngressBytes < 0 ||
 		r.EgressBytes == nil || *r.EgressBytes < 0 ||
+		*r.IngressBytes > math.MaxInt64-*r.EgressBytes ||
 		r.TotalBytes == nil || *r.TotalBytes < 0 ||
 		r.RequestCount == nil || *r.RequestCount < 0 ||
 		r.StatusCode == nil || *r.StatusCode < 0 ||
@@ -123,14 +125,17 @@ func validateReplayPutJSON(trimmed []byte) error {
 // completing requests and flushes them idempotently to Berth Central with
 // exponential backoff + compaction after ACK (Codex Blocker #1.1).
 type OutboxWAL struct {
-	mu          sync.Mutex
-	path        string
-	file        *os.File
-	pending     map[string]UsageReceipt
-	order       []string
-	ackedCount  int
-	compactHint int
-	notifyCh    chan struct{}
+	mu               sync.Mutex
+	path             string
+	file             *os.File
+	pending          map[string]UsageReceipt
+	order            []string
+	unpersisted      map[string]UsageReceipt
+	unpersistedOrder []string
+	degraded         atomic.Bool
+	ackedCount       int
+	compactHint      int
+	notifyCh         chan struct{}
 }
 
 // OpenOutboxWAL opens (or creates) and replays an OutboxWAL at path.
@@ -145,6 +150,7 @@ func OpenOutboxWAL(path string) (*OutboxWAL, error) {
 	o := &OutboxWAL{
 		path:        path,
 		pending:     make(map[string]UsageReceipt),
+		unpersisted: make(map[string]UsageReceipt),
 		compactHint: 64,
 		notifyCh:    make(chan struct{}, 1),
 	}
@@ -288,7 +294,45 @@ func (o *OutboxWAL) writeDurableLocked(ent outboxEntry) error {
 	return o.file.Sync()
 }
 
+// IsDegraded reports whether a prior durable WAL write/fsync failed and unpersisted receipts
+// remain or disk durability has not yet recovered. Landing admission MUST fail closed while true.
+func (o *OutboxWAL) IsDegraded() bool {
+	if o == nil {
+		return false
+	}
+	return o.degraded.Load()
+}
+
+func (o *OutboxWAL) retryUnpersistedLocked() bool {
+	if len(o.unpersisted) == 0 {
+		return true
+	}
+	kept := make([]string, 0, len(o.unpersistedOrder))
+	allPersisted := true
+	for _, id := range o.unpersistedOrder {
+		r, ok := o.unpersisted[id]
+		if !ok {
+			continue
+		}
+		if err := o.writeDurableLocked(outboxEntry{Op: "put", Receipt: &r}); err != nil {
+			allPersisted = false
+			kept = append(kept, id)
+			continue
+		}
+		if _, dup := o.pending[id]; !dup {
+			o.order = append(o.order, id)
+		}
+		o.pending[id] = r
+		delete(o.unpersisted, id)
+	}
+	o.unpersistedOrder = kept
+	return allPersisted
+}
+
 // Append durably commits a terminal UsageReceipt to disk (fsync) before request finalization.
+// If durable disk persistence fails on a valid receipt, the receipt is retained in the in-memory
+// unpersisted fallback queue for Central settlement and IsDegraded() flips true so new landing
+// traffic fails closed until disk durability recovers.
 func (o *OutboxWAL) Append(r UsageReceipt) error {
 	if r.ReceiptID == "" {
 		return errors.New("edgeproto: receipt_id is required")
@@ -300,13 +344,13 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 		r.RequestCount < 0 || r.StatusCode < 0 || r.TTFTMs < 0 || r.DurationMs < 0 || r.CreatedAtUnix < 0 {
 		return fmt.Errorf("edgeproto: invalid usage receipt (receipt_id=%q grant_id=%d)", r.ReceiptID, r.GrantID)
 	}
+	if r.IngressBytes > math.MaxInt64-r.EgressBytes {
+		return fmt.Errorf("edgeproto: usage receipt byte sum overflow (receipt_id=%q)", r.ReceiptID)
+	}
 	if r.CreatedAtUnix == 0 {
 		r.CreatedAtUnix = time.Now().Unix()
 	}
 	if r.TotalBytes == 0 && (r.IngressBytes > 0 || r.EgressBytes > 0) {
-		if r.IngressBytes > math.MaxInt64-r.EgressBytes {
-			return fmt.Errorf("edgeproto: usage receipt total_bytes overflow (receipt_id=%q)", r.ReceiptID)
-		}
 		r.TotalBytes = r.IngressBytes + r.EgressBytes
 	}
 
@@ -316,11 +360,24 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 	if _, dup := o.pending[r.ReceiptID]; dup {
 		return nil
 	}
+	if _, dup := o.unpersisted[r.ReceiptID]; dup {
+		return nil
+	}
 	if err := o.writeDurableLocked(outboxEntry{Op: "put", Receipt: &r}); err != nil {
+		o.degraded.Store(true)
+		o.unpersisted[r.ReceiptID] = r
+		o.unpersistedOrder = append(o.unpersistedOrder, r.ReceiptID)
+		select {
+		case o.notifyCh <- struct{}{}:
+		default:
+		}
 		return err
 	}
 	o.pending[r.ReceiptID] = r
 	o.order = append(o.order, r.ReceiptID)
+	if o.degraded.Load() && o.retryUnpersistedLocked() {
+		o.degraded.Store(false)
+	}
 
 	select {
 	case o.notifyCh <- struct{}{}:
@@ -329,14 +386,21 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 	return nil
 }
 
-// Pending returns a snapshot slice of all un-ACKed receipts in append order.
+// Pending returns a snapshot slice of all un-ACKed receipts (durable + unpersisted) in append order.
 func (o *OutboxWAL) Pending() []UsageReceipt {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := make([]UsageReceipt, 0, len(o.pending))
+	out := make([]UsageReceipt, 0, len(o.pending)+len(o.unpersisted))
 	for _, id := range o.order {
 		if r, ok := o.pending[id]; ok {
 			out = append(out, r)
+		}
+	}
+	for _, id := range o.unpersistedOrder {
+		if r, ok := o.unpersisted[id]; ok {
+			if _, dup := o.pending[id]; !dup {
+				out = append(out, r)
+			}
 		}
 	}
 	return out
@@ -346,7 +410,7 @@ func (o *OutboxWAL) Pending() []UsageReceipt {
 func (o *OutboxWAL) PendingCount() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return len(o.pending)
+	return len(o.pending) + len(o.unpersisted)
 }
 
 // Ack durably records Central acknowledgements and compacts the WAL when warranted.
@@ -358,15 +422,30 @@ func (o *OutboxWAL) Ack(receiptIDs []string) error {
 	defer o.mu.Unlock()
 
 	matched := make([]string, 0, len(receiptIDs))
+	unpersistedMatched := false
 	for _, id := range receiptIDs {
 		if _, ok := o.pending[id]; ok {
 			matched = append(matched, id)
 		}
+		if _, ok := o.unpersisted[id]; ok {
+			delete(o.unpersisted, id)
+			unpersistedMatched = true
+		}
+	}
+	if unpersistedMatched {
+		kept := o.unpersistedOrder[:0]
+		for _, id := range o.unpersistedOrder {
+			if _, ok := o.unpersisted[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		o.unpersistedOrder = kept
 	}
 	if len(matched) == 0 {
 		return nil
 	}
 	if err := o.writeDurableLocked(outboxEntry{Op: "ack", AckIDs: matched}); err != nil {
+		o.degraded.Store(true)
 		return err
 	}
 	for _, id := range matched {
@@ -374,6 +453,9 @@ func (o *OutboxWAL) Ack(receiptIDs []string) error {
 		o.ackedCount++
 	}
 	o.rebuildOrderLocked()
+	if o.degraded.Load() && o.retryUnpersistedLocked() {
+		o.degraded.Store(false)
+	}
 
 	if o.ackedCount >= o.compactHint || len(o.pending) == 0 {
 		return o.compactLocked()
@@ -445,6 +527,12 @@ func (o *OutboxWAL) FlushOnce(ctx context.Context, maxBatch int, sender func(ctx
 	if maxBatch <= 0 {
 		maxBatch = 100
 	}
+	// Retry durably committing any in-memory unpersisted receipts before flushing.
+	o.mu.Lock()
+	if o.degraded.Load() && len(o.unpersisted) > 0 && o.retryUnpersistedLocked() {
+		o.degraded.Store(false)
+	}
+	o.mu.Unlock()
 	pending := o.Pending()
 	if len(pending) == 0 {
 		return 0, nil
