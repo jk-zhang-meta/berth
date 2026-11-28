@@ -307,6 +307,15 @@ func RefreshEdgeAccountPermitForLease(
 	} else if hintParentAccountID > 0 && hintParentAccountID != accountID {
 		parentID = hintParentAccountID
 	}
+	if parentID > 0 {
+		parent, pErr := lookup.GetAccount(ctx, parentID)
+		if pErr != nil {
+			return false, fmt.Errorf("%w: parent account lookup failed during permit refresh: %v", ErrEdgePermitUnavailable, pErr)
+		}
+		if parent == nil || parent.Status != StatusActive {
+			return false, fmt.Errorf("%w: parent account %d is not active", ErrEdgeCredentialForbidden, parentID)
+		}
+	}
 
 	member := formatEdgePermitMember(callingNodeID, opID)
 	owned, err := permits.RefreshEdgeAccountPermit(ctx, accountID, parentID, member, EdgeAccountPermitTTLSeconds)

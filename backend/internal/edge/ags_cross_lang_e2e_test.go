@@ -162,6 +162,7 @@ func TestCrossLanguage_BerthCentral_Edge_Cage_AGS_v2_E2E(t *testing.T) {
 	leaseSvc.SetEdgeDataPlaneStrict(true)
 	leaseSvc.SetSnapshotTTL(60 * time.Second)
 	leaseSvc.SetLeaseTTL(5 * time.Minute)
+	t.Setenv("BERTH_EDGE_ALLOW_UNWIRED_204", "1")
 	edgeHandler := handler.NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
 	edgeHandler.SetAllowUnwiredPassthroughForTests(true)
 

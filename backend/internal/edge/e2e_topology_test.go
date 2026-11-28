@@ -170,6 +170,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		c.Set(string(middleware.ContextKeyUserRole), service.RoleAdmin)
 		c.Next()
 	}
+	t.Setenv("BERTH_EDGE_ALLOW_UNWIRED_204", "1")
 	edgeHandler := handler.NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
 	edgeHandler.SetAllowUnwiredPassthroughForTests(true)
 	edgeHandler.RegisterRoutes(router, userAuth, adminAuth, nil)

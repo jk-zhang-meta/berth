@@ -92,10 +92,11 @@ type AdmissionGate struct {
 
 	mu              sync.RWMutex
 	snapshot        *edgeproto.RevocationSnapshot
-	snapRefresher   func(ctx context.Context) (*edgeproto.RevocationSnapshot, error)
-	snapRefreshMu   sync.Mutex
-	grantLimits     map[int64]GrantLimits
-	grantInflight   map[int64]int
+	snapRefresher     func(ctx context.Context) (*edgeproto.RevocationSnapshot, error)
+	snapRefreshMu     sync.Mutex
+	grantLimits       map[int64]GrantLimits
+	grantPolicyLoaded bool
+	grantInflight     map[int64]int
 	grantRPM        map[int64]*rpmWindow
 	refillMuByGrant map[int64]*sync.Mutex
 	activeStreams   map[uint64]*activeStreamEntry
@@ -153,6 +154,18 @@ func (g *AdmissionGate) SetSnapshotRefresher(fn func(ctx context.Context) (*edge
 func (g *AdmissionGate) SetGrantLimits(grantID int64, limits GrantLimits) {
 	g.mu.Lock()
 	g.grantLimits[grantID] = limits
+	g.grantPolicyLoaded = true
+	g.mu.Unlock()
+}
+
+// ReplaceGrantLimits replaces the full landing grant limit map and enables fail-closed missing-grant checks.
+func (g *AdmissionGate) ReplaceGrantLimits(limits map[int64]GrantLimits) {
+	g.mu.Lock()
+	g.grantLimits = make(map[int64]GrantLimits, len(limits))
+	for k, v := range limits {
+		g.grantLimits[k] = v
+	}
+	g.grantPolicyLoaded = true
 	g.mu.Unlock()
 }
 
@@ -427,7 +440,11 @@ func (g *AdmissionGate) Admit(
 	}
 	countedGrantInflight := false
 	if isLandingHop && claims.GrantID > 0 {
-		lim := g.grantLimits[claims.GrantID]
+		lim, ok := g.grantLimits[claims.GrantID]
+		if !ok && g.grantPolicyLoaded {
+			g.mu.Unlock()
+			return nil, ErrMissingLandingGrant
+		}
 		if lim.MaxConcurrency > 0 && g.grantInflight[claims.GrantID] >= lim.MaxConcurrency {
 			g.mu.Unlock()
 			return nil, ErrGrantConcurrencyLimit

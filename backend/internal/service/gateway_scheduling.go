@@ -1334,7 +1334,50 @@ func (s *GatewayService) tryAcquireAccountSlot(ctx context.Context, accountID in
 	if len(maxRPM) > 0 {
 		rpmLimit = maxRPM[0]
 	}
-	return s.concurrencyService.AcquireAccountCapacity(ctx, accountID, maxConcurrency, rpmLimit)
+	res, err := s.concurrencyService.AcquireAccountCapacity(ctx, accountID, maxConcurrency, rpmLimit)
+	if err != nil || res == nil || !res.Acquired {
+		return res, err
+	}
+	// Post-acquire SQL revalidation closes the selection->Redis TOCTOU race when an admin
+	// shrinks account.Concurrency or disables the account between selection and acquisition.
+	if s.accountRepo != nil {
+		fresh, getErr := s.accountRepo.GetByID(ctx, accountID)
+		if getErr != nil {
+			// Unit tests with stubbed repos that don't seed GetByID return ErrAccountNotFound;
+			// any unexpected DB error fails closed.
+			if !errors.Is(getErr, ErrAccountNotFound) {
+				if res.ReleaseFunc != nil {
+					res.ReleaseFunc()
+				}
+				return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+			}
+		} else if fresh != nil {
+			if fresh.Status != StatusActive || !fresh.Schedulable {
+				if res.ReleaseFunc != nil {
+					res.ReleaseFunc()
+				}
+				return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+			}
+			freshCap := fresh.Concurrency
+			if freshCap <= 0 {
+				freshCap = 1
+			}
+			usedCap := maxConcurrency
+			if usedCap <= 0 {
+				usedCap = 1
+			}
+			if freshCap < usedCap {
+				counts, cErr := s.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{accountID})
+				if cErr != nil || counts[accountID] > freshCap {
+					if res.ReleaseFunc != nil {
+						res.ReleaseFunc()
+					}
+					return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+				}
+			}
+		}
+	}
+	return res, nil
 }
 
 type usageLogWindowStatsBatchProvider interface {

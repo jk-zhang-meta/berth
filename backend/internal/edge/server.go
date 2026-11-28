@@ -17,9 +17,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
@@ -392,7 +394,10 @@ func (c *CentralClient) FetchUpstreamCredential(ctx context.Context, leaseID str
 		return nil, err
 	}
 	if code == http.StatusNoContent {
-		return nil, nil
+		if os.Getenv("BERTH_EDGE_ALLOW_UNWIRED_204") == "1" {
+			return nil, nil
+		}
+		return nil, errors.New("edge: central returned 204 without upstream credential (fail-closed)")
 	}
 	if code == http.StatusForbidden || code == http.StatusUnauthorized {
 		return nil, fmt.Errorf("%w: status %d", ErrUpstreamCredentialForbidden, code)
@@ -437,7 +442,10 @@ func (c *CentralClient) AcquireAccountPermit(ctx context.Context, leaseID string
 		return nil, err
 	}
 	if code == http.StatusNoContent {
-		return nil, nil
+		if os.Getenv("BERTH_EDGE_ALLOW_UNWIRED_204") == "1" {
+			return nil, nil
+		}
+		return nil, errors.New("edge: central returned 204 without account permit (fail-closed)")
 	}
 	if code == http.StatusTooManyRequests {
 		return nil, ErrAccountPermitSaturated
@@ -457,7 +465,137 @@ func (c *CentralClient) AcquireAccountPermit(ctx context.Context, leaseID string
 	if env.Data == nil {
 		return nil, errors.New("edge: empty account permit response")
 	}
+	if !env.Data.Acquired {
+		return nil, ErrAccountPermitSaturated
+	}
 	return env.Data, nil
+}
+
+func (c *CentralClient) RefreshAccountPermit(ctx context.Context, leaseID string, accountID, parentAccountID int64, opID string) (bool, error) {
+	code, raw, err := c.doSignedJSON(ctx, http.MethodPost, "/api/v1/internal/edge/account-permit/refresh", map[string]any{
+		"lease_id":          leaseID,
+		"account_id":        accountID,
+		"parent_account_id": parentAccountID,
+		"operation_id":      opID,
+	})
+	if err != nil {
+		return false, err
+	}
+	if code == http.StatusNoContent {
+		if os.Getenv("BERTH_EDGE_ALLOW_UNWIRED_204") == "1" {
+			return true, nil
+		}
+		return false, errors.New("edge: central returned 204 on account permit refresh (fail-closed)")
+	}
+	if code == http.StatusConflict || code == http.StatusUnauthorized || code == http.StatusForbidden {
+		return false, nil
+	}
+	if code != http.StatusOK {
+		return false, fmt.Errorf("edge: refresh account permit failed status %d", code)
+	}
+	var env struct {
+		Data *struct {
+			Owned bool `json:"owned"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return false, err
+	}
+	if env.Data == nil {
+		return false, nil
+	}
+	return env.Data.Owned, nil
+}
+
+func (s *EdgeServer) startAccountPermit(
+	parentCtx context.Context,
+	claims *edgeproto.SessionLeaseClaims,
+	opID string,
+) (context.Context, func(), error) {
+	if s.central == nil || claims == nil || claims.AccountID <= 0 || claims.LeaseID == "" {
+		return parentCtx, func() {}, nil
+	}
+	rpcStart := time.Now()
+	permit, err := s.central.AcquireAccountPermit(parentCtx, claims.LeaseID, claims.AccountID, opID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if permit == nil {
+		return parentCtx, func() {}, nil
+	}
+	ttlSec := permit.TTLSeconds
+	if ttlSec < 15 {
+		ttlSec = 60
+	}
+	// Subtract 2s to dominate Redis whole-second timestamp floor truncation and RPC latency.
+	safeTTL := time.Duration(ttlSec-2) * time.Second
+	refreshEvery := time.Duration(max(ttlSec/3, 5)) * time.Second
+
+	permitCtx, cancelPermit := context.WithCancelCause(parentCtx)
+	var released atomic.Bool
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+
+	go func() {
+		deadline := rpcStart.Add(safeTTL)
+		ticker := time.NewTicker(refreshEvery)
+		defer ticker.Stop()
+		timer := time.NewTimer(max(time.Until(deadline), time.Millisecond))
+		defer timer.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-parentCtx.Done():
+				return
+			case <-timer.C:
+				if !released.Load() {
+					cancelPermit(errors.New("edge: account permit TTL deadline reached"))
+				}
+				return
+			case <-ticker.C:
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					if !released.Load() {
+						cancelPermit(errors.New("edge: account permit TTL deadline reached"))
+					}
+					return
+				}
+				refreshStart := time.Now()
+				rCtx, rCancel := context.WithTimeout(parentCtx, rem)
+				owned, rErr := s.central.RefreshAccountPermit(rCtx, claims.LeaseID, permit.AccountID, permit.ParentAccountID, opID)
+				rCancel()
+				if released.Load() {
+					return
+				}
+				if rErr == nil && owned {
+					deadline = refreshStart.Add(safeTTL)
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(max(time.Until(deadline), time.Millisecond))
+				} else if rErr == nil && !owned {
+					cancelPermit(errors.New("edge: account permit ownership lost"))
+					return
+				}
+			}
+		}
+	}()
+
+	releaseFn := func() {
+		if released.Swap(true) {
+			return
+		}
+		stopOnce.Do(func() { close(stopCh) })
+		cancelPermit(nil)
+		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.central.ReleaseAccountPermit(relCtx, permit.AccountID, permit.ParentAccountID, opID)
+	}
+	return permitCtx, releaseFn, nil
 }
 
 func (c *CentralClient) ReleaseAccountPermit(ctx context.Context, accountID, parentAccountID int64, opID string) error {
@@ -1502,32 +1640,24 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 		upURL = rewriteURLForCredentialBase(upURL, cred.BaseURL)
 	}
 
-	if s.central != nil && claims.AccountID > 0 && claims.LeaseID != "" {
-		opID := fmt.Sprintf("go-http-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
-		permit, pErr := s.central.AcquireAccountPermit(admitted.Context(), claims.LeaseID, claims.AccountID, opID)
-		if pErr != nil {
-			statusCode := http.StatusServiceUnavailable
-			if errors.Is(pErr, ErrAccountPermitSaturated) {
-				statusCode = http.StatusTooManyRequests
-				w.Header().Set("Retry-After", "1")
-				w.Header().Set("X-Berth-Local-Limit", "account_concurrency")
-			} else if errors.Is(pErr, ErrAccountPermitForbidden) {
-				statusCode = http.StatusForbidden
-			}
-			s.recordReceipt(claims, ingressBytes, 0, statusCode, 0, time.Since(startTime))
-			http.Error(w, pErr.Error(), statusCode)
-			return
+	opID := fmt.Sprintf("go-http-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
+	permitCtx, releasePermit, pErr := s.startAccountPermit(admitted.Context(), claims, opID)
+	if pErr != nil {
+		statusCode := http.StatusServiceUnavailable
+		if errors.Is(pErr, ErrAccountPermitSaturated) {
+			statusCode = http.StatusTooManyRequests
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("X-Berth-Local-Limit", "account_concurrency")
+		} else if errors.Is(pErr, ErrAccountPermitForbidden) {
+			statusCode = http.StatusForbidden
 		}
-		if permit != nil {
-			defer func() {
-				relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = s.central.ReleaseAccountPermit(relCtx, permit.AccountID, permit.ParentAccountID, opID)
-			}()
-		}
+		s.recordReceipt(claims, ingressBytes, 0, statusCode, 0, time.Since(startTime))
+		http.Error(w, pErr.Error(), statusCode)
+		return
 	}
+	defer releasePermit()
 
-	upReq, err := http.NewRequestWithContext(admitted.Context(), upMethod, upURL, bytes.NewReader(reqBuf.Bytes()))
+	upReq, err := http.NewRequestWithContext(permitCtx, upMethod, upURL, bytes.NewReader(reqBuf.Bytes()))
 	if err != nil {
 		http.Error(w, "invalid upstream request", http.StatusBadRequest)
 		return
@@ -1537,7 +1667,7 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 		applyCredentialHeaders(upReq.Header, cred.Headers)
 	}
 
-	upResp, err := s.upstream.DoHTTP(admitted.Context(), upReq, claims)
+	upResp, err := s.upstream.DoHTTP(permitCtx, upReq, claims)
 	if err != nil {
 		statusCode := http.StatusBadGateway
 		if errors.Is(err, ErrSSRFAuthorityBlocked) || errors.Is(err, ErrSSRFSchemeBlocked) || errors.Is(err, ErrSSRFPrivateIPBlocked) {
@@ -1673,6 +1803,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		c := upConn
 		upConnMu.Unlock()
 		if c != nil {
+			_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			_ = WriteRFC6455Close(c, WSCloseCageRebind, "stream_revoked", true)
 			_ = c.Close()
 		}
@@ -1700,37 +1831,29 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		upURL = rewriteURLForCredentialBase(upURL, cred.BaseURL)
 	}
 
-	if s.central != nil && claims.AccountID > 0 && claims.LeaseID != "" {
-		opID := fmt.Sprintf("go-ws-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
-		permit, pErr := s.central.AcquireAccountPermit(admitted.Context(), claims.LeaseID, claims.AccountID, opID)
-		if pErr != nil {
-			statusCode := http.StatusServiceUnavailable
-			if errors.Is(pErr, ErrAccountPermitSaturated) {
-				statusCode = http.StatusTooManyRequests
-				w.Header().Set("Retry-After", "1")
-				w.Header().Set("X-Berth-Local-Limit", "account_concurrency")
-			} else if errors.Is(pErr, ErrAccountPermitForbidden) {
-				statusCode = http.StatusForbidden
-			}
-			s.recordReceipt(claims, 0, 0, statusCode, 0, time.Since(startTime))
-			http.Error(w, pErr.Error(), statusCode)
-			return
+	opID := fmt.Sprintf("go-ws-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
+	permitCtx, releasePermit, pErr := s.startAccountPermit(admitted.Context(), claims, opID)
+	if pErr != nil {
+		statusCode := http.StatusServiceUnavailable
+		if errors.Is(pErr, ErrAccountPermitSaturated) {
+			statusCode = http.StatusTooManyRequests
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("X-Berth-Local-Limit", "account_concurrency")
+		} else if errors.Is(pErr, ErrAccountPermitForbidden) {
+			statusCode = http.StatusForbidden
 		}
-		if permit != nil {
-			defer func() {
-				relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = s.central.ReleaseAccountPermit(relCtx, permit.AccountID, permit.ParentAccountID, opID)
-			}()
-		}
+		s.recordReceipt(claims, 0, 0, statusCode, 0, time.Since(startTime))
+		http.Error(w, pErr.Error(), statusCode)
+		return
 	}
+	defer releasePermit()
 
 	upHeaders := http.Header{}
 	copyUpstreamHeaders(upHeaders, r.Header)
 	if cred != nil {
 		applyCredentialHeaders(upHeaders, cred.Headers)
 	}
-	conn, br, wsResp, err := s.upstream.DialWebSocket(admitted.Context(), upURL, upHeaders, claims)
+	conn, br, wsResp, err := s.upstream.DialWebSocket(permitCtx, upURL, upHeaders, claims)
 	if err != nil {
 		if wsResp != nil && wsResp.StatusCode == http.StatusUnauthorized && cred != nil {
 			s.evictUpstreamCredential(claims.LeaseID, claims.AccountID)
@@ -1834,12 +1957,26 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 	}()
 
 	select {
-	case <-admitted.Context().Done():
-		sendClose4009("stream_revoked")
+	case <-permitCtx.Done():
+		// Terminate upstream and release permit FIRST so a blocked downstream writer can never hold capacity!
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_ = WriteRFC6455Close(conn, WSCloseCageRebind, "stream_revoked", true)
 		_ = conn.Close()
+		releasePermit()
+		doneClose := make(chan struct{})
+		go func() {
+			sendClose4009("stream_revoked")
+			close(doneClose)
+		}()
+		select {
+		case <-doneClose:
+		case <-time.After(2 * time.Second):
+		}
 	case <-inboundDone:
+		releasePermit()
 	case <-outboundDone:
 		_ = conn.Close()
+		releasePermit()
 	}
 
 	// Ensure no goroutine can write to ResponseWriter after handler returns.
@@ -1847,7 +1984,10 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 	respClosed = true
 	writeRespMu.Unlock()
 	_ = conn.Close()
-	<-outboundDone
+	select {
+	case <-outboundDone:
+	case <-time.After(2 * time.Second):
+	}
 
 	bytesMu.Lock()
 	inB, outB := ingressBytes, egressBytes
