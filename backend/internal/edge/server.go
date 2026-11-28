@@ -301,25 +301,37 @@ func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantByte
 	}
 	var env struct {
 		Data *struct {
-			SliceID      string     `json:"slice_id"`
-			GrantedBytes int64      `json:"granted_bytes"`
-			ExpiresAt    *time.Time `json:"expires_at"`
+			SliceID      string          `json:"slice_id"`
+			GrantedBytes *int64          `json:"granted_bytes"`
+			ExpiresAt    json.RawMessage `json:"expires_at"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return "", 0, time.Time{}, err
 	}
-	if env.Data == nil || strings.TrimSpace(env.Data.SliceID) == "" || env.Data.GrantedBytes < 0 {
+	if env.Data == nil || strings.TrimSpace(env.Data.SliceID) == "" || env.Data.GrantedBytes == nil || *env.Data.GrantedBytes < 0 {
 		return "", 0, time.Time{}, errors.New("edge: malformed grant-slice response payload")
 	}
 	var exp time.Time
-	if env.Data.ExpiresAt != nil {
-		if env.Data.ExpiresAt.Unix() < 0 {
+	rawExp := strings.TrimSpace(string(env.Data.ExpiresAt))
+	if rawExp != "" && rawExp != "null" {
+		var expStr string
+		if err := json.Unmarshal([]byte(rawExp), &expStr); err != nil {
+			return "", 0, time.Time{}, errors.New("edge: malformed expires_at in grant-slice response")
+		}
+		if strings.TrimSpace(expStr) == "" {
+			return "", 0, time.Time{}, errors.New("edge: empty expires_at string in grant-slice response")
+		}
+		parsedExp, err := time.Parse(time.RFC3339Nano, expStr)
+		if err != nil {
+			return "", 0, time.Time{}, fmt.Errorf("edge: malformed expires_at %q in grant-slice response: %w", expStr, err)
+		}
+		if parsedExp.Unix() < 0 {
 			return "", 0, time.Time{}, errors.New("edge: negative expires_at in grant-slice response")
 		}
-		exp = *env.Data.ExpiresAt
+		exp = parsedExp
 	}
-	return env.Data.SliceID, env.Data.GrantedBytes, exp, nil
+	return env.Data.SliceID, *env.Data.GrantedBytes, exp, nil
 }
 
 // FlushUsageOutbox delivers a batch of terminal receipts idempotently to Berth Central.

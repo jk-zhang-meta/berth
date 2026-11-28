@@ -2,6 +2,10 @@ package edge
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -200,6 +204,49 @@ func TestAdmissionGate_ExpirySyncPreservesPendingOpAndAdmitsBelowWatermark(t *te
 		}
 		if rem := wal.RemainingAt(91, time.Now()); rem != 150_000 {
 			t.Fatalf("expected 150000 bytes after R9 upgrade recovery, got %d", rem)
+		}
+	})
+
+	t.Run("RequestGrantSlice rejects malformed HTTP 200 missing granted_bytes or empty expires_at", func(t *testing.T) {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		var payload string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer srv.Close()
+		client := &CentralClient{
+			BaseURL:    srv.URL,
+			NodeID:     1,
+			PrivateKey: priv,
+			HTTPClient: srv.Client(),
+		}
+
+		for name, bad := range map[string]string{
+			"missing_granted_bytes": `{"code":0,"data":{"slice_id":"s1"}}`,
+			"null_granted_bytes":    `{"code":0,"data":{"slice_id":"s1","granted_bytes":null}}`,
+			"empty_expires_at":      `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":""}}`,
+			"whitespace_expires_at": `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"   "}}`,
+			"bad_rfc3339":           `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"not-a-time"}}`,
+		} {
+			payload = bad
+			if _, _, _, err := client.RequestGrantSlice(context.Background(), 62, 0, ""); err == nil {
+				t.Fatalf("expected malformed HTTP 200 (%s) to be rejected", name)
+			}
+		}
+
+		for name, okBody := range map[string]string{
+			"omitted_expires_at": `{"code":0,"data":{"slice_id":"s-ok-1","granted_bytes":0}}`,
+			"null_expires_at":    `{"code":0,"data":{"slice_id":"s-ok-2","granted_bytes":1024,"expires_at":null}}`,
+		} {
+			payload = okBody
+			sid, granted, exp, err := client.RequestGrantSlice(context.Background(), 62, 0, "")
+			if err != nil || sid == "" || granted < 0 || !exp.IsZero() {
+				t.Fatalf("expected valid unbounded HTTP 200 (%s) to succeed, got sid=%q granted=%d exp=%v err=%v", name, sid, granted, exp, err)
+			}
 		}
 	})
 }

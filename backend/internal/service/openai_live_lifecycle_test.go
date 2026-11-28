@@ -113,6 +113,7 @@ type liveTestStore struct {
 	record *LiveCallRecord
 	// 注入 store 故障（模拟 Redis 抖动），区别于 ErrLiveCallNotFound。
 	claimErr         error
+	releaseErr       error
 	getCallErr       error
 	getControllerErr error
 }
@@ -161,6 +162,9 @@ func (s *liveTestStore) ClaimLiveController(_ context.Context, callHash, control
 func (s *liveTestStore) ReleaseLiveController(_ context.Context, callHash, owner string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.releaseErr != nil {
+		return false, s.releaseErr
+	}
 	if s.record == nil || s.record.CallHash != callHash || s.record.ControllerOwner != owner {
 		return false, nil
 	}

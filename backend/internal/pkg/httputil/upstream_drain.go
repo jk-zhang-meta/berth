@@ -37,6 +37,9 @@ type UpstreamSlotFence struct {
 	mu             sync.Mutex
 	active         int
 	clientReleased bool
+	slotLost       bool
+	nextAbortID    uint64
+	abortFuncs     map[uint64]context.CancelFunc
 	deferred       []func()
 }
 
@@ -63,28 +66,87 @@ func UpstreamSlotFenceFromContext(ctx context.Context) *UpstreamSlotFence {
 }
 
 // TryEnter registers an in-flight upstream transport attempt. Returns false if the
-// request's client-disconnect slot release has already completed, meaning no new
-// upstream attempt may begin without holding accounted capacity.
+// request's client-disconnect slot release has already completed or slot ownership
+// was lost, meaning no new upstream attempt may begin without holding accounted capacity.
 func (f *UpstreamSlotFence) TryEnter() bool {
+	_, ok := f.TryEnterWithAbort(nil)
+	return ok
+}
+
+// TryEnterWithAbort registers an in-flight upstream attempt along with an abort callback
+// invoked immediately if account concurrency slot ownership is lost later (including
+// AFTER a client disconnect has already armed a post-disconnect billing drain window!).
+func (f *UpstreamSlotFence) TryEnterWithAbort(abort context.CancelFunc) (uint64, bool) {
 	if f == nil {
-		return true
+		return 0, true
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.clientReleased {
-		return false
+	if f.clientReleased || f.slotLost {
+		return 0, false
 	}
 	f.active++
-	return true
+	f.nextAbortID++
+	id := f.nextAbortID
+	if abort != nil {
+		if f.abortFuncs == nil {
+			f.abortFuncs = make(map[uint64]context.CancelFunc)
+		}
+		f.abortFuncs[id] = abort
+	}
+	return id, true
+}
+
+// IsSlotLost reports whether account slot ownership has been lost for this request.
+func (f *UpstreamSlotFence) IsSlotLost() bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.slotLost
+}
+
+// SignalSlotLoss marks the request's account concurrency slot lost and IMMEDIATELY
+// aborts every active or draining upstream HTTP attempt registered on this fence,
+// overriding any already-armed post-client-disconnect drain timer!
+func (f *UpstreamSlotFence) SignalSlotLoss() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.slotLost = true
+	var toAbort []context.CancelFunc
+	if len(f.abortFuncs) > 0 {
+		toAbort = make([]context.CancelFunc, 0, len(f.abortFuncs))
+		for id, fn := range f.abortFuncs {
+			if fn != nil {
+				toAbort = append(toAbort, fn)
+			}
+			delete(f.abortFuncs, id)
+		}
+	}
+	f.mu.Unlock()
+	for _, fn := range toAbort {
+		fn()
+	}
 }
 
 // Leave marks an upstream transport attempt finished (error or response body closed).
 // When the final active attempt finishes, any deferred slot releases execute immediately.
 func (f *UpstreamSlotFence) Leave() {
+	f.LeaveWithAbort(0)
+}
+
+// LeaveWithAbort unregisters an attempt's slot-loss abort hook and leaves the fence.
+func (f *UpstreamSlotFence) LeaveWithAbort(abortID uint64) {
 	if f == nil {
 		return
 	}
 	f.mu.Lock()
+	if abortID != 0 && f.abortFuncs != nil {
+		delete(f.abortFuncs, abortID)
+	}
 	if f.active > 0 {
 		f.active--
 	}
@@ -177,28 +239,49 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 func NewUpstreamAttemptLifecycle(parent context.Context, defaultTimeout time.Duration) (context.Context, context.CancelFunc, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	fence := UpstreamSlotFenceFromContext(parent)
-	if !fence.TryEnter() {
+	var mu sync.Mutex
+	var timer *time.Timer
+	var stopAfter func() bool
+	closed := false
+	abort := func() {
+		mu.Lock()
+		closed = true
+		s := stopAfter
+		stopAfter = nil
+		t := timer
+		timer = nil
+		mu.Unlock()
+		if s != nil {
+			s()
+		}
+		if t != nil {
+			t.Stop()
+		}
 		cancel()
-		return ctx, cancel, cancel
+	}
+	abortID, entered := fence.TryEnterWithAbort(abort)
+	if !entered {
+		abort()
+		return ctx, abort, abort
 	}
 	var leaveOnce sync.Once
 	leaveFence := func() {
 		leaveOnce.Do(func() {
-			fence.Leave()
+			fence.LeaveWithAbort(abortID)
 		})
 	}
 	policy, ok := parent.Value(upstreamDrainKey{}).(upstreamDrainPolicy)
 	if !ok || policy.client.Done() == nil {
-		return ctx, cancel, func() {
-			cancel()
+		return ctx, abort, func() {
+			abort()
 			leaveFence()
 		}
 	}
-	if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) {
-		cancel()
+	if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) || fence.IsSlotLost() {
+		abort()
 		leaveFence()
-		return ctx, cancel, func() {
-			cancel()
+		return ctx, abort, func() {
+			abort()
 			leaveFence()
 		}
 	}
@@ -209,9 +292,6 @@ func NewUpstreamAttemptLifecycle(parent context.Context, defaultTimeout time.Dur
 	if timeout <= 0 {
 		timeout = DefaultUpstreamDrainTimeout
 	}
-	var mu sync.Mutex
-	var timer *time.Timer
-	closed := false
 	startDrain := func() {
 		mu.Lock()
 		defer mu.Unlock()
@@ -219,23 +299,21 @@ func NewUpstreamAttemptLifecycle(parent context.Context, defaultTimeout time.Dur
 			// Loss of account concurrency slot ownership MUST abort the live upstream HTTP
 			// attempt immediately (even while response headers are pending), bypassing any
 			// post-client-disconnect billing drain window!
-			if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) {
+			if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) || fence.IsSlotLost() {
 				cancel()
 				return
 			}
 			timer = time.AfterFunc(timeout, cancel)
 		}
 	}
-	stop := context.AfterFunc(policy.client, startDrain)
-	abort := func() {
-		stop()
-		mu.Lock()
-		closed = true
-		if timer != nil {
-			timer.Stop()
-		}
+	stopFn := context.AfterFunc(policy.client, startDrain)
+	mu.Lock()
+	if closed {
 		mu.Unlock()
-		cancel()
+		stopFn()
+	} else {
+		stopAfter = stopFn
+		mu.Unlock()
 	}
 	finish := func() {
 		abort()

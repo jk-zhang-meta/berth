@@ -380,9 +380,13 @@ impl CentralClient {
         if env.data.slice_id.trim().is_empty() || env.data.granted_bytes < 0 {
             bail!("malformed grant-slice response payload");
         }
-        let exp_unix = match env.data.expires_at.as_deref().map(str::trim) {
-            None | Some("") => 0,
-            Some(s) => {
+        let exp_unix = match env.data.expires_at.as_deref() {
+            None => 0,
+            Some(raw_s) => {
+                let s = raw_s.trim();
+                if s.is_empty() {
+                    bail!("empty expires_at string in grant-slice response");
+                }
                 let dt = DateTime::parse_from_rfc3339(s)
                     .map_err(|e| anyhow::anyhow!("malformed expires_at `{s}` in grant-slice response: {e}"))?;
                 let ts = dt.timestamp();
@@ -700,5 +704,62 @@ impl CentralClient {
             bail!("release account permit status {code}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(resp_body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[tokio::test]
+    async fn request_grant_slice_rejects_empty_expiry_and_missing_granted_bytes() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        for bad in [
+            r#"{"code":0,"data":{"slice_id":"s1"}}"#,
+            r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":null}}"#,
+            r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":""}}"#,
+            r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"   "}}"#,
+            r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"1969-12-31T23:59:59Z"}}"#,
+        ] {
+            let (url, h) = serve_once(bad.to_string()).await;
+            let cli = CentralClient::new(&url, 1, key.clone()).unwrap();
+            assert!(
+                cli.request_grant_slice(62, 0, "").await.is_err(),
+                "malformed HTTP 200 must be rejected: {bad}"
+            );
+            let _ = h.await;
+        }
+        for ok in [
+            r#"{"code":0,"data":{"slice_id":"s-ok","granted_bytes":0}}"#,
+            r#"{"code":0,"data":{"slice_id":"s-ok2","granted_bytes":256,"expires_at":null}}"#,
+        ] {
+            let (url, h) = serve_once(ok.to_string()).await;
+            let cli = CentralClient::new(&url, 1, key.clone()).unwrap();
+            let (sid, bytes, exp) = cli.request_grant_slice(62, 0, "").await.unwrap();
+            assert!(!sid.is_empty());
+            assert!(bytes >= 0);
+            assert_eq!(exp, 0);
+            let _ = h.await;
+        }
     }
 }

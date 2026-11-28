@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/jk-zhang-meta/berth/internal/config"
 	pkghttputil "github.com/jk-zhang-meta/berth/internal/pkg/httputil"
+	"github.com/jk-zhang-meta/berth/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -317,24 +319,117 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, okUnstored)
 	refBeforeUnstored := cache.refreshes.Load()
+	var slowDialCalls atomic.Int32
 	svcUnstored := &OpenAIGatewayService{
-		cache:              store, // mapping NOT saved in store
-		concurrencyService: concSvc,
+		cache:                 store, // mapping NOT saved in store
+		concurrencyService:    concSvc,
+		liveAttestationCipher: testCipher,
+		accountRepo: &liveTestAccountRepo{account: &Account{
+			ID:       child1ID,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token": "tok-slow-dial",
+			},
+			Extra: map[string]any{
+				"chatgpt_account_id": "acct-slow-dial",
+			},
+		}},
+		// Block EVERY synchronous sideband redial for >3x liveLeaseRefreshInterval (90ms vs 25ms)
+		// to prove confirmLiveCloseAndFinalizeWithHandoff renews leases on an INDEPENDENT goroutine!
+		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+			slowDialCalls.Add(1)
+			time.Sleep(90 * time.Millisecond)
+			return nil, http.StatusServiceUnavailable, nil, errors.New("slow redial timeout")
+		}),
 	}
 	unstoredRec := &LiveCallRecord{
-		CallID:          "call-save-failed",
-		CallHash:        hashLiveCallID("call-save-failed"),
-		AccountID:       child1ID,
-		ParentAccountID: parentID,
-		UserID:          1,
-		APIKeyID:        10,
-		LeaseID:         unstoredLeaseID,
-		CreatedAt:       time.Now(),
-		ExpiresAt:       time.Now().Add(120 * time.Millisecond),
+		CallID:                "call-save-failed",
+		CallHash:              hashLiveCallID("call-save-failed"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               unstoredLeaseID,
+		AttestationCiphertext: attCiphertext,
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(200 * time.Millisecond),
 	}
 	svcUnstored.confirmLiveCloseAndFinalizeWithHandoff(unstoredRec, nil, true)
-	require.GreaterOrEqual(t, cache.refreshes.Load()-refBeforeUnstored, int32(2), "failed SaveLiveCall must keep renewing lease until provider hard expiry")
+	require.GreaterOrEqual(t, slowDialCalls.Load(), int32(2), "slow redial path must actually execute")
+	require.GreaterOrEqual(t, cache.refreshes.Load()-refBeforeUnstored, int32(5), "independent lease keeper must keep renewing continuously EVEN while synchronous sideband redials block >3x refresh interval")
 	require.Empty(t, cache.parentLive[parentID], "failed SaveLiveCall must release parent lease directly after provider hard expiry")
+
+	// 5) Verify Proxy disconnect with FAILED ReleaseLiveController retains continuous lease renewal
+	//    instead of handing off to observeLiveCall (which would fail ClaimLiveController on `proxy`
+	//    and exit!), then recovers cleanly once ReleaseLiveController succeeds or hard expiry elapses!
+	proxyRelLease := "lease-proxy-rel-err"
+	okProxyRel, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, proxyRelLease, true)
+	require.NoError(t, err)
+	require.True(t, okProxyRel)
+	proxyRelStore := &liveTestStore{releaseErr: errors.New("redis release failed")}
+	proxyOwner := "proxy-owner-stuck"
+	proxyRec := &LiveCallRecord{
+		CallID:                "call-proxy-rel-err",
+		CallHash:              hashLiveCallID("call-proxy-rel-err"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               proxyRelLease,
+		AttestationCiphertext: attCiphertext,
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(180 * time.Millisecond),
+		Controller:            LiveControllerProxy,
+		ControllerOwner:       proxyOwner,
+	}
+	require.NoError(t, proxyRelStore.SaveLiveCall(context.Background(), proxyRec, time.Minute))
+	svcProxyRel := &OpenAIGatewayService{
+		cache:              proxyRelStore,
+		concurrencyService: concSvc,
+	}
+	refBeforeProxyRel := cache.refreshes.Load()
+	stopProxyHandoff, _, _ := svcProxyRel.startLiveLeaseKeepAlive(proxyRec)
+	svcProxyRel.handoffFromProxyWithKeepAlive(proxyRelStore, proxyRec, proxyOwner, errors.New("client disconnect"), stopProxyHandoff)
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return len(cache.parentLive[parentID]) == 0
+	}, 2*time.Second, 15*time.Millisecond, "failed proxy ReleaseLiveController must wait until expiry and release parent lease")
+	require.GreaterOrEqual(t, cache.refreshes.Load()-refBeforeProxyRel, int32(4), "failed proxy ReleaseLiveController must keep refreshing Live lease continuously rather than exiting on unclaimed observer")
+
+	// 6) Verify 2xx Live creation response whose body read/size fails STILL captures Location CallID
+	//    into *liveCreatedBodyError and does NOT fail over to another account!
+	errBodyUpstream := &liveCustomHTTPUpstream{
+		resp: &http.Response{
+			StatusCode: http.StatusCreated,
+			Header: http.Header{
+				"Location": {"/backend-api/codex/call_orphan_body_err"},
+			},
+			Body: io.NopCloser(&failingTestReader{err: errors.New("truncated SDP stream")}),
+		},
+	}
+	svcBodyErr := &OpenAIGatewayService{
+		cfg:          &config.Config{},
+		httpUpstream: errBodyUpstream,
+	}
+	acctBodyErr := &Account{
+		ID:       child1ID,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":       "tok-body-err",
+			"chatgpt_account_id": "acct-body-err",
+		},
+	}
+	_, createBodyErr := svcBodyErr.createUpstreamLiveCall(context.Background(), acctBodyErr, &LiveCallRequest{
+		SDP:     "v=0\r\n",
+		Session: []byte(`{"model":"gpt-live"}`),
+	}, "att")
+	var capturedBodyErr *liveCreatedBodyError
+	require.ErrorAs(t, createBodyErr, &capturedBodyErr, "2xx body read failure with valid Location must capture CallID in *liveCreatedBodyError")
+	require.Equal(t, "call_orphan_body_err", capturedBodyErr.callID)
+	require.False(t, svcBodyErr.shouldFailoverLiveCreateError(acctBodyErr, createBodyErr), "captured 2xx allocation must NOT fail over to another account")
 
 	// Verify runLiveController does NOT terminate on transient Redis refresh errors, AND
 	// if session.close WriteFrame fails, returns errLiveCloseUnconfirmed instead of claiming closed!
@@ -688,6 +783,94 @@ func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing
 			return true
 		}, time.Second, 10*time.Millisecond, "sibling must acquire cleanly once drain finishes and fence releases")
 	})
+
+	t.Run("slot ownership lost AFTER client disconnect during 180s drain aborts upstream immediately", func(t *testing.T) {
+		ttlCache := newExpiringSlotTestCache(160 * time.Millisecond)
+		svc := NewConcurrencyService(ttlCache)
+
+		clientCtx, cancelClient := context.WithCancelCause(context.Background())
+		defer cancelClient(nil)
+		fencedCtx := pkghttputil.WithUpstreamSlotFence(WithAccountSlotLossCanceler(clientCtx, cancelClient))
+		fence := pkghttputil.UpstreamSlotFenceFromContext(fencedCtx)
+
+		res, err := svc.AcquireAccountSlot(fencedCtx, 26, 1)
+		require.NoError(t, err)
+		require.True(t, res.Acquired)
+		context.AfterFunc(fencedCtx, func() {
+			fence.ReleaseOnClientCancel(res.ReleaseFunc)
+		})
+
+		headersPending := make(chan struct{})
+		releaseSrv := make(chan struct{})
+		defer close(releaseSrv)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(headersPending)
+			select {
+			case <-r.Context().Done():
+			case <-releaseSrv:
+			}
+		}))
+		defer srv.Close()
+
+		detached := pkghttputil.DetachUpstreamContext(fencedCtx, 180*time.Second)
+		attemptCtx, _, finishAttempt := pkghttputil.NewUpstreamAttemptLifecycle(detached, 180*time.Second)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, srv.URL, nil)
+		require.NoError(t, err)
+
+		doDone := make(chan error, 1)
+		go func() {
+			resp, doErr := srv.Client().Do(req)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			finishAttempt()
+			doDone <- doErr
+		}()
+		<-headersPending
+
+		// Step 1: Client disconnects FIRST -> transport enters 180s drain window with context.Canceled cause!
+		cancelClient(context.Canceled)
+		time.Sleep(120 * time.Millisecond)
+		select {
+		case err := <-doDone:
+			t.Fatalf("healthy drain should still be running before slot loss, got: %v", err)
+		default:
+		}
+
+		// Step 2: NOW Redis loses slot ownership while draining -> fence.SignalSlotLoss() MUST
+		// override the armed 180s drain timer and abort the live upstream HTTP request immediately!
+		lossAt := time.Now()
+		ttlCache.evictAll(26)
+
+		select {
+		case doErr := <-doDone:
+			require.Error(t, doErr)
+			require.Less(t, time.Since(lossAt), 500*time.Millisecond, "slot ownership loss during post-disconnect drain MUST abort draining upstream HTTP request immediately")
+		case <-time.After(2 * time.Second):
+			t.Fatal("draining upstream HTTP request failed to abort after subsequent Redis slot ownership loss")
+		}
+	})
+}
+
+type liveCustomHTTPUpstream struct {
+	resp *http.Response
+	err  error
+}
+
+func (u *liveCustomHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.resp, u.err
+}
+
+func (u *liveCustomHTTPUpstream) DoWithTLS(r *http.Request, p string, id int64, c int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(r, p, id, c)
+}
+
+type failingTestReader struct {
+	err error
+}
+
+func (f *failingTestReader) Read(_ []byte) (int, error) {
+	return 0, f.err
 }
 
 type expiringSlotTestCache struct {
@@ -737,6 +920,12 @@ func (c *expiringSlotTestCache) ReleaseAccountSlot(_ context.Context, accountID 
 }
 
 func (c *expiringSlotTestCache) AccountSlotTTLSeconds() int { return 60 }
+
+func (c *expiringSlotTestCache) evictAll(accountID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.slots, accountID)
+}
 
 func (c *expiringSlotTestCache) RefreshAccountSlot(_ context.Context, accountID, _ int64, requestID string) (bool, error) {
 	c.mu.Lock()

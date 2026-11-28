@@ -162,14 +162,18 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	}
 
 	// OutboxWAL MUST reject interior malformed JSON, unknown op, put missing receipt,
-	// and put missing writer-emitted grant_id without truncating or discarding pending receipts!
+	// and put missing ANY writer-emitted required field (grant_id, account_id, lease_id, platform, etc.)
+	// without truncating or discarding pending receipts!
 	validReceiptJSON := `{"receipt_id":"r1","node_id":1,"lease_id":"l1","grant_id":1,"user_id":1,"api_key_id":1,"account_id":1,"work_session_id":1,"platform":"claude","ingress_bytes":5,"egress_bytes":5,"total_bytes":10,"request_count":1,"status_code":200,"ttft_ms":1,"duration_ms":1,"created_at":1}`
 	for name, rawOutbox := range map[string]string{
-		"malformed_interior":   "{\"op\":\"put\",\"receipt\":" + validReceiptJSON + "}\n{CORRUPT\n",
-		"unknown_op":           "{\"op\":\"put\",\"receipt\":" + validReceiptJSON + "}\n{\"op\":\"bogus\"}\n",
-		"put_missing_rcpt":     "{\"op\":\"put\"}\n",
-		"put_missing_grant_id": "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"ingress_bytes\":5,\"egress_bytes\":5,\"total_bytes\":10,\"request_count\":1,\"status_code\":200,\"created_at\":1}}\n",
-		"ack_empty":            "{\"op\":\"ack\"}\n",
+		"malformed_interior":     "{\"op\":\"put\",\"receipt\":" + validReceiptJSON + "}\n{CORRUPT\n",
+		"unknown_op":             "{\"op\":\"put\",\"receipt\":" + validReceiptJSON + "}\n{\"op\":\"bogus\"}\n",
+		"put_missing_rcpt":       "{\"op\":\"put\"}\n",
+		"put_missing_grant_id":   "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"lease_id\":\"l1\",\"user_id\":1,\"api_key_id\":1,\"account_id\":1,\"work_session_id\":1,\"platform\":\"claude\",\"ingress_bytes\":5,\"egress_bytes\":5,\"total_bytes\":10,\"request_count\":1,\"status_code\":200,\"ttft_ms\":1,\"duration_ms\":1,\"created_at\":1}}\n",
+		"put_missing_account_id": "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"lease_id\":\"l1\",\"grant_id\":1,\"user_id\":1,\"api_key_id\":1,\"work_session_id\":1,\"platform\":\"claude\",\"ingress_bytes\":5,\"egress_bytes\":5,\"total_bytes\":10,\"request_count\":1,\"status_code\":200,\"ttft_ms\":1,\"duration_ms\":1,\"created_at\":1}}\n",
+		"put_missing_lease_id":   "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"grant_id\":1,\"user_id\":1,\"api_key_id\":1,\"account_id\":1,\"work_session_id\":1,\"platform\":\"claude\",\"ingress_bytes\":5,\"egress_bytes\":5,\"total_bytes\":10,\"request_count\":1,\"status_code\":200,\"ttft_ms\":1,\"duration_ms\":1,\"created_at\":1}}\n",
+		"put_missing_platform":   "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"lease_id\":\"l1\",\"grant_id\":1,\"user_id\":1,\"api_key_id\":1,\"account_id\":1,\"work_session_id\":1,\"ingress_bytes\":5,\"egress_bytes\":5,\"total_bytes\":10,\"request_count\":1,\"status_code\":200,\"ttft_ms\":1,\"duration_ms\":1,\"created_at\":1}}\n",
+		"ack_empty":              "{\"op\":\"ack\"}\n",
 	} {
 		outPath := filepath.Join(dir, "outbox-"+name+".wal")
 		if err := os.WriteFile(outPath, []byte(rawOutbox), 0o600); err != nil {
@@ -181,5 +185,37 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 		if afterOut, err := os.ReadFile(outPath); err != nil || string(afterOut) != rawOutbox {
 			t.Fatalf("corrupt outbox WAL (%s) must remain intact without truncation", name)
 		}
+	}
+
+	// OutboxWAL.Append MUST reject negative CreatedAtUnix and negative attribution fields BEFORE writing to disk!
+	negOutPath := filepath.Join(dir, "outbox-neg-writer.wal")
+	negOut, err := OpenOutboxWAL(negOutPath)
+	if err != nil {
+		t.Fatalf("open neg outbox wal: %v", err)
+	}
+	if err := negOut.Append(UsageReceipt{
+		ReceiptID:     "r-neg-ts",
+		NodeID:        1,
+		LeaseID:       "l1",
+		GrantID:       1,
+		AccountID:     1,
+		Platform:      "claude",
+		CreatedAtUnix: -5,
+	}); err == nil {
+		t.Fatalf("expected negative CreatedAtUnix in OutboxWAL.Append to be rejected before append")
+	}
+	if err := negOut.Append(UsageReceipt{
+		ReceiptID: "r-neg-acct",
+		NodeID:    1,
+		LeaseID:   "l1",
+		GrantID:   1,
+		AccountID: -2,
+		Platform:  "claude",
+	}); err == nil {
+		t.Fatalf("expected negative AccountID in OutboxWAL.Append to be rejected before append")
+	}
+	_ = negOut.Close()
+	if _, err := OpenOutboxWAL(negOutPath); err != nil {
+		t.Fatalf("rejected OutboxWAL.Append must not poison WAL on disk: %v", err)
 	}
 }

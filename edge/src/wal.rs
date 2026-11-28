@@ -708,11 +708,18 @@ impl OutboxWal {
                 if r.receipt_id.is_empty()
                     || r.grant_id < 0
                     || r.node_id < 0
+                    || r.user_id < 0
+                    || r.api_key_id < 0
+                    || r.account_id < 0
+                    || r.work_session_id < 0
                     || r.ingress_bytes < 0
                     || r.egress_bytes < 0
                     || r.total_bytes < 0
                     || r.request_count < 0
                     || r.status_code < 0
+                    || r.ttft_ms < 0
+                    || r.duration_ms < 0
+                    || r.created_at < 0
                 {
                     return Err(format!(
                         "outbox WAL put has invalid receipt (receipt_id={}, grant_id={})",
@@ -755,11 +762,18 @@ impl OutboxWal {
         if receipt.receipt_id.is_empty()
             || receipt.grant_id < 0
             || receipt.node_id < 0
+            || receipt.user_id < 0
+            || receipt.api_key_id < 0
+            || receipt.account_id < 0
+            || receipt.work_session_id < 0
             || receipt.ingress_bytes < 0
             || receipt.egress_bytes < 0
             || receipt.total_bytes < 0
             || receipt.request_count < 0
             || receipt.status_code < 0
+            || receipt.ttft_ms < 0
+            || receipt.duration_ms < 0
+            || receipt.created_at < 0
         {
             return Err(WalError::InvalidAmount);
         }
@@ -1049,5 +1063,37 @@ mod tests {
         fs::write(&no_grant_outbox_path, raw_no_grant).unwrap();
         assert!(OutboxWal::open(&no_grant_outbox_path).is_err(), "outbox put missing grant_id must fail recovery closed");
         assert_eq!(fs::read_to_string(&no_grant_outbox_path).unwrap(), raw_no_grant);
+
+        // Rust OutboxWal::append MUST reject negative created_at / attribution fields BEFORE writing!
+        let neg_outbox_path = dir.path().join("neg_outbox_writer.wal");
+        let neg_outbox = OutboxWal::open(&neg_outbox_path).unwrap();
+        let bad_ts_rcpt = UsageReceipt {
+            receipt_id: "r-neg-ts".into(),
+            node_id: 1,
+            lease_id: "l1".into(),
+            grant_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            account_id: 1,
+            work_session_id: 1,
+            platform: "claude".into(),
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            stream: false,
+            ingress_bytes: 1,
+            egress_bytes: 1,
+            total_bytes: 2,
+            request_count: 1,
+            status_code: 200,
+            ttft_ms: 1,
+            duration_ms: 1,
+            created_at: -5,
+        };
+        assert!(neg_outbox.append(bad_ts_rcpt).is_err());
+        drop(neg_outbox);
+        assert!(OutboxWal::open(&neg_outbox_path).is_ok(), "rejected append must not poison outbox WAL");
     }
 }
