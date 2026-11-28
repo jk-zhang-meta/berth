@@ -21,13 +21,14 @@ const contextKeyEdgeNodeID = "berth_edge_node_id"
 // BerthEdgeHandler serves AGS v2 lease negotiation, Edge internal control-plane
 // endpoints, Admin network topology & landing grant APIs, and User landing grant views.
 type BerthEdgeHandler struct {
-	zones    *service.BerthZoneService
-	grants   *service.BerthLandingGrantService
-	leases   *service.BerthEdgeLeaseService
-	accounts service.EdgeAccountLookup
-	cages    service.EdgeCageLookup
-	tokens   service.EdgeTokenRefresher
-	permits  service.EdgeAccountPermitCache
+	zones                   *service.BerthZoneService
+	grants                  *service.BerthLandingGrantService
+	leases                  *service.BerthEdgeLeaseService
+	accounts                service.EdgeAccountLookup
+	cages                   service.EdgeCageLookup
+	tokens                  service.EdgeTokenRefresher
+	permits                 service.EdgeAccountPermitCache
+	allowUnwiredPassthrough bool
 }
 
 // NewBerthEdgeHandler constructs a BerthEdgeHandler.
@@ -69,6 +70,14 @@ func (h *BerthEdgeHandler) SetTokenRefresher(refresher service.EdgeTokenRefreshe
 func (h *BerthEdgeHandler) SetAccountPermitCache(permits service.EdgeAccountPermitCache) {
 	if h != nil {
 		h.permits = permits
+	}
+}
+
+// SetAllowUnwiredPassthroughForTests enables explicit 204 no-op responses strictly for
+// unwired topology-only unit tests. Production handlers default to false and fail closed (503).
+func (h *BerthEdgeHandler) SetAllowUnwiredPassthroughForTests(allow bool) {
+	if h != nil {
+		h.allowUnwiredPassthrough = allow
 	}
 }
 
@@ -474,9 +483,11 @@ func (h *BerthEdgeHandler) EdgeAccountCredential(c *gin.Context) {
 		return
 	}
 	if h.accounts == nil {
-		// Unwired test/mock Central: signal passthrough (no-op) so topology-only E2E tests stay green.
-		// Production wiring always attaches deps.adminService via SetAccountLookup.
-		c.Status(http.StatusNoContent)
+		if h.allowUnwiredPassthrough {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		response.ErrorFrom(c, service.ErrEdgePermitUnavailable)
 		return
 	}
 	var body struct {
@@ -510,13 +521,12 @@ func (h *BerthEdgeHandler) EdgeAcquireAccountPermit(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.accounts == nil && h.permits == nil {
-		// Topology-only mock Central without accounts/Redis: explicit 204 passthrough.
+	if h.accounts == nil && h.permits == nil && h.allowUnwiredPassthrough {
 		c.Status(http.StatusNoContent)
 		return
 	}
 	if h.accounts == nil || h.permits == nil {
-		// Fail closed if account credentials are wired without the permit coordinator!
+		// Fail closed unless unwired topology-only passthrough was explicitly enabled for tests!
 		response.ErrorFrom(c, service.ErrEdgePermitUnavailable)
 		return
 	}
@@ -562,7 +572,7 @@ func (h *BerthEdgeHandler) EdgeRefreshAccountPermit(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.accounts == nil && h.permits == nil {
+	if h.accounts == nil && h.permits == nil && h.allowUnwiredPassthrough {
 		c.Status(http.StatusNoContent)
 		return
 	}
@@ -571,9 +581,10 @@ func (h *BerthEdgeHandler) EdgeRefreshAccountPermit(c *gin.Context) {
 		return
 	}
 	var body struct {
-		LeaseID     string `json:"lease_id"`
-		AccountID   int64  `json:"account_id"`
-		OperationID string `json:"operation_id"`
+		LeaseID         string `json:"lease_id"`
+		AccountID       int64  `json:"account_id"`
+		ParentAccountID int64  `json:"parent_account_id"`
+		OperationID     string `json:"operation_id"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		response.BadRequest(c, "Invalid account permit refresh request")
@@ -587,6 +598,7 @@ func (h *BerthEdgeHandler) EdgeRefreshAccountPermit(c *gin.Context) {
 		nodeID,
 		body.LeaseID,
 		body.AccountID,
+		body.ParentAccountID,
 		body.OperationID,
 		time.Now(),
 	)

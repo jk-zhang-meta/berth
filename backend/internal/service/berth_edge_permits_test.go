@@ -182,11 +182,11 @@ func TestEdgeAccountPermitLifecycleAndLiveWebConcurrencyEdit(t *testing.T) {
 	}
 
 	// Refresh active op-2 succeeds; refresh released op-1 returns owned=false!
-	owned2, err := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-2", now)
+	owned2, err := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, 0, "op-2", now)
 	if err != nil || !owned2 {
 		t.Fatalf("expected op-2 owned=true, got owned=%v err=%v", owned2, err)
 	}
-	owned1, err := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-1", now)
+	owned1, err := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, 0, "op-1", now)
 	if err != nil || owned1 {
 		t.Fatalf("expected op-1 owned=false, got owned=%v err=%v", owned1, err)
 	}
@@ -199,4 +199,61 @@ func TestEdgeAccountPermitLifecycleAndLiveWebConcurrencyEdit(t *testing.T) {
 	if err != nil || !r4After.Acquired || r4After.CurrentConcurrency != 1 {
 		t.Fatalf("expected r4 acquire after drain: %+v err=%v", r4After, err)
 	}
+
+	// Verify shadow-account refresh fails closed if lookup fails (never silently drops parent slot!).
+	failingLookup := &failingPermitAccountLookup{err: errors.New("db timeout")}
+	if owned, rErr := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, failingLookup, permits, node.ID, lease.LeaseID, 26, 99, "op-4", now); !errors.Is(rErr, ErrEdgePermitUnavailable) || owned {
+		t.Fatalf("expected ErrEdgePermitUnavailable on lookup error during refresh, got owned=%v err=%v", owned, rErr)
+	}
+
+	// Verify post-acquire revalidation rejects and releases slot if cap shrinks concurrently 2 -> 1!
+	if err := ReleaseEdgeAccountPermitForNode(ctx, lookup, permits, node.ID, 26, 0, "op-4"); err != nil {
+		t.Fatal(err)
+	}
+	lookup.mu.Lock()
+	lookup.accounts[26].Concurrency = 2
+	lookup.mu.Unlock()
+	rFirst, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-hold", now)
+	if err != nil || !rFirst.Acquired {
+		t.Fatalf("expected hold acquire: %+v err=%v", rFirst, err)
+	}
+	shrinkLookup := &shrinkingPermitAccountLookup{
+		first:  &Account{ID: 26, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 2, UpdatedAt: now},
+		second: &Account{ID: 26, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 1, UpdatedAt: now.Add(2 * time.Second)},
+	}
+	rRace, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, shrinkLookup, permits, node.ID, lease.LeaseID, 26, "op-race", now)
+	if err != nil || rRace.Acquired || rRace.MaxConcurrency != 1 {
+		t.Fatalf("expected post-acquire shrink rejection, got %+v err=%v", rRace, err)
+	}
+	permits.mu.Lock()
+	afterCount := len(permits.slots[26])
+	permits.mu.Unlock()
+	if afterCount != 1 {
+		t.Fatalf("expected leaked race slot to be released immediately, remaining=%d", afterCount)
+	}
+}
+
+type failingPermitAccountLookup struct{ err error }
+
+func (f *failingPermitAccountLookup) GetAccount(_ context.Context, _ int64) (*Account, error) {
+	return nil, f.err
+}
+
+type shrinkingPermitAccountLookup struct {
+	mu     sync.Mutex
+	calls  int
+	first  *Account
+	second *Account
+}
+
+func (s *shrinkingPermitAccountLookup) GetAccount(_ context.Context, _ int64) (*Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.calls == 1 {
+		cp := *s.first
+		return &cp, nil
+	}
+	cp := *s.second
+	return &cp, nil
 }

@@ -505,7 +505,12 @@ impl CentralClient {
             .await
             .map_err(|e| CredentialError::Unavailable(e.to_string()))?;
         if code == 204 {
-            return Ok(None);
+            if std::env::var("BERTH_EDGE_ALLOW_UNWIRED_204").as_deref() == Ok("1") {
+                return Ok(None);
+            }
+            return Err(CredentialError::Unavailable(
+                "central returned 204 without upstream credential (fail-closed)".into(),
+            ));
         }
         if code == 401 || code == 403 {
             return Err(CredentialError::Forbidden(code));
@@ -549,7 +554,12 @@ impl CentralClient {
             .await
             .map_err(|e| PermitError::Unavailable(e.to_string()))?;
         if code == 204 {
-            return Ok(None);
+            if std::env::var("BERTH_EDGE_ALLOW_UNWIRED_204").as_deref() == Ok("1") {
+                return Ok(None);
+            }
+            return Err(PermitError::Unavailable(
+                "central returned 204 without account permit (fail-closed)".into(),
+            ));
         }
         if code == 429 {
             #[derive(Deserialize)]
@@ -594,11 +604,13 @@ impl CentralClient {
         &self,
         lease_id: &str,
         account_id: i64,
+        parent_account_id: i64,
         operation_id: &str,
     ) -> std::result::Result<bool, PermitError> {
         let body = serde_json::to_vec(&serde_json::json!({
             "lease_id": lease_id,
             "account_id": account_id,
+            "parent_account_id": parent_account_id,
             "operation_id": operation_id,
         }))
         .map_err(|e| PermitError::Unavailable(e.to_string()))?;
@@ -612,7 +624,12 @@ impl CentralClient {
             .await
             .map_err(|e| PermitError::Unavailable(e.to_string()))?;
         if code == 204 {
-            return Ok(true);
+            if std::env::var("BERTH_EDGE_ALLOW_UNWIRED_204").as_deref() == Ok("1") {
+                return Ok(true);
+            }
+            return Err(PermitError::Unavailable(
+                "central returned 204 on permit refresh (fail-closed)".into(),
+            ));
         }
         if code == 409 || code == 401 || code == 403 {
             return Ok(false);

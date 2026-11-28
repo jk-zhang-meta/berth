@@ -152,7 +152,7 @@ impl ActiveAccountPermit {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(refresh_interval);
             ticker.tick().await; // skip immediate tick
-            let mut last_confirmed = Instant::now();
+            let mut deadline = tokio::time::Instant::now() + max_unconfirmed;
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -160,21 +160,40 @@ impl ActiveAccountPermit {
                             return;
                         }
                     }
+                    // Independent ownership deadline timer fences hung refresh RPCs before Redis TTL expires!
+                    _ = tokio::time::sleep_until(deadline) => {
+                        warn!("berth-edge account permit TTL deadline reached without refresh confirmation account={account_id} op={op_bg}");
+                        let _ = lost_tx.send(true);
+                        return;
+                    }
                     _ = ticker.tick() => {
-                        match c_bg.refresh_account_permit(&lease_id, account_id, &op_bg).await {
-                            Ok(true) => {
-                                last_confirmed = Instant::now();
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            let _ = lost_tx.send(true);
+                            return;
+                        }
+                        match tokio::time::timeout(
+                            remaining,
+                            c_bg.refresh_account_permit(&lease_id, account_id, parent_account_id, &op_bg),
+                        ).await {
+                            Ok(Ok(true)) => {
+                                deadline = tokio::time::Instant::now() + max_unconfirmed;
                             }
-                            Ok(false) => {
+                            Ok(Ok(false)) => {
                                 let _ = lost_tx.send(true);
                                 return;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 warn!("berth-edge account permit refresh failed account={account_id} op={op_bg}: {e}");
-                                if last_confirmed.elapsed() >= max_unconfirmed {
+                                if tokio::time::Instant::now() >= deadline {
                                     let _ = lost_tx.send(true);
                                     return;
                                 }
+                            }
+                            Err(_) => {
+                                warn!("berth-edge account permit refresh timed out at TTL deadline account={account_id} op={op_bg}");
+                                let _ = lost_tx.send(true);
+                                return;
                             }
                         }
                     }
@@ -228,14 +247,24 @@ impl Drop for ActiveAccountPermit {
     }
 }
 
-async fn wait_permit_lost(rx: &mut watch::Receiver<bool>) {
+/// Waits until permit ownership is lost (`true`) or the permit is released normally (`false`).
+/// Returning `false` on watch-channel close prevents detached Tokio watcher tasks from leaking.
+async fn wait_permit_lost_status(rx: &mut watch::Receiver<bool>) -> bool {
     if *rx.borrow() {
-        return;
+        return true;
     }
     while rx.changed().await.is_ok() {
         if *rx.borrow() {
-            return;
+            return true;
         }
+    }
+    false
+}
+
+/// For `tokio::select!` arms scoped to a stream/session: resolves ONLY when permit loss is signaled.
+async fn wait_permit_lost(rx: &mut watch::Receiver<bool>) {
+    if wait_permit_lost_status(rx).await {
+        return;
     }
     std::future::pending::<()>().await;
 }
@@ -267,20 +296,32 @@ fn ws_client_frame_starts_turn(payload: &[u8]) -> bool {
     )
 }
 
-fn ws_server_frame_ends_turn(payload: &[u8]) -> bool {
+fn ws_server_frame_starts_response(payload: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
         return false;
     };
     matches!(
         v.get("type").and_then(|t| t.as_str()),
+        Some("response.created")
+    )
+}
+
+fn ws_server_frame_ends_turn(payload: &[u8], response_started: bool) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    match v.get("type").and_then(|t| t.as_str()) {
         Some(
             "response.completed"
-                | "response.failed"
-                | "response.incomplete"
-                | "response.cancelled"
-                | "error"
-        )
-    )
+            | "response.failed"
+            | "response.incomplete"
+            | "response.cancelled",
+        ) => true,
+        // A generic `error` ends the turn only before `response.created` (immediate request rejection)
+        // so transient/non-terminal errors during an active streamed response cannot release the slot early.
+        Some("error") => !response_started,
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -932,6 +973,7 @@ impl EdgeServer {
                 let sniffer = Mutex::new(UsageStreamSniffer::new_ws(extract_request_meta(&up_url, &[])));
                 // Idle open WebSocket holds ZERO account work slots; permits are acquired per active turn.
                 let active_turn_permit: Mutex<Option<ActiveAccountPermit>> = Mutex::new(None);
+                let turn_response_started = std::sync::atomic::AtomicBool::new(false);
                 let (permit_lost_tx, mut permit_lost_rx) = watch::channel(false);
 
                 let mut policy_abort_tx = Some(tokio::sync::oneshot::channel::<()>());
@@ -975,90 +1017,57 @@ impl EdgeServer {
                             }
                             in_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
                         }
-                        // Normalize Codex WebSocket `response.create` client_metadata (both
-                        // single-frame and fragmented RFC 6455 text messages) so WS frames
-                        // always match the handshake's Per-OS slot `installation_id` & sandbox.
+                        // Unconditionally reassemble fragmented RFC 6455 text messages so both
+                        // Codex metadata normalization and per-turn permit accounting see full messages.
                         let mut out_op = op;
                         let mut out_payload = payload;
-                        if let Some(ref ws_ctx) = codex_ws_ctx {
-                            if opcode == 1 {
-                                if is_fin {
-                                    frag_text_buf = None;
-                                    match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
-                                        Ok(Some(patched)) => out_payload = patched,
-                                        Ok(None) => {}
-                                        Err(_) => {
-                                            let mut cw = client_w.lock().await;
-                                            let _ = write_rfc6455_close(
-                                                &mut *cw,
-                                                1008,
-                                                "invalid_client_metadata",
-                                                false,
-                                            )
-                                            .await;
-                                            let _ = write_rfc6455_close(
-                                                &mut ws_w,
-                                                1000,
-                                                "policy_violation",
-                                                true,
-                                            )
-                                            .await;
-                                            if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                                let _ = tx.send(());
-                                            }
-                                            break;
-                                        }
+                        if opcode == 1 {
+                            if !is_fin {
+                                frag_text_buf = Some(out_payload);
+                                continue;
+                            }
+                            frag_text_buf = None;
+                        } else if opcode == 0 {
+                            if let Some(mut buf) = frag_text_buf.take() {
+                                if buf.len().saturating_add(out_payload.len())
+                                    > DEFAULT_MAX_WS_FRAME_BYTES
+                                {
+                                    if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                        let _ = tx.send(());
                                     }
-                                } else {
-                                    frag_text_buf = Some(out_payload);
+                                    break;
+                                }
+                                buf.extend_from_slice(&out_payload);
+                                if !is_fin {
+                                    frag_text_buf = Some(buf);
                                     continue;
                                 }
-                            } else if opcode == 0 {
-                                if let Some(mut buf) = frag_text_buf.take() {
-                                    if buf.len().saturating_add(out_payload.len())
-                                        > DEFAULT_MAX_WS_FRAME_BYTES
-                                    {
+                                out_op = 0x80 | 1;
+                                out_payload = buf;
+                            }
+                        }
+                        if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
+                            if let Some(ref ws_ctx) = codex_ws_ctx {
+                                match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
+                                    Ok(Some(patched)) => out_payload = patched,
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        let mut cw = client_w.lock().await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            write_rfc6455_close(&mut *cw, 1008, "invalid_client_metadata", false),
+                                        ).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            write_rfc6455_close(&mut ws_w, 1000, "policy_violation", true),
+                                        ).await;
                                         if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                                             let _ = tx.send(());
                                         }
                                         break;
                                     }
-                                    buf.extend_from_slice(&out_payload);
-                                    if is_fin {
-                                        out_op = 0x80 | 1;
-                                        match normalize_codex_ws_client_frame(&buf, ws_ctx) {
-                                            Ok(Some(patched)) => out_payload = patched,
-                                            Ok(None) => out_payload = buf,
-                                            Err(_) => {
-                                                let mut cw = client_w.lock().await;
-                                                let _ = write_rfc6455_close(
-                                                    &mut *cw,
-                                                    1008,
-                                                    "invalid_client_metadata",
-                                                    false,
-                                                )
-                                                .await;
-                                                let _ = write_rfc6455_close(
-                                                    &mut ws_w,
-                                                    1000,
-                                                    "policy_violation",
-                                                    true,
-                                                )
-                                                .await;
-                                                if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                                    let _ = tx.send(());
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        frag_text_buf = Some(buf);
-                                        continue;
-                                    }
                                 }
                             }
-                        }
-                        if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
                             if ws_client_frame_starts_turn(&out_payload) {
                                 let has_active = active_turn_permit
                                     .lock()
@@ -1072,11 +1081,13 @@ impl EdgeServer {
                                 }
                                 match me.acquire_account_permit_with_wait(&claims, &mut c2u_cancel).await {
                                     Ok(Some(p)) => {
+                                        turn_response_started.store(false, Ordering::Release);
                                         let mut lrx = p.lost_receiver();
                                         let ltx = permit_lost_tx.clone();
                                         tokio::spawn(async move {
-                                            wait_permit_lost(&mut lrx).await;
-                                            let _ = ltx.send(true);
+                                            if wait_permit_lost_status(&mut lrx).await {
+                                                let _ = ltx.send(true);
+                                            }
                                         });
                                         *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
                                     }
@@ -1119,13 +1130,16 @@ impl EdgeServer {
                     }
                 };
                 let u2c = async {
+                    let mut u_frag_text_buf: Option<Vec<u8>> = None;
                     loop {
                         let Ok((op, payload)) =
                             read_rfc6455_frame(&mut ws_br, DEFAULT_MAX_WS_FRAME_BYTES).await
                         else {
                             break;
                         };
-                        if !payload.is_empty() && (op & 0x0F) != WS_OP_CLOSE {
+                        let u_opcode = op & 0x0F;
+                        let u_is_fin = (op & 0x80) != 0;
+                        if !payload.is_empty() && u_opcode != WS_OP_CLOSE {
                             if ttft_ms.load(Ordering::Relaxed) == 0 {
                                 let _ = ttft_ms.compare_exchange(
                                     0,
@@ -1136,22 +1150,44 @@ impl EdgeServer {
                             }
                             if landing_admitted.pre_debit(payload.len() as i64).await.is_err() {
                                 let mut cw = client_w.lock().await;
-                                let _ = write_rfc6455_close(
-                                    &mut *cw,
-                                    WS_CLOSE_CAGE_REBIND,
-                                    "landing_grant_exhausted",
-                                    false,
-                                )
-                                .await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, "landing_grant_exhausted", false),
+                                ).await;
                                 break;
                             }
                             out_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
-                            if (op & 0x0F) == 1 {
+                            let mut complete_text: Option<Vec<u8>> = None;
+                            if u_opcode == 1 {
+                                if u_is_fin {
+                                    u_frag_text_buf = None;
+                                    complete_text = Some(payload.clone());
+                                } else {
+                                    u_frag_text_buf = Some(payload.clone());
+                                }
+                            } else if u_opcode == 0 {
+                                if let Some(mut buf) = u_frag_text_buf.take() {
+                                    if buf.len().saturating_add(payload.len()) <= DEFAULT_MAX_WS_FRAME_BYTES {
+                                        buf.extend_from_slice(&payload);
+                                        if u_is_fin {
+                                            complete_text = Some(buf);
+                                        } else {
+                                            u_frag_text_buf = Some(buf);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref msg) = complete_text {
                                 sniffer
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .feed_ws_server_text(&payload);
-                                if ws_server_frame_ends_turn(&payload) {
+                                    .feed_ws_server_text(msg);
+                                if ws_server_frame_starts_response(msg) {
+                                    turn_response_started.store(true, Ordering::Release);
+                                }
+                                let started = turn_response_started.load(Ordering::Acquire);
+                                if ws_server_frame_ends_turn(msg, started) {
+                                    turn_response_started.store(false, Ordering::Release);
                                     let _ = active_turn_permit
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -1166,7 +1202,7 @@ impl EdgeServer {
                         if write_res.is_err() {
                             break;
                         }
-                        if (op & 0x0F) == WS_OP_CLOSE {
+                        if u_opcode == WS_OP_CLOSE {
                             break;
                         }
                     }
@@ -1184,16 +1220,23 @@ impl EdgeServer {
                     _ = c2u => {}
                     _ = u2c => {}
                 }
-                if revoked || permit_lost {
-                    let reason = if revoked { "stream_revoked" } else { "account_permit_lost" };
-                    let mut cw = client_w.lock().await;
-                    let _ = write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, reason, false).await;
-                    let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, reason, true).await;
-                }
+                // Release turn permit immediately before bounded close-frame teardown!
                 let _ = active_turn_permit
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
+                if revoked || permit_lost {
+                    let reason = if revoked { "stream_revoked" } else { "account_permit_lost" };
+                    let mut cw = client_w.lock().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, reason, false),
+                    ).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, reason, true),
+                    ).await;
+                }
                 let extracted = sniffer.into_inner().unwrap_or_else(|e| e.into_inner()).finish();
                 me.record_receipt_with_usage(
                     &claims,
@@ -1615,26 +1658,48 @@ impl EdgeServer {
             }
         };
 
-        let up_resp = match self
-            .upstream
-            .do_http(
+        let mut pre_permit_lost = account_permit.as_ref().map(|p| p.lost_receiver());
+        let up_resp = {
+            let do_http_fut = self.upstream.do_http(
                 prepared.method,
                 &prepared.url,
                 prepared.headers,
                 prepared.body,
                 Some(&claims),
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                drop(account_permit);
-                let sc = match &e {
-                    crate::cage::UpstreamError::Ssrf(se) if se.is_policy_forbidden() => 403,
-                    _ => 502,
-                };
-                self.record_receipt(&claims, ingress_bytes, 0, sc, 0, start.elapsed());
-                return text_response(sc, format!("upstream error: {e}"));
+            );
+            tokio::select! {
+                _ = wait_revoked(&mut pre_dispatch_cancel) => {
+                    drop(account_permit);
+                    self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
+                    return json_response(403, &serde_json::json!({
+                        "error": { "code": "lease_revoked", "message": "lease revoked during upstream dispatch" }
+                    }));
+                }
+                _ = async {
+                    if let Some(ref mut prx) = pre_permit_lost {
+                        wait_permit_lost(prx).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    drop(account_permit);
+                    self.record_receipt(&claims, ingress_bytes, 0, 503, 0, start.elapsed());
+                    return json_response(503, &serde_json::json!({
+                        "error": { "code": "account_permit_lost", "message": "account concurrency permit expired before upstream headers arrived" }
+                    }));
+                }
+                res = do_http_fut => match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        drop(account_permit);
+                        let sc = match &e {
+                            crate::cage::UpstreamError::Ssrf(se) if se.is_policy_forbidden() => 403,
+                            _ => 502,
+                        };
+                        self.record_receipt(&claims, ingress_bytes, 0, sc, 0, start.elapsed());
+                        return text_response(sc, format!("upstream error: {e}"));
+                    }
+                }
             }
         };
 
@@ -1667,12 +1732,34 @@ impl EdgeServer {
                 AntigravityBridgeMode::ModelsList | AntigravityBridgeMode::UnaryGenerate
             )
         {
-            let raw_body = match collect_capped(up_resp.into_body(), 16 * 1024 * 1024).await {
-                Ok(b) => b,
-                Err(e) => {
+            let raw_body = tokio::select! {
+                _ = wait_revoked(&mut pre_dispatch_cancel) => {
                     drop(account_permit);
-                    self.record_receipt(&claims, ingress_bytes, 0, 502, 0, start.elapsed());
-                    return text_response(502, format!("read upstream response failed: {e}"));
+                    self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
+                    return json_response(403, &serde_json::json!({
+                        "error": { "code": "lease_revoked", "message": "lease revoked while collecting upstream response" }
+                    }));
+                }
+                _ = async {
+                    if let Some(ref mut prx) = pre_permit_lost {
+                        wait_permit_lost(prx).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    drop(account_permit);
+                    self.record_receipt(&claims, ingress_bytes, 0, 503, 0, start.elapsed());
+                    return json_response(503, &serde_json::json!({
+                        "error": { "code": "account_permit_lost", "message": "account permit expired while collecting upstream response" }
+                    }));
+                }
+                res = collect_capped(up_resp.into_body(), 16 * 1024 * 1024) => match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        drop(account_permit);
+                        self.record_receipt(&claims, ingress_bytes, 0, 502, 0, start.elapsed());
+                        return text_response(502, format!("read upstream response failed: {e}"));
+                    }
                 }
             };
             drop(account_permit);
@@ -1801,7 +1888,19 @@ impl EdgeServer {
                                         Ok(allowed) => {
                                             let n = (allowed as usize).min(out_chunk.len());
                                             if n > 0 {
-                                                if tx.send(Ok(Frame::data(out_chunk.slice(..n)))).await.is_err() {
+                                                let send_ok = tokio::select! {
+                                                    _ = tx.closed() => false,
+                                                    _ = wait_revoked(&mut cancel_rx) => false,
+                                                    _ = async {
+                                                        if let Some(ref mut prx) = permit_lost_rx {
+                                                            wait_permit_lost(prx).await;
+                                                        } else {
+                                                            std::future::pending::<()>().await;
+                                                        }
+                                                    } => false,
+                                                    res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => res.is_ok(),
+                                                };
+                                                if !send_ok {
                                                     break;
                                                 }
                                                 egress_bytes += n as i64;
@@ -2099,6 +2198,7 @@ impl EdgeServer {
             let ttft_ms = AtomicI64::new(0);
             let sniffer = Mutex::new(UsageStreamSniffer::new_ws(extract_request_meta(&up_url, &[])));
             let active_turn_permit: Mutex<Option<ActiveAccountPermit>> = Mutex::new(None);
+            let turn_response_started = std::sync::atomic::AtomicBool::new(false);
             let (permit_lost_tx, mut permit_lost_rx) = watch::channel(false);
 
             let (pa_tx, pa_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2141,87 +2241,57 @@ impl EdgeServer {
                     }
                     let mut out_op = op;
                     let mut out_payload = payload;
-                    if let Some(ref ws_ctx) = codex_ws_ctx {
-                        if opcode == 1 {
-                            if is_fin {
-                                frag_text_buf = None;
-                                match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
-                                    Ok(Some(patched)) => out_payload = patched,
-                                    Ok(None) => {}
-                                    Err(_) => {
-                                        let mut close_p = 1008u16.to_be_bytes().to_vec();
-                                        close_p.extend_from_slice(b"invalid_client_metadata");
-                                        let _ = tx
-                                            .send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
-                                                0x80 | WS_OP_CLOSE,
-                                                &close_p,
-                                            )))))
-                                            .await;
-                                        let _ = write_rfc6455_close(
-                                            &mut ws_w,
-                                            1000,
-                                            "policy_violation",
-                                            true,
-                                        )
-                                        .await;
-                                        if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                            let _ = t.send(());
-                                        }
-                                        break;
-                                    }
+                    if opcode == 1 {
+                        if !is_fin {
+                            frag_text_buf = Some(out_payload);
+                            continue;
+                        }
+                        frag_text_buf = None;
+                    } else if opcode == 0 {
+                        if let Some(mut buf) = frag_text_buf.take() {
+                            if buf.len().saturating_add(out_payload.len())
+                                > DEFAULT_MAX_WS_FRAME_BYTES
+                            {
+                                if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                    let _ = t.send(());
                                 }
-                            } else {
-                                frag_text_buf = Some(out_payload);
+                                break;
+                            }
+                            buf.extend_from_slice(&out_payload);
+                            if !is_fin {
+                                frag_text_buf = Some(buf);
                                 continue;
                             }
-                        } else if opcode == 0 {
-                            if let Some(mut buf) = frag_text_buf.take() {
-                                if buf.len().saturating_add(out_payload.len())
-                                    > DEFAULT_MAX_WS_FRAME_BYTES
-                                {
+                            out_op = 0x80 | 1;
+                            out_payload = buf;
+                        }
+                    }
+                    if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
+                        if let Some(ref ws_ctx) = codex_ws_ctx {
+                            match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
+                                Ok(Some(patched)) => out_payload = patched,
+                                Ok(None) => {}
+                                Err(_) => {
+                                    let mut close_p = 1008u16.to_be_bytes().to_vec();
+                                    close_p.extend_from_slice(b"invalid_client_metadata");
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
+                                            0x80 | WS_OP_CLOSE,
+                                            &close_p,
+                                        ))))),
+                                    ).await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        write_rfc6455_close(&mut ws_w, 1000, "policy_violation", true),
+                                    ).await;
                                     if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                                         let _ = t.send(());
                                     }
                                     break;
                                 }
-                                buf.extend_from_slice(&out_payload);
-                                if is_fin {
-                                    out_op = 0x80 | 1;
-                                    match normalize_codex_ws_client_frame(&buf, ws_ctx) {
-                                        Ok(Some(patched)) => out_payload = patched,
-                                        Ok(None) => out_payload = buf,
-                                        Err(_) => {
-                                            let mut close_p = 1008u16.to_be_bytes().to_vec();
-                                            close_p.extend_from_slice(b"invalid_client_metadata");
-                                            let _ = tx
-                                                .send(Ok(Frame::data(Bytes::from(
-                                                    encode_ws_h2_frame(
-                                                        0x80 | WS_OP_CLOSE,
-                                                        &close_p,
-                                                    ),
-                                                ))))
-                                                .await;
-                                            let _ = write_rfc6455_close(
-                                                &mut ws_w,
-                                                1000,
-                                                "policy_violation",
-                                                true,
-                                            )
-                                            .await;
-                                            if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                                let _ = t.send(());
-                                            }
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    frag_text_buf = Some(buf);
-                                    continue;
-                                }
                             }
                         }
-                    }
-                    if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
                         if ws_client_frame_starts_turn(&out_payload) {
                             let has_active = active_turn_permit
                                 .lock()
@@ -2239,11 +2309,13 @@ impl EdgeServer {
                             }
                             match me.acquire_account_permit_with_wait(&claims, &mut c2u_cancel).await {
                                 Ok(Some(p)) => {
+                                    turn_response_started.store(false, Ordering::Release);
                                     let mut lrx = p.lost_receiver();
                                     let ltx = permit_lost_tx.clone();
                                     tokio::spawn(async move {
-                                        wait_permit_lost(&mut lrx).await;
-                                        let _ = ltx.send(true);
+                                        if wait_permit_lost_status(&mut lrx).await {
+                                            let _ = ltx.send(true);
+                                        }
                                     });
                                     *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
                                 }
@@ -2291,13 +2363,16 @@ impl EdgeServer {
             };
 
             let u2c = async {
+                let mut u_frag_text_buf: Option<Vec<u8>> = None;
                 loop {
                     let Ok((op, payload)) =
                         read_rfc6455_frame(&mut ws_br, DEFAULT_MAX_WS_FRAME_BYTES).await
                     else {
                         break;
                     };
-                    if !payload.is_empty() && (op & 0x0F) != WS_OP_CLOSE {
+                    let u_opcode = op & 0x0F;
+                    let u_is_fin = (op & 0x80) != 0;
+                    if !payload.is_empty() && u_opcode != WS_OP_CLOSE {
                         if ttft_ms.load(Ordering::Relaxed) == 0 {
                             let _ = ttft_ms.compare_exchange(
                                 0,
@@ -2309,21 +2384,47 @@ impl EdgeServer {
                         if admitted.pre_debit(payload.len() as i64).await.is_err() {
                             let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
                             close_p.extend_from_slice(b"landing_grant_exhausted");
-                            let _ = tx
-                                .send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
                                     0x80 | WS_OP_CLOSE,
                                     &close_p,
-                                )))))
-                                .await;
+                                ))))),
+                            ).await;
                             break;
                         }
                         out_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
-                        if (op & 0x0F) == 1 {
+                        let mut complete_text: Option<Vec<u8>> = None;
+                        if u_opcode == 1 {
+                            if u_is_fin {
+                                u_frag_text_buf = None;
+                                complete_text = Some(payload.clone());
+                            } else {
+                                u_frag_text_buf = Some(payload.clone());
+                            }
+                        } else if u_opcode == 0 {
+                            if let Some(mut buf) = u_frag_text_buf.take() {
+                                if buf.len().saturating_add(payload.len()) <= DEFAULT_MAX_WS_FRAME_BYTES {
+                                    buf.extend_from_slice(&payload);
+                                    if u_is_fin {
+                                        complete_text = Some(buf);
+                                    } else {
+                                        u_frag_text_buf = Some(buf);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref msg) = complete_text {
                             sniffer
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .feed_ws_server_text(&payload);
-                            if ws_server_frame_ends_turn(&payload) {
+                                .feed_ws_server_text(msg);
+                            if ws_server_frame_starts_response(msg) {
+                                turn_response_started.store(true, Ordering::Release);
+                            }
+                            let started = turn_response_started.load(Ordering::Acquire);
+                            if ws_server_frame_ends_turn(msg, started) {
+                                turn_response_started.store(false, Ordering::Release);
                                 let _ = active_turn_permit
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -2340,34 +2441,42 @@ impl EdgeServer {
                     {
                         break;
                     }
-                    if (op & 0x0F) == WS_OP_CLOSE {
+                    if u_opcode == WS_OP_CLOSE {
                         break;
                     }
                 }
             };
 
+            let mut close_reason: Option<&'static str> = None;
             tokio::select! {
                 _ = tx.closed() => {}
                 _ = wait_revoked(&mut cancel_rx) => {
-                    let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
-                    close_p.extend_from_slice(b"stream_revoked");
-                    let _ = tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(0x80 | WS_OP_CLOSE, &close_p))))).await;
-                    let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, "stream_revoked", true).await;
+                    close_reason = Some("stream_revoked");
                 }
                 _ = wait_permit_lost(&mut permit_lost_rx) => {
-                    let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
-                    close_p.extend_from_slice(b"account_permit_lost");
-                    let _ = tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(0x80 | WS_OP_CLOSE, &close_p))))).await;
-                    let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, "account_permit_lost", true).await;
+                    close_reason = Some("account_permit_lost");
                 }
                 _ = pa_rx => {}
                 _ = c2u => {}
                 _ = u2c => {}
             }
+            // Release turn permit BEFORE bounded close-frame writes so backpressured relays never stall release!
             let _ = active_turn_permit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
+            if let Some(reason) = close_reason {
+                let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
+                close_p.extend_from_slice(reason.as_bytes());
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(0x80 | WS_OP_CLOSE, &close_p))))),
+                ).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, reason, true),
+                ).await;
+            }
             let extracted = sniffer.into_inner().unwrap_or_else(|e| e.into_inner()).finish();
             me.record_receipt_with_usage(
                 &claims,
@@ -2732,10 +2841,20 @@ impl EdgeServer {
                         }
                         _ = tokio::time::sleep(sleep_dur) => {}
                     }
-                    match central
-                        .acquire_account_permit(&claims.lease_id, claims.account_id, &op_id)
-                        .await
+                    let rpc_rem = deadline.saturating_duration_since(Instant::now());
+                    if rpc_rem.is_zero() {
+                        return Err(account_concurrency_limited_response(last_max, last_cur));
+                    }
+                    let rpc_res = match tokio::time::timeout(
+                        rpc_rem,
+                        central.acquire_account_permit(&claims.lease_id, claims.account_id, &op_id),
+                    )
+                    .await
                     {
+                        Ok(r) => r,
+                        Err(_) => return Err(account_concurrency_limited_response(last_max, last_cur)),
+                    };
+                    match rpc_res {
                         Ok(Some(dto)) => {
                             return Ok(Some(ActiveAccountPermit::start(
                                 central,

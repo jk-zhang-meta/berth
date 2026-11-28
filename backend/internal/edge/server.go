@@ -412,6 +412,63 @@ func (c *CentralClient) FetchUpstreamCredential(ctx context.Context, leaseID str
 	return env.Data, nil
 }
 
+// AccountPermitDTO is returned by Central when reserving an account concurrency slot.
+type AccountPermitDTO struct {
+	Acquired           bool  `json:"acquired"`
+	AccountID          int64 `json:"account_id"`
+	ParentAccountID    int64 `json:"parent_account_id,omitempty"`
+	MaxConcurrency     int   `json:"max_concurrency"`
+	CurrentConcurrency int   `json:"current_concurrency"`
+	TTLSeconds         int   `json:"ttl_seconds"`
+}
+
+var (
+	ErrAccountPermitSaturated = errors.New("edge: account concurrency limit reached")
+	ErrAccountPermitForbidden = errors.New("edge: account permit forbidden")
+)
+
+func (c *CentralClient) AcquireAccountPermit(ctx context.Context, leaseID string, accountID int64, opID string) (*AccountPermitDTO, error) {
+	code, raw, err := c.doSignedJSON(ctx, http.MethodPost, "/api/v1/internal/edge/account-permit/acquire", map[string]any{
+		"lease_id":     leaseID,
+		"account_id":   accountID,
+		"operation_id": opID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if code == http.StatusNoContent {
+		return nil, nil
+	}
+	if code == http.StatusTooManyRequests {
+		return nil, ErrAccountPermitSaturated
+	}
+	if code == http.StatusForbidden || code == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: status %d", ErrAccountPermitForbidden, code)
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("edge: acquire account permit failed status %d", code)
+	}
+	var env struct {
+		Data *AccountPermitDTO `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return nil, errors.New("edge: empty account permit response")
+	}
+	return env.Data, nil
+}
+
+func (c *CentralClient) ReleaseAccountPermit(ctx context.Context, accountID, parentAccountID int64, opID string) error {
+	_, _, err := c.doSignedJSON(ctx, http.MethodPost, "/api/v1/internal/edge/account-permit/release", map[string]any{
+		"account_id":        accountID,
+		"parent_account_id": parentAccountID,
+		"operation_id":      opID,
+	})
+	return err
+}
+
 // ---------- Unified Multi-Role EdgeServer ----------
 
 type cachedUpstreamCred struct {
@@ -1445,6 +1502,31 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 		upURL = rewriteURLForCredentialBase(upURL, cred.BaseURL)
 	}
 
+	if s.central != nil && claims.AccountID > 0 && claims.LeaseID != "" {
+		opID := fmt.Sprintf("go-http-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
+		permit, pErr := s.central.AcquireAccountPermit(admitted.Context(), claims.LeaseID, claims.AccountID, opID)
+		if pErr != nil {
+			statusCode := http.StatusServiceUnavailable
+			if errors.Is(pErr, ErrAccountPermitSaturated) {
+				statusCode = http.StatusTooManyRequests
+				w.Header().Set("Retry-After", "1")
+				w.Header().Set("X-Berth-Local-Limit", "account_concurrency")
+			} else if errors.Is(pErr, ErrAccountPermitForbidden) {
+				statusCode = http.StatusForbidden
+			}
+			s.recordReceipt(claims, ingressBytes, 0, statusCode, 0, time.Since(startTime))
+			http.Error(w, pErr.Error(), statusCode)
+			return
+		}
+		if permit != nil {
+			defer func() {
+				relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = s.central.ReleaseAccountPermit(relCtx, permit.AccountID, permit.ParentAccountID, opID)
+			}()
+		}
+	}
+
 	upReq, err := http.NewRequestWithContext(admitted.Context(), upMethod, upURL, bytes.NewReader(reqBuf.Bytes()))
 	if err != nil {
 		http.Error(w, "invalid upstream request", http.StatusBadRequest)
@@ -1616,6 +1698,31 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 	}
 	if cred != nil && cred.BaseURL != "" {
 		upURL = rewriteURLForCredentialBase(upURL, cred.BaseURL)
+	}
+
+	if s.central != nil && claims.AccountID > 0 && claims.LeaseID != "" {
+		opID := fmt.Sprintf("go-ws-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
+		permit, pErr := s.central.AcquireAccountPermit(admitted.Context(), claims.LeaseID, claims.AccountID, opID)
+		if pErr != nil {
+			statusCode := http.StatusServiceUnavailable
+			if errors.Is(pErr, ErrAccountPermitSaturated) {
+				statusCode = http.StatusTooManyRequests
+				w.Header().Set("Retry-After", "1")
+				w.Header().Set("X-Berth-Local-Limit", "account_concurrency")
+			} else if errors.Is(pErr, ErrAccountPermitForbidden) {
+				statusCode = http.StatusForbidden
+			}
+			s.recordReceipt(claims, 0, 0, statusCode, 0, time.Since(startTime))
+			http.Error(w, pErr.Error(), statusCode)
+			return
+		}
+		if permit != nil {
+			defer func() {
+				relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = s.central.ReleaseAccountPermit(relCtx, permit.AccountID, permit.ParentAccountID, opID)
+			}()
+		}
 	}
 
 	upHeaders := http.Header{}

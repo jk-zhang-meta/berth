@@ -187,6 +187,76 @@ func AcquireEdgeAccountPermitForLease(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrEdgePermitUnavailable, err)
 	}
+	if acquired {
+		// Post-acquire revalidation closes the SQL->Redis TOCTOU window when an operator shrinks
+		// Account.Concurrency (e.g. 2 -> 1) or disables the account concurrently with acquisition.
+		freshAcc, fErr := lookup.GetAccount(ctx, accountID)
+		if fErr != nil || freshAcc == nil || freshAcc.Status != StatusActive || freshAcc.Concurrency <= 0 {
+			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+			if fErr != nil {
+				return nil, fmt.Errorf("%w: post-acquire account revalidation failed: %v", ErrEdgePermitUnavailable, fErr)
+			}
+			return nil, fmt.Errorf("%w: account %d became inactive or disabled during permit acquire", ErrEdgeCredentialForbidden, accountID)
+		}
+		if pv := freshAcc.UpdatedAt.UnixNano(); pv > policyVersion {
+			policyVersion = pv
+		}
+		if current > freshAcc.Concurrency {
+			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+			return &EdgeAccountPermitResult{
+				Acquired:           false,
+				AccountID:          freshAcc.ID,
+				ParentAccountID:    parentID,
+				MaxConcurrency:     freshAcc.Concurrency,
+				CurrentConcurrency: current - 1,
+				TTLSeconds:         EdgeAccountPermitTTLSeconds,
+				PolicyVersion:      policyVersion,
+			}, nil
+		}
+		var freshParentID int64
+		if freshAcc.ParentAccountID != nil && *freshAcc.ParentAccountID > 0 && *freshAcc.ParentAccountID != freshAcc.ID {
+			freshParentID = *freshAcc.ParentAccountID
+		}
+		if freshParentID != parentID {
+			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+			return &EdgeAccountPermitResult{
+				Acquired:           false,
+				AccountID:          freshAcc.ID,
+				ParentAccountID:    freshParentID,
+				MaxConcurrency:     freshAcc.Concurrency,
+				CurrentConcurrency: current - 1,
+				TTLSeconds:         EdgeAccountPermitTTLSeconds,
+				PolicyVersion:      policyVersion,
+			}, nil
+		}
+		if parentID > 0 {
+			freshParent, fpErr := lookup.GetAccount(ctx, parentID)
+			if fpErr != nil || freshParent == nil || freshParent.Status != StatusActive || freshParent.Concurrency <= 0 {
+				_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+				if fpErr != nil {
+					return nil, fmt.Errorf("%w: post-acquire parent revalidation failed: %v", ErrEdgePermitUnavailable, fpErr)
+				}
+				return nil, fmt.Errorf("%w: parent account %d became inactive during permit acquire", ErrEdgeCredentialForbidden, parentID)
+			}
+			if pv := freshParent.UpdatedAt.UnixNano(); pv > policyVersion {
+				policyVersion = pv
+			}
+			if freshParent.Concurrency < parentConc {
+				// Parent cap shrank during acquire; fail closed so the caller retries under the fresh cap.
+				_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+				return &EdgeAccountPermitResult{
+					Acquired:           false,
+					AccountID:          freshAcc.ID,
+					ParentAccountID:    parentID,
+					MaxConcurrency:     freshParent.Concurrency,
+					CurrentConcurrency: current - 1,
+					TTLSeconds:         EdgeAccountPermitTTLSeconds,
+					PolicyVersion:      policyVersion,
+				}, nil
+			}
+		}
+		acc = freshAcc
+	}
 	return &EdgeAccountPermitResult{
 		Acquired:           acquired,
 		AccountID:          acc.ID,
@@ -199,7 +269,8 @@ func AcquireEdgeAccountPermitForLease(
 }
 
 // RefreshEdgeAccountPermitForLease renews an owned permit while validating that the
-// binding lease is still active and non-revoked. Never recreates an expired/lost permit.
+// binding lease is still active and non-revoked. Never recreates an expired/lost permit,
+// and fails closed if account lookup fails so a shadow parent slot can never silently drop.
 func RefreshEdgeAccountPermitForLease(
 	ctx context.Context,
 	leases *BerthEdgeLeaseService,
@@ -208,6 +279,7 @@ func RefreshEdgeAccountPermitForLease(
 	callingNodeID int64,
 	leaseID string,
 	accountID int64,
+	hintParentAccountID int64,
 	operationID string,
 	now time.Time,
 ) (bool, error) {
@@ -222,9 +294,18 @@ func RefreshEdgeAccountPermitForLease(
 		return false, err
 	}
 
+	acc, err := lookup.GetAccount(ctx, accountID)
+	if err != nil {
+		return false, fmt.Errorf("%w: account lookup failed during permit refresh: %v", ErrEdgePermitUnavailable, err)
+	}
+	if acc == nil || acc.Status != StatusActive {
+		return false, fmt.Errorf("%w: account %d is not active", ErrEdgeCredentialForbidden, accountID)
+	}
 	var parentID int64
-	if acc, err := lookup.GetAccount(ctx, accountID); err == nil && acc != nil && acc.ParentAccountID != nil && *acc.ParentAccountID > 0 && *acc.ParentAccountID != acc.ID {
+	if acc.ParentAccountID != nil && *acc.ParentAccountID > 0 && *acc.ParentAccountID != acc.ID {
 		parentID = *acc.ParentAccountID
+	} else if hintParentAccountID > 0 && hintParentAccountID != accountID {
+		parentID = hintParentAccountID
 	}
 
 	member := formatEdgePermitMember(callingNodeID, opID)

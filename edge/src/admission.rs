@@ -428,11 +428,30 @@ impl AdmissionGate {
             if has_refresher && !st.grant_policy_loaded {
                 return Err(AdmissionError::Proto(ProtoError::RevocationSnapshotMissing));
             }
-            let lim = st
-                .grant_limits
-                .get(&claims.grant_id)
-                .copied()
-                .unwrap_or_default();
+            let Some(lim) = st.grant_limits.get(&claims.grant_id).copied() else {
+                if has_refresher {
+                    return Err(AdmissionError::MissingLandingGrant);
+                }
+                // Unit tests without a Central refresher don't populate grant_limits.
+                *st.grant_inflight.entry(claims.grant_id).or_insert(0) += 1;
+                counted_inflight = true;
+                let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let (cancel_tx, cancel_rx) = watch::channel(None);
+                st.active_streams.insert(
+                    stream_id,
+                    ActiveStreamEntry {
+                        claims: claims.clone(),
+                        cancel_tx,
+                    },
+                );
+                return Ok(AdmittedStream {
+                    gate: Arc::clone(self),
+                    stream_id,
+                    claims,
+                    counted_inflight,
+                    cancel_rx,
+                });
+            };
             if lim.max_concurrency > 0 {
                 let cur = st.grant_inflight.get(&claims.grant_id).copied().unwrap_or(0);
                 if cur >= lim.max_concurrency {

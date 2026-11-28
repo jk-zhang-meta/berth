@@ -163,6 +163,7 @@ func TestCrossLanguage_BerthCentral_Edge_Cage_AGS_v2_E2E(t *testing.T) {
 	leaseSvc.SetSnapshotTTL(60 * time.Second)
 	leaseSvc.SetLeaseTTL(5 * time.Minute)
 	edgeHandler := handler.NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
+	edgeHandler.SetAllowUnwiredPassthroughForTests(true)
 
 	ingressLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

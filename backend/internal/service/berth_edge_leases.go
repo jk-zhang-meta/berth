@@ -2341,7 +2341,7 @@ func (s *sqlEdgeLeaseStore) VerifyAccountEdgeLandingAuthorization(ctx context.Co
 			SELECT id FROM berth_landing_node_grants
 			WHERE proxy_id = $1 AND node_id = $2 AND status = 'active'
 			  AND (expires_at IS NULL OR expires_at > clock_timestamp())
-			  AND (max_bytes <= 0 OR (max_bytes - used_bytes - reserved_bytes) > 0)
+			  AND (max_bytes <= 0 OR (max_bytes - used_bytes) > 0)
 			LIMIT 1`, proxyID.Int64, targetNodeID).Scan(&grantID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {

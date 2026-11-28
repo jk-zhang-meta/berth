@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use berth_edge::admission::AdmissionGate;
+use berth_edge::admission::{AdmissionGate, GrantLimits};
 use berth_edge::cage::LandingCageExecutor;
 use berth_edge::central::CentralClient;
 use berth_edge::config::{Config, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT};
@@ -143,15 +143,57 @@ async fn e2e_ingress_transit_reverse_tunnel_landing_and_oauth_longpoll() {
                                 .unwrap());
                         }
                         if path == "/api/v1/internal/edge/account-credential" {
+                            let base_url = oauth_target
+                                .strip_suffix("/v1/oauth/token")
+                                .unwrap_or(&oauth_target);
+                            let raw = serde_json::json!({
+                                "data": {
+                                    "account_id": 100,
+                                    "platform": "anthropic",
+                                    "account_type": "api_key",
+                                    "headers": {"x-api-key": "sk-test-e2e-cred"},
+                                    "base_url": base_url,
+                                    "expires_at_unix": now_unix() + 300,
+                                    "account_concurrency": 4,
+                                    "policy_version": 1
+                                }
+                            }).to_string();
                             return Ok(Response::builder()
-                                .status(204)
-                                .body(Full::new(Bytes::new()))
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(raw)))
                                 .unwrap());
                         }
-                        if path.starts_with("/api/v1/internal/edge/account-permit/") {
+                        if path == "/api/v1/internal/edge/account-permit/acquire" {
+                            let raw = serde_json::json!({
+                                "data": {
+                                    "acquired": true,
+                                    "account_id": 100,
+                                    "parent_account_id": 0,
+                                    "max_concurrency": 4,
+                                    "current_concurrency": 1,
+                                    "ttl_seconds": 60,
+                                    "policy_version": 1
+                                }
+                            }).to_string();
                             return Ok(Response::builder()
-                                .status(204)
-                                .body(Full::new(Bytes::new()))
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(raw)))
+                                .unwrap());
+                        }
+                        if path == "/api/v1/internal/edge/account-permit/refresh" {
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"data":{"owned":true,"ttl_seconds":60}}"#)))
+                                .unwrap());
+                        }
+                        if path == "/api/v1/internal/edge/account-permit/release" {
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"data":{"released":true}}"#)))
                                 .unwrap());
                         }
                         Ok(Response::builder()
@@ -637,8 +679,25 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
                             let path = req.uri().path().to_string();
                             let body = req.into_body().collect().await.unwrap().to_bytes();
                             if path == "/api/v1/internal/edge/account-credential" {
+                                let payload = serde_json::json!({
+                                    "data": {
+                                        "account_id": 24,
+                                        "platform": "openai",
+                                        "account_type": "api_key",
+                                        "headers": {"authorization": "Bearer sk-test-conc"},
+                                        "base_url": format!("http://{up_addr}"),
+                                        "expires_at_unix": now_unix() + 300,
+                                        "account_concurrency": 1,
+                                        "policy_version": 1
+                                    }
+                                })
+                                .to_string();
                                 return Ok::<_, std::convert::Infallible>(
-                                    Response::builder().status(204).body(Full::new(Bytes::new())).unwrap(),
+                                    Response::builder()
+                                        .status(200)
+                                        .header("Content-Type", "application/json")
+                                        .body(Full::new(Bytes::from(payload)))
+                                        .unwrap(),
                                 );
                             }
                             if central_outage.load(Ordering::SeqCst) {
@@ -721,7 +780,9 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
     let grant_wal = Arc::new(GrantWal::open(tmp.path().join("grant_wal_c.jsonl")).unwrap());
     grant_wal.add_slice("slice-c", 62, 1024 * 1024, now_unix() + 3600).unwrap();
     let gate = AdmissionGate::new(Some(central_vk), Some(grant_wal), None, 0, 0);
-    gate.update_snapshot_and_grant_limits(snap, Some(HashMap::new())).unwrap();
+    let mut grant_limits = HashMap::new();
+    grant_limits.insert(62, GrantLimits { max_concurrency: 10, max_rpm: 0 });
+    gate.update_snapshot_and_grant_limits(snap, Some(grant_limits)).unwrap();
     let mut cfg = Config {
         node_id: 20,
         node_name: "land-conc".into(),
@@ -792,7 +853,7 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
     for _ in 0..4 {
         let c = client.clone();
         let tok = lease_tok.clone();
-        let u = format!("http://{edge_addr}/v1/responses");
+        let u = format!("http://{edge_addr}/slow");
         let up = format!("http://{up_addr}/slow");
         futs.push(tokio::spawn(async move {
             let r = c
@@ -809,20 +870,20 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
                 .get("x-berth-local-limit")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let _ = r.bytes().await;
-            (status, local_lim)
+            let body_s = String::from_utf8_lossy(&r.bytes().await.unwrap_or_default()).into_owned();
+            (status, local_lim, body_s)
         }));
     }
     let mut ok_count = 0usize;
     let mut limited_count = 0usize;
     for f in futs {
-        let (sc, lim) = f.await.unwrap();
+        let (sc, lim, body_s) = f.await.unwrap();
         if sc == 200 {
             ok_count += 1;
         } else if sc == 429 && lim.as_deref() == Some("account_concurrency") {
             limited_count += 1;
         } else {
-            panic!("unexpected status={sc} local_limit={lim:?}");
+            panic!("unexpected status={sc} local_limit={lim:?} body={body_s}");
         }
     }
     assert_eq!(upstream_peak.load(Ordering::SeqCst), 1, "upstream concurrency MUST NEVER exceed 1!");

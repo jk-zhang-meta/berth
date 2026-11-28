@@ -171,6 +171,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		c.Next()
 	}
 	edgeHandler := handler.NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
+	edgeHandler.SetAllowUnwiredPassthroughForTests(true)
 	edgeHandler.RegisterRoutes(router, userAuth, adminAuth, nil)
 
 	centralSrv := httptest.NewServer(router)
