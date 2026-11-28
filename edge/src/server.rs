@@ -474,6 +474,16 @@ impl EdgeServer {
         self.outbox_write_failures.load(Ordering::Relaxed)
     }
 
+    fn check_landing_outbox(&self) -> Result<(), Response<EdgeBody>> {
+        if self.outbox.as_ref().is_some_and(|o| o.is_degraded()) {
+            return Err(text_response(
+                503,
+                "durable usage outbox unavailable; failing closed",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn gate(&self) -> &Arc<AdmissionGate> {
         &self.gate
     }
@@ -851,6 +861,9 @@ impl EdgeServer {
             && (self.has_role(ROLE_LANDING) || self.has_role(ROLE_COMPAT))
         {
             drop(admitted);
+            if let Err(resp) = self.check_landing_outbox() {
+                return resp;
+            }
             let landing_admitted = match self.gate.admit(&lease_token, self.cfg.node_id).await {
                 Ok(a) => a,
                 Err(e) => return admission_error_response(&e),
@@ -982,6 +995,9 @@ impl EdgeServer {
             && (self.has_role(ROLE_LANDING) || self.has_role(ROLE_COMPAT))
         {
             drop(admitted);
+            if let Err(resp) = self.check_landing_outbox() {
+                return resp;
+            }
             let start = Instant::now();
             let landing_admitted = match self.gate.admit(&lease_token, self.cfg.node_id).await {
                 Ok(a) => a,
@@ -1557,11 +1573,8 @@ impl EdgeServer {
             return Err(text_response(401, "missing session lease token"));
         }
         let is_landing_hop = hop_idx == hdr_route.len() - 1;
-        if is_landing_hop && self.outbox.as_ref().is_some_and(|o| o.is_degraded()) {
-            return Err(text_response(
-                503,
-                "durable usage outbox unavailable; failing closed",
-            ));
+        if is_landing_hop {
+            self.check_landing_outbox()?;
         }
         let expected_landing = if is_landing_hop { self.cfg.node_id } else { 0 };
         let admitted = self
@@ -1670,6 +1683,9 @@ impl EdgeServer {
     ) -> Response<EdgeBody> {
         if !self.has_role(ROLE_LANDING) && !self.has_role(ROLE_COMPAT) {
             return text_response(403, "landing/compat role not enabled");
+        }
+        if let Err(resp) = self.check_landing_outbox() {
+            return resp;
         }
         let admitted = match self.gate.admit(lease_token, self.cfg.node_id).await {
             Ok(a) => a,

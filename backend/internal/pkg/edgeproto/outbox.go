@@ -288,10 +288,25 @@ func (o *OutboxWAL) writeDurableLocked(ent outboxEntry) error {
 		return err
 	}
 	raw = append(raw, '\n')
+	var prevSize int64 = -1
+	if st, statErr := o.file.Stat(); statErr == nil {
+		prevSize = st.Size()
+	}
 	if _, err := o.file.Write(raw); err != nil {
+		if prevSize >= 0 {
+			_ = o.file.Truncate(prevSize)
+			_, _ = o.file.Seek(prevSize, io.SeekStart)
+		}
 		return err
 	}
-	return o.file.Sync()
+	if err := o.file.Sync(); err != nil {
+		if prevSize >= 0 {
+			_ = o.file.Truncate(prevSize)
+			_, _ = o.file.Seek(prevSize, io.SeekStart)
+		}
+		return err
+	}
+	return nil
 }
 
 // IsDegraded reports whether a prior durable WAL write/fsync failed and unpersisted receipts
@@ -304,29 +319,13 @@ func (o *OutboxWAL) IsDegraded() bool {
 }
 
 func (o *OutboxWAL) retryUnpersistedLocked() bool {
-	if len(o.unpersisted) == 0 {
-		return true
+	// Atomically rewrite the entire WAL (durable pending + unpersisted fallback) to a verified
+	// clean boundary via compactLocked() so no short write from a prior I/O failure can ever
+	// poison subsequent replay!
+	if err := o.compactLocked(); err != nil {
+		return false
 	}
-	kept := make([]string, 0, len(o.unpersistedOrder))
-	allPersisted := true
-	for _, id := range o.unpersistedOrder {
-		r, ok := o.unpersisted[id]
-		if !ok {
-			continue
-		}
-		if err := o.writeDurableLocked(outboxEntry{Op: "put", Receipt: &r}); err != nil {
-			allPersisted = false
-			kept = append(kept, id)
-			continue
-		}
-		if _, dup := o.pending[id]; !dup {
-			o.order = append(o.order, id)
-		}
-		o.pending[id] = r
-		delete(o.unpersisted, id)
-	}
-	o.unpersistedOrder = kept
-	return allPersisted
+	return true
 }
 
 // Append durably commits a terminal UsageReceipt to disk (fsync) before request finalization.
@@ -363,6 +362,20 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 	if _, dup := o.unpersisted[r.ReceiptID]; dup {
 		return nil
 	}
+	if o.degraded.Load() {
+		// While degraded, recover via atomic full compaction BEFORE appending new lines so no
+		// prior torn write can ever merge with a subsequent record on disk!
+		if !o.retryUnpersistedLocked() {
+			o.unpersisted[r.ReceiptID] = r
+			o.unpersistedOrder = append(o.unpersistedOrder, r.ReceiptID)
+			select {
+			case o.notifyCh <- struct{}{}:
+			default:
+			}
+			return errors.New("edgeproto: outbox WAL degraded; retained receipt in memory fallback")
+		}
+		o.degraded.Store(false)
+	}
 	if err := o.writeDurableLocked(outboxEntry{Op: "put", Receipt: &r}); err != nil {
 		o.degraded.Store(true)
 		o.unpersisted[r.ReceiptID] = r
@@ -375,9 +388,6 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 	}
 	o.pending[r.ReceiptID] = r
 	o.order = append(o.order, r.ReceiptID)
-	if o.degraded.Load() && o.retryUnpersistedLocked() {
-		o.degraded.Store(false)
-	}
 
 	select {
 	case o.notifyCh <- struct{}{}:
@@ -386,21 +396,26 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 	return nil
 }
 
-// Pending returns a snapshot slice of all un-ACKed receipts (durable + unpersisted) in append order.
+// Pending returns a snapshot slice of all un-ACKed receipts with memory-only `unpersisted`
+// receipts FIRST (ahead of disk-durable receipts) so durable batch ACK failures can NEVER
+// starve crash-vulnerable memory-only receipts!
 func (o *OutboxWAL) Pending() []UsageReceipt {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	out := make([]UsageReceipt, 0, len(o.pending)+len(o.unpersisted))
-	for _, id := range o.order {
-		if r, ok := o.pending[id]; ok {
-			out = append(out, r)
-		}
-	}
+	seen := make(map[string]struct{}, len(o.unpersisted))
 	for _, id := range o.unpersistedOrder {
 		if r, ok := o.unpersisted[id]; ok {
-			if _, dup := o.pending[id]; !dup {
-				out = append(out, r)
-			}
+			out = append(out, r)
+			seen[id] = struct{}{}
+		}
+	}
+	for _, id := range o.order {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if r, ok := o.pending[id]; ok {
+			out = append(out, r)
 		}
 	}
 	return out
@@ -494,6 +509,27 @@ func (o *OutboxWAL) compactLocked() error {
 			return err
 		}
 	}
+	for _, id := range o.unpersistedOrder {
+		if _, dup := o.pending[id]; dup {
+			continue
+		}
+		r, ok := o.unpersisted[id]
+		if !ok {
+			continue
+		}
+		b, err := json.Marshal(outboxEntry{Op: "put", Receipt: &r})
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		b = append(b, '\n')
+		if _, err := tmp.Write(b); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
@@ -515,6 +551,16 @@ func (o *OutboxWAL) compactLocked() error {
 		return err
 	}
 	o.file = f
+	for _, id := range o.unpersistedOrder {
+		if r, ok := o.unpersisted[id]; ok {
+			if _, dup := o.pending[id]; !dup {
+				o.order = append(o.order, id)
+			}
+			o.pending[id] = r
+		}
+	}
+	clear(o.unpersisted)
+	o.unpersistedOrder = nil
 	o.ackedCount = 0
 	return nil
 }
@@ -527,9 +573,10 @@ func (o *OutboxWAL) FlushOnce(ctx context.Context, maxBatch int, sender func(ctx
 	if maxBatch <= 0 {
 		maxBatch = 100
 	}
-	// Retry durably committing any in-memory unpersisted receipts before flushing.
+	// Always attempt atomic WAL recovery while degraded (EVEN when Pending() is empty!) so
+	// restoring disk health automatically clears IsDegraded() and reopens landing admission!
 	o.mu.Lock()
-	if o.degraded.Load() && len(o.unpersisted) > 0 && o.retryUnpersistedLocked() {
+	if o.degraded.Load() && o.retryUnpersistedLocked() {
 		o.degraded.Store(false)
 	}
 	o.mu.Unlock()
@@ -583,9 +630,9 @@ func (o *OutboxWAL) RunFlusher(
 		case <-timer.C:
 		}
 
-		if o.PendingCount() > 0 {
+		if o.PendingCount() > 0 || o.IsDegraded() {
 			_, err := o.FlushOnce(ctx, 100, sender)
-			if err != nil {
+			if err != nil || o.IsDegraded() {
 				backoff *= 2
 				if backoff > maxBackoff {
 					backoff = maxBackoff

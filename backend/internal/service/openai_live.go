@@ -387,25 +387,26 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
-		// Re-check definite lease loss AFTER SaveLiveCall too: if the keeper signaled loss
-		// during the Redis save RPC, NEVER publish SDP to the HTTP handler! Mark the mapping
-		// closed immediately and hand off directly to provider close confirmation!
-		postSaveLost := false
-		select {
-		case <-createLeaseLost:
-			postSaveLost = true
-		default:
-		}
-		if !postSaveLost {
-			if _, cacheErr := s.liveConcurrencyCache(); cacheErr == nil {
-				if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
-					postSaveLost = true
-				}
+		// Re-verify Live lease ownership AFTER SaveLiveCall too: execute the synchronous
+		// refresh FIRST, then re-sample createLeaseLost AFTER that network call, and FAIL
+		// CLOSED on EITHER definite loss OR an unconfirmed refresh so SDP can NEVER be
+		// written to the HTTP handler after lease loss! Hand off with
+		// releaseDirectlyIfUnstored=false so finalizeLiveCall retries MarkLiveCallClosed
+		// even if the immediate close marker returned an error.
+		postSaveUnsafe := false
+		if _, cacheErr := s.liveConcurrencyCache(); cacheErr == nil {
+			if s.refreshLiveLeaseDetailed(record) != liveLeaseRefreshOK {
+				postSaveUnsafe = true
 			}
 		}
-		if postSaveLost {
+		select {
+		case <-createLeaseLost:
+			postSaveUnsafe = true
+		default:
+		}
+		if postSaveUnsafe {
 			_, _ = store.MarkLiveCallClosed(context.Background(), record.CallHash, liveClosedRecordTTL)
-			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
+			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, false)
 			return nil, ErrLiveUnavailable
 		}
 		created.Account = account
@@ -1472,7 +1473,9 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 			return false
 		}
 		state.stopped = true
-		s.liveClaimRecovery.Delete(record.CallHash)
+		// Atomic CompareAndDelete ensures a finishing worker can NEVER delete a successor
+		// worker's entry registered after this worker exited or during handoff!
+		s.liveClaimRecovery.CompareAndDelete(record.CallHash, state)
 		state.mu.Unlock()
 		return true
 	}
@@ -1480,7 +1483,7 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 		state.mu.Lock()
 		state.owners = nil
 		state.stopped = true
-		s.liveClaimRecovery.Delete(record.CallHash)
+		s.liveClaimRecovery.CompareAndDelete(record.CallHash, state)
 		state.mu.Unlock()
 	}
 	defer func() {
@@ -1521,8 +1524,14 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 
 					anyReleased := false
 					var remaining []string
-					for _, owner := range pendingOwners {
-						released, relErr := store.ReleaseLiveController(context.Background(), record.CallHash, owner)
+					for i, owner := range pendingOwners {
+						if !time.Now().Before(hardExpiry) {
+							remaining = append(remaining, pendingOwners[i:]...)
+							break
+						}
+						relCtx, relCancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
+						released, relErr := store.ReleaseLiveController(relCtx, record.CallHash, owner)
+						relCancel()
 						if relErr != nil {
 							remaining = append(remaining, owner)
 							continue

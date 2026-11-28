@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1376,6 +1377,14 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 		}
 		if r.NodeID != nodeID {
 			continue
+		}
+		// Validate receipt bounds BEFORE any persistent telemetry / marketplace billing work so
+		// an invalid receipt can NEVER commit a buyer debit and later fail grant settlement!
+		if r.GrantID < 0 || r.UserID < 0 || r.APIKeyID < 0 || r.AccountID < 0 || r.WorkSessionID < 0 ||
+			r.InputTokens < 0 || r.OutputTokens < 0 || r.CacheCreationTokens < 0 || r.CacheReadTokens < 0 ||
+			r.IngressBytes < 0 || r.EgressBytes < 0 || r.TotalBytes < 0 ||
+			r.IngressBytes > math.MaxInt64-r.EgressBytes {
+			return acked, ErrLandingGrantInvalid
 		}
 		s.prepareEdgeReceiptTelemetry(ctx, &r)
 		if r.GrantID > 0 && s.grants != nil {

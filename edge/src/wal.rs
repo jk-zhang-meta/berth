@@ -790,35 +790,11 @@ impl OutboxWal {
         self.degraded.load(Ordering::Acquire)
     }
 
-    fn retry_unpersisted_locked(inner: &mut OutboxInner) -> bool {
-        if inner.unpersisted.is_empty() {
-            return true;
-        }
-        let prev_order = std::mem::take(&mut inner.unpersisted_order);
-        let mut kept = Vec::with_capacity(prev_order.len());
-        let mut all_ok = true;
-        for id in prev_order {
-            let Some(r) = inner.unpersisted.get(&id).cloned() else {
-                continue;
-            };
-            let ent = OutboxEntry {
-                op: "put".into(),
-                receipt: Some(r.clone()),
-                ack_ids: Vec::new(),
-            };
-            if append_durable(&mut inner.file, &ent).is_err() {
-                all_ok = false;
-                kept.push(id);
-                continue;
-            }
-            if !inner.pending.contains_key(&id) {
-                inner.order.push(id.clone());
-            }
-            inner.pending.insert(id.clone(), r);
-            inner.unpersisted.remove(&id);
-        }
-        inner.unpersisted_order = kept;
-        all_ok
+    fn recover_degraded_locked(&self, inner: &mut OutboxInner) -> bool {
+        // Atomically rewrite durable pending + unpersisted fallback receipts to a verified clean
+        // boundary via compact_locked() so no short write from a prior I/O failure can ever
+        // poison subsequent restart replay!
+        self.compact_locked(inner).is_ok()
     }
 
     pub fn append(&self, mut receipt: UsageReceipt) -> Result<(), WalError> {
@@ -861,6 +837,20 @@ impl OutboxWal {
             {
                 return Ok(());
             }
+            if self.degraded.load(Ordering::Acquire) {
+                if !self.recover_degraded_locked(&mut inner) {
+                    inner.unpersisted_order.push(receipt.receipt_id.clone());
+                    inner
+                        .unpersisted
+                        .insert(receipt.receipt_id.clone(), receipt);
+                    drop(inner);
+                    self.notify.notify_one();
+                    return Err(WalError::Io(std::io::Error::other(
+                        "outbox WAL degraded; retained receipt in memory fallback",
+                    )));
+                }
+                self.degraded.store(false, Ordering::Release);
+            }
             let ent = OutboxEntry {
                 op: "put".into(),
                 receipt: Some(receipt.clone()),
@@ -878,24 +868,26 @@ impl OutboxWal {
             }
             inner.order.push(receipt.receipt_id.clone());
             inner.pending.insert(receipt.receipt_id.clone(), receipt);
-            if self.degraded.load(Ordering::Acquire) && Self::retry_unpersisted_locked(&mut inner) {
-                self.degraded.store(false, Ordering::Release);
-            }
         }
         self.notify.notify_one();
         Ok(())
     }
 
+    /// Returns un-ACKed receipts with memory-only `unpersisted` receipts FIRST (ahead of
+    /// disk-durable receipts) so durable batch ACK failures can NEVER starve memory-only receipts!
     pub fn pending(&self) -> Vec<UsageReceipt> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<UsageReceipt> = inner
-            .order
-            .iter()
-            .filter_map(|id| inner.pending.get(id).cloned())
-            .collect();
+        let mut out = Vec::with_capacity(inner.pending.len() + inner.unpersisted.len());
+        let mut seen = HashSet::with_capacity(inner.unpersisted.len());
         for id in &inner.unpersisted_order {
-            if !inner.pending.contains_key(id) {
-                if let Some(r) = inner.unpersisted.get(id) {
+            if let Some(r) = inner.unpersisted.get(id) {
+                out.push(r.clone());
+                seen.insert(id.as_str());
+            }
+        }
+        for id in &inner.order {
+            if !seen.contains(id.as_str()) {
+                if let Some(r) = inner.pending.get(id) {
                     out.push(r.clone());
                 }
             }
@@ -955,10 +947,9 @@ impl OutboxWal {
             ..
         } = *inner;
         order.retain(|id| pending.contains_key(id));
-        if self.degraded.load(Ordering::Acquire) && Self::retry_unpersisted_locked(&mut inner) {
+        if self.degraded.load(Ordering::Acquire) && self.recover_degraded_locked(&mut inner) {
             self.degraded.store(false, Ordering::Release);
-        }
-        if inner.acked_count >= self.compact_hint || inner.pending.is_empty() {
+        } else if inner.acked_count >= self.compact_hint || inner.pending.is_empty() {
             self.compact_locked(&mut inner)?;
         }
         Ok(())
@@ -980,11 +971,36 @@ impl OutboxWal {
                     tmp.write_all(&raw)?;
                 }
             }
+            for id in &inner.unpersisted_order {
+                if inner.pending.contains_key(id) {
+                    continue;
+                }
+                if let Some(r) = inner.unpersisted.get(id) {
+                    let ent = OutboxEntry {
+                        op: "put".into(),
+                        receipt: Some(r.clone()),
+                        ack_ids: Vec::new(),
+                    };
+                    let mut raw = serde_json::to_vec(&ent)?;
+                    raw.push(b'\n');
+                    tmp.write_all(&raw)?;
+                }
+            }
             tmp.sync_all()?;
         }
         inner.file = None;
         fs::rename(&tmp_path, &self.path)?;
         inner.file = Some(open_append_0600(&self.path)?);
+        let promoted_order = std::mem::take(&mut inner.unpersisted_order);
+        for id in promoted_order {
+            if let Some(r) = inner.unpersisted.remove(&id) {
+                if !inner.pending.contains_key(&id) {
+                    inner.order.push(id.clone());
+                }
+                inner.pending.insert(id, r);
+            }
+        }
+        inner.unpersisted.clear();
         inner.acked_count = 0;
         Ok(())
     }
@@ -995,12 +1011,11 @@ impl OutboxWal {
         Fut: std::future::Future<Output = anyhow::Result<Vec<String>>>,
     {
         let max_batch = if max_batch == 0 { 100 } else { max_batch };
+        // Always attempt atomic WAL recovery while degraded (EVEN when pending is empty!)
+        // so restoring disk health automatically clears is_degraded() and reopens admission!
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.degraded.load(Ordering::Acquire)
-                && !inner.unpersisted.is_empty()
-                && Self::retry_unpersisted_locked(&mut inner)
-            {
+            if self.degraded.load(Ordering::Acquire) && self.recover_degraded_locked(&mut inner) {
                 self.degraded.store(false, Ordering::Release);
             }
         }
@@ -1039,10 +1054,10 @@ impl OutboxWal {
                 _ = self.notify.notified() => {}
                 _ = tokio::time::sleep(backoff) => {}
             }
-            if self.pending_count() > 0 {
+            if self.pending_count() > 0 || self.is_degraded() {
                 match self.flush_once(100, &sender).await {
-                    Ok(_) => backoff = base_backoff,
-                    Err(_) => backoff = (backoff * 2).min(max_backoff),
+                    Ok(_) if !self.is_degraded() => backoff = base_backoff,
+                    _ => backoff = (backoff * 2).min(max_backoff),
                 }
             } else {
                 backoff = base_backoff;
@@ -1057,8 +1072,13 @@ fn append_durable<T: Serialize>(file: &mut Option<File>, rec: &T) -> Result<(), 
         .ok_or_else(|| WalError::Io(std::io::Error::other("WAL closed")))?;
     let mut raw = serde_json::to_vec(rec)?;
     raw.push(b'\n');
-    f.write_all(&raw)?;
-    f.sync_all()?;
+    let prev_len = f.metadata().ok().map(|m| m.len());
+    if let Err(err) = f.write_all(&raw).and_then(|_| f.sync_all()) {
+        if let Some(len) = prev_len {
+            let _ = f.set_len(len);
+        }
+        return Err(WalError::Io(err));
+    }
     Ok(())
 }
 
