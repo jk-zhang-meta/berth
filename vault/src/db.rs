@@ -154,6 +154,7 @@ pub struct QuotaExceededDetail {
 #[derive(Debug)]
 pub enum DbError {
     NotFound,
+    Conflict(String),
     InvalidInput(String),
     QuotaExceeded(QuotaExceededDetail),
     ItemTooLarge { item_bytes: i64, max_item_bytes: i64 },
@@ -887,13 +888,14 @@ impl VaultDb {
         &self,
         user_id: i64,
         vault_id: &str,
-    ) -> Result<(UserVaultQuota, Option<String>), DbError> {
+        expected_change_seq: Option<i64>,
+    ) -> Result<(UserVaultQuota, Option<String>, i64), DbError> {
         let mut client = self.pool.get().await.map_err(map_pool_err)?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
 
         let cur = tx
             .query_opt(
-                "SELECT stored_bytes, sha256 FROM berth_session_vault_items \
+                "SELECT stored_bytes, sha256, change_seq FROM berth_session_vault_items \
                  WHERE user_id = $1 AND vault_id = $2 AND deleted_at IS NULL \
                  FOR UPDATE",
                 &[&user_id, &vault_id],
@@ -906,6 +908,14 @@ impl VaultDb {
         };
         let stored_bytes: i64 = cur.get(0);
         let sha256: String = cur.get(1);
+        let cur_change_seq: i64 = cur.get(2);
+        if let Some(exp_seq) = expected_change_seq {
+            if exp_seq > 0 && cur_change_seq > exp_seq {
+                return Err(DbError::Conflict(format!(
+                    "vault session `{vault_id}` was revived or updated at change_seq {cur_change_seq} (> expected {exp_seq})"
+                )));
+            }
+        }
 
         // Serialize last-reference deletion against concurrent upload of the same (user_id, sha256).
         let lock_key = format!("berth_vault_blob:{user_id}:{sha256}");
@@ -913,26 +923,29 @@ impl VaultDb {
             .await
             .map_err(map_pg_err)?;
 
-        tx.execute(
-            "UPDATE berth_session_vault_items \
-             SET deleted_at = NOW(), \
-                 tombstone_sha256 = sha256, \
-                 sealed_meta = NULL, \
-                 title = '', \
-                 description = '', \
-                 workspace_hint = '', \
-                 git_repo = '', \
-                 git_branch = '', \
-                 tags = '[]'::jsonb, \
-                 source_session_id = '', \
-                 pinned = FALSE, \
-                 change_seq = nextval('berth_vault_change_seq'), \
-                 updated_at = NOW() \
-             WHERE user_id = $1 AND vault_id = $2 AND deleted_at IS NULL",
-            &[&user_id, &vault_id],
-        )
-        .await
-        .map_err(map_pg_err)?;
+        let new_change_seq: i64 = tx
+            .query_one(
+                "UPDATE berth_session_vault_items \
+                 SET deleted_at = NOW(), \
+                     tombstone_sha256 = sha256, \
+                     sealed_meta = NULL, \
+                     title = '', \
+                     description = '', \
+                     workspace_hint = '', \
+                     git_repo = '', \
+                     git_branch = '', \
+                     tags = '[]'::jsonb, \
+                     source_session_id = '', \
+                     pinned = FALSE, \
+                     change_seq = nextval('berth_vault_change_seq'), \
+                     updated_at = NOW() \
+                 WHERE user_id = $1 AND vault_id = $2 AND deleted_at IS NULL \
+                 RETURNING change_seq",
+                &[&user_id, &vault_id],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .get(0);
 
         tx.execute(
             "UPDATE berth_user_vault_usage \
@@ -958,7 +971,7 @@ impl VaultDb {
         let quota = Self::query_user_quota_tx(&tx, user_id).await?;
         tx.commit().await.map_err(map_pg_err)?;
         let orphan_sha = (remaining_refs == 0).then_some(sha256);
-        Ok((quota, orphan_sha))
+        Ok((quota, orphan_sha, new_change_seq))
     }
 
     pub async fn list_admin_user_usage(

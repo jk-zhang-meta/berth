@@ -213,10 +213,10 @@ async fn main() -> Result<()> {
 
     let refiller: Option<SliceRefiller> = central.as_ref().map(|c| {
         let cc = Arc::clone(c);
-        Arc::new(move |grant_id: i64, want: i64| {
+        Arc::new(move |grant_id: i64, want: i64, op_id: String| {
             let cc = Arc::clone(&cc);
             async move {
-                cc.request_grant_slice(grant_id, want)
+                cc.request_grant_slice(grant_id, want, &op_id)
                     .await
                     .map_err(|_| WalError::GrantSliceExhausted {
                         grant_id,

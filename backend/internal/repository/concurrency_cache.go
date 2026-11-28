@@ -128,6 +128,54 @@ var (
 		return {0, now}
 	`)
 
+	// acquireWithParentScript atomically reserves a regular Central gateway slot against BOTH
+	// a shadow account and its credential-owning parent account (checking regular+live occupancy
+	// on both so shadow traffic can never exceed the parent's global concurrency cap!).
+	// KEYS[1] = concurrency:account:{childID},  KEYS[2] = concurrency:live:account:{childID}
+	// KEYS[3] = concurrency:account:{parentID}, KEYS[4] = concurrency:live:account:{parentID}
+	// ARGV[1] = childMax, ARGV[2] = parentMax, ARGV[3] = regTTL, ARGV[4] = liveTTL, ARGV[5] = requestID
+	acquireWithParentScript = redis.NewScript(`
+		redis.replicate_commands()
+		local cReg = KEYS[1]
+		local cLive = KEYS[2]
+		local pReg = KEYS[3]
+		local pLive = KEYS[4]
+		local cMax = tonumber(ARGV[1])
+		local pMax = tonumber(ARGV[2])
+		local regTTL = tonumber(ARGV[3])
+		local liveTTL = tonumber(ARGV[4])
+		local requestID = ARGV[5]
+
+		local now = tonumber(redis.call('TIME')[1])
+		local regCutoff = now - regTTL
+		local liveCutoff = now - liveTTL
+
+		redis.call('ZREMRANGEBYSCORE', cReg, '-inf', regCutoff)
+		redis.call('ZREMRANGEBYSCORE', cLive, '-inf', liveCutoff)
+		redis.call('ZREMRANGEBYSCORE', pReg, '-inf', regCutoff)
+		redis.call('ZREMRANGEBYSCORE', pLive, '-inf', liveCutoff)
+
+		if redis.call('ZSCORE', cReg, requestID) ~= false and redis.call('ZSCORE', pReg, requestID) ~= false then
+			redis.call('ZADD', cReg, now, requestID)
+			redis.call('EXPIRE', cReg, regTTL)
+			redis.call('ZADD', pReg, now, requestID)
+			redis.call('EXPIRE', pReg, regTTL)
+			return {1, now}
+		end
+
+		local cCount = redis.call('ZCARD', cReg) + redis.call('ZCARD', cLive)
+		local pCount = redis.call('ZCARD', pReg) + redis.call('ZCARD', pLive)
+		if cCount >= cMax or pCount >= pMax then
+			return {0, now}
+		end
+
+		redis.call('ZADD', cReg, now, requestID)
+		redis.call('EXPIRE', cReg, regTTL)
+		redis.call('ZADD', pReg, now, requestID)
+		redis.call('EXPIRE', pReg, regTTL)
+		return {1, now}
+	`)
+
 	// getCountScript 统计有序集合中的槽位数量并清理过期条目
 	// 使用 Redis TIME 命令获取服务器时间
 	// KEYS[1] = 普通槽位键，KEYS[2] = 对应 Live 槽位键
@@ -729,6 +777,68 @@ func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int
 		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(c.slotTTLSeconds))
 	}
 	return result == 1, nil
+}
+
+var _ service.ShadowAccountConcurrencyCache = (*concurrencyCache)(nil)
+
+func (c *concurrencyCache) AcquireAccountSlotWithParent(
+	ctx context.Context,
+	accountID int64,
+	maxConcurrency int,
+	parentAccountID int64,
+	parentMaxConcurrency int,
+	requestID string,
+) (bool, error) {
+	if parentAccountID <= 0 || parentAccountID == accountID {
+		return c.AcquireAccountSlot(ctx, accountID, maxConcurrency, requestID)
+	}
+	keys := []string{
+		accountSlotKey(accountID),
+		liveAccountSlotKey(accountID),
+		accountSlotKey(parentAccountID),
+		liveAccountSlotKey(parentAccountID),
+	}
+	result, now, err := runScriptInt64Pair(
+		ctx,
+		c.rdb,
+		acquireWithParentScript,
+		keys,
+		maxConcurrency,
+		parentMaxConcurrency,
+		c.slotTTLSeconds,
+		liveLeaseTTLSeconds,
+		requestID,
+	)
+	if err != nil {
+		return false, err
+	}
+	if result == 1 {
+		exp := now + int64(c.slotTTLSeconds)
+		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, exp)
+		c.touchActiveIndexAt(ctx, accountActiveIndexKey, parentAccountID, exp)
+	}
+	return result == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseAccountSlotWithParent(
+	ctx context.Context,
+	accountID int64,
+	parentAccountID int64,
+	requestID string,
+) error {
+	pipe := c.rdb.TxPipeline()
+	pipe.ZRem(ctx, accountSlotKey(accountID), requestID)
+	if parentAccountID > 0 && parentAccountID != accountID {
+		pipe.ZRem(ctx, accountSlotKey(parentAccountID), requestID)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+	c.refreshAccountActiveIndex(ctx, accountID)
+	if parentAccountID > 0 && parentAccountID != accountID {
+		c.refreshAccountActiveIndex(ctx, parentAccountID)
+	}
+	return nil
 }
 
 func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {

@@ -37,6 +37,8 @@ struct GrantWalRecord {
     slice_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     debit_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    operation_id: String,
     #[serde(default)]
     grant_id: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -65,6 +67,8 @@ struct GrantWalInner {
     file: Option<File>,
     grants: HashMap<i64, GrantState>,
     seen_slices: HashSet<String>,
+    pending_refill_ops: HashMap<i64, String>,
+    active_debits: HashMap<String, i64>,
     record_count: usize,
 }
 
@@ -164,10 +168,12 @@ impl GrantWal {
             file: None,
             grants: HashMap::new(),
             seen_slices: HashSet::new(),
+            pending_refill_ops: HashMap::new(),
+            active_debits: HashMap::new(),
             record_count: 0,
         };
         replay_jsonl_verified::<GrantWalRecord, _>(&path, |rec| {
-            apply_grant_record(&mut inner, &rec);
+            apply_grant_record(&mut inner, &rec, true);
             inner.record_count += 1;
         })?;
         inner.file = Some(open_append_0600(&path)?);
@@ -175,6 +181,38 @@ impl GrantWal {
             path,
             inner: Mutex::new(inner),
         })
+    }
+
+    /// Durably persists an idempotent `operation_id` for `grant_id` BEFORE calling Central's
+    /// `grant-slice` RPC, returning the existing pending `operation_id` across retries, transport
+    /// errors, or process restarts until `add_slice` durably commits the slice.
+    pub fn get_or_create_pending_refill_op(&self, grant_id: i64) -> Result<String, WalError> {
+        if grant_id <= 0 {
+            return Err(WalError::InvalidAmount);
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.grants.get(&grant_id).is_some_and(|st| st.revoked) {
+            return Err(WalError::GrantRevoked);
+        }
+        if let Some(op_id) = inner.pending_refill_ops.get(&grant_id) {
+            return Ok(op_id.clone());
+        }
+        let op_id = format!("slice-{grant_id}-{}", random_hex_12());
+        let rec = GrantWalRecord {
+            op: "refill_pending".into(),
+            slice_id: String::new(),
+            debit_id: String::new(),
+            operation_id: op_id.clone(),
+            grant_id,
+            bytes: 0,
+            expires_at_unix: 0,
+            revoked: false,
+            ts: now_unix(),
+        };
+        append_durable(&mut inner.file, &rec)?;
+        inner.record_count += 1;
+        apply_grant_record(&mut inner, &rec, false);
+        Ok(op_id)
     }
 
     pub fn add_slice(
@@ -189,6 +227,7 @@ impl GrantWal {
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.seen_slices.contains(slice_id) {
+            inner.pending_refill_ops.remove(&grant_id);
             return Ok(());
         }
         if inner.grants.get(&grant_id).is_some_and(|st| st.revoked) {
@@ -198,6 +237,7 @@ impl GrantWal {
             op: "slice_granted".into(),
             slice_id: slice_id.to_string(),
             debit_id: String::new(),
+            operation_id: String::new(),
             grant_id,
             bytes,
             expires_at_unix,
@@ -206,7 +246,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec);
+        apply_grant_record(&mut inner, &rec, false);
         Ok(())
     }
 
@@ -239,6 +279,7 @@ impl GrantWal {
             op: "pre_debit".into(),
             slice_id: String::new(),
             debit_id: debit_id.clone(),
+            operation_id: String::new(),
             grant_id,
             bytes: chunk_bytes,
             expires_at_unix: 0,
@@ -247,7 +288,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec);
+        apply_grant_record(&mut inner, &rec, false);
         Ok(debit_id)
     }
 
@@ -281,6 +322,7 @@ impl GrantWal {
             op: "pre_debit".into(),
             slice_id: String::new(),
             debit_id: debit_id.clone(),
+            operation_id: String::new(),
             grant_id,
             bytes: admit,
             expires_at_unix: 0,
@@ -289,8 +331,56 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec);
+        apply_grant_record(&mut inner, &rec, false);
         Ok((admit, debit_id))
+    }
+
+    /// Refunds strictly confirmed-unsent bytes from an active in-process debit (never populated
+    /// on crash replay so crash recovery stays conservatively fail-closed against double-spend).
+    pub fn refund_confirmed_unsent(
+        &self,
+        debit_id: &str,
+        grant_id: i64,
+        unused_bytes: i64,
+    ) -> Result<(), WalError> {
+        if debit_id.is_empty() || grant_id <= 0 || unused_bytes <= 0 {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&orig) = inner.active_debits.get(debit_id) else {
+            return Err(WalError::InvalidAmount);
+        };
+        if unused_bytes > orig {
+            return Err(WalError::InvalidAmount);
+        }
+        if inner.grants.get(&grant_id).is_some_and(|st| st.revoked) {
+            inner.active_debits.remove(debit_id);
+            return Ok(());
+        }
+        let rec = GrantWalRecord {
+            op: "refund_unused".into(),
+            slice_id: String::new(),
+            debit_id: debit_id.to_string(),
+            operation_id: String::new(),
+            grant_id,
+            bytes: unused_bytes,
+            expires_at_unix: 0,
+            revoked: false,
+            ts: now_unix(),
+        };
+        append_durable(&mut inner.file, &rec)?;
+        inner.record_count += 1;
+        apply_grant_record(&mut inner, &rec, false);
+        inner.active_debits.remove(debit_id);
+        Ok(())
+    }
+
+    pub fn mark_debit_settled(&self, debit_id: &str) {
+        if debit_id.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active_debits.remove(debit_id);
     }
 
     pub fn revoke_grant(&self, grant_id: i64) -> Result<(), WalError> {
@@ -302,6 +392,7 @@ impl GrantWal {
             op: "revoke_grant".into(),
             slice_id: String::new(),
             debit_id: String::new(),
+            operation_id: String::new(),
             grant_id,
             bytes: 0,
             expires_at_unix: 0,
@@ -310,7 +401,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec);
+        apply_grant_record(&mut inner, &rec, false);
         Ok(())
     }
 
@@ -338,10 +429,11 @@ impl GrantWal {
     }
 }
 
-fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord) {
+fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord, replaying: bool) {
     let st = inner.grants.entry(rec.grant_id).or_default();
     match rec.op.as_str() {
         "slice_granted" => {
+            inner.pending_refill_ops.remove(&rec.grant_id);
             if !rec.slice_id.is_empty() && !inner.seen_slices.insert(rec.slice_id.clone()) {
                 return;
             }
@@ -352,10 +444,20 @@ fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord) {
                 st.expires_at_unix = rec.expires_at_unix;
             }
         }
+        "refill_pending" => {
+            if rec.grant_id > 0 && !rec.operation_id.is_empty() {
+                inner
+                    .pending_refill_ops
+                    .insert(rec.grant_id, rec.operation_id.clone());
+            }
+        }
         "pre_debit" => {
             if rec.bytes > 0 {
                 st.remaining = (st.remaining - rec.bytes).max(0);
                 st.consumed += rec.bytes;
+                if !replaying && !rec.debit_id.is_empty() {
+                    inner.active_debits.insert(rec.debit_id.clone(), rec.bytes);
+                }
             }
         }
         "refund_unused" => {
@@ -365,12 +467,17 @@ fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord) {
             }
         }
         "revoke_grant" => {
+            inner.pending_refill_ops.remove(&rec.grant_id);
             st.revoked = true;
             st.remaining = 0;
         }
         "snapshot_state" => {
             if !rec.slice_id.is_empty() {
                 inner.seen_slices.insert(rec.slice_id.clone());
+            } else if !rec.operation_id.is_empty() && rec.grant_id > 0 {
+                inner
+                    .pending_refill_ops
+                    .insert(rec.grant_id, rec.operation_id.clone());
             } else {
                 st.remaining = rec.bytes;
                 st.expires_at_unix = rec.expires_at_unix;

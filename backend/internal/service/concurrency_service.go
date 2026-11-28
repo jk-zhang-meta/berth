@@ -242,9 +242,28 @@ const (
 	apiKeySlotTrackTimeout          = 2 * time.Second
 )
 
-// AccountCapValidator returns the authoritative live (maxConcurrency, active) from SQL
-// to close selection->Redis TOCTOU races across ALL Central gateway acquisition paths.
-type AccountCapValidator func(ctx context.Context, accountID int64) (maxConcurrency int, active bool, err error)
+// AccountCapSnapshot holds the authoritative live SQL capacity and optional shadow parent
+// relationship for an account so Central gateway acquisitions enforce the exact same
+// child+parent cap contract as Edge permits.
+type AccountCapSnapshot struct {
+	MaxConcurrency       int
+	Active               bool
+	ParentAccountID      int64
+	ParentMaxConcurrency int
+	ParentActive         bool
+}
+
+// AccountCapValidator returns the authoritative live SQL snapshot for accountID
+// to close selection->Redis TOCTOU races and enforce shadow-parent capacity across ALL
+// Central gateway acquisition paths.
+type AccountCapValidator func(ctx context.Context, accountID int64) (AccountCapSnapshot, error)
+
+// ShadowAccountConcurrencyCache atomically reserves and releases a slot across both a
+// shadow account and its credential-owning parent account in the shared Redis namespace.
+type ShadowAccountConcurrencyCache interface {
+	AcquireAccountSlotWithParent(ctx context.Context, accountID int64, maxConcurrency int, parentAccountID int64, parentMaxConcurrency int, requestID string) (bool, error)
+	ReleaseAccountSlotWithParent(ctx context.Context, accountID int64, parentAccountID int64, requestID string) error
+}
 
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
@@ -400,10 +419,40 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		return nil, errors.New("concurrency cache is unavailable")
 	}
 
+	effectiveCap := maxConcurrency
+	var parentID int64
+	var parentCap int
+	if s.accountCapValidator != nil {
+		snap, vErr := s.accountCapValidator(ctx, accountID)
+		if vErr != nil || !snap.Active || snap.MaxConcurrency <= 0 {
+			return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+		}
+		if snap.MaxConcurrency < effectiveCap {
+			effectiveCap = snap.MaxConcurrency
+		}
+		if snap.ParentAccountID > 0 && snap.ParentAccountID != accountID {
+			if !snap.ParentActive || snap.ParentMaxConcurrency <= 0 {
+				return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+			}
+			parentID = snap.ParentAccountID
+			parentCap = snap.ParentMaxConcurrency
+		}
+	}
+
 	// Generate unique request ID for this slot
 	requestID := generateRequestID()
 
-	acquired, err := s.cache.AcquireAccountSlot(ctx, accountID, maxConcurrency, requestID)
+	var acquired bool
+	var err error
+	if parentID > 0 {
+		shadowCache, ok := s.cache.(ShadowAccountConcurrencyCache)
+		if !ok {
+			return nil, errors.New("shadow parent concurrency cache is unavailable")
+		}
+		acquired, err = shadowCache.AcquireAccountSlotWithParent(ctx, accountID, effectiveCap, parentID, parentCap, requestID)
+	} else {
+		acquired, err = s.cache.AcquireAccountSlot(ctx, accountID, effectiveCap, requestID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -412,24 +461,50 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		releaseFn := func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			if parentID > 0 {
+				if shadowCache, ok := s.cache.(ShadowAccountConcurrencyCache); ok {
+					if err := shadowCache.ReleaseAccountSlotWithParent(bgCtx, accountID, parentID, requestID); err != nil {
+						logger.LegacyPrintf("service.concurrency", "Warning: failed to release shadow+parent slot for %d/%d (req=%s): %v", accountID, parentID, requestID, err)
+					}
+					return
+				}
+			}
 			if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
 				logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
 			}
 		}
 		if s.accountCapValidator != nil {
-			freshCap, active, vErr := s.accountCapValidator(ctx, accountID)
-			if vErr != nil || !active {
+			fresh, vErr := s.accountCapValidator(ctx, accountID)
+			if vErr != nil || !fresh.Active || fresh.MaxConcurrency <= 0 {
 				releaseFn()
 				return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
 			}
-			if freshCap <= 0 {
-				freshCap = 1
+			freshParentID := fresh.ParentAccountID
+			if freshParentID == accountID || freshParentID < 0 {
+				freshParentID = 0
 			}
-			if freshCap < maxConcurrency {
+			if freshParentID != parentID {
+				releaseFn()
+				return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+			}
+			if fresh.MaxConcurrency < effectiveCap {
 				cur, cErr := s.cache.GetAccountConcurrency(ctx, accountID)
-				if cErr != nil || cur > freshCap {
+				if cErr != nil || cur > fresh.MaxConcurrency {
 					releaseFn()
 					return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+				}
+			}
+			if parentID > 0 {
+				if !fresh.ParentActive || fresh.ParentMaxConcurrency <= 0 {
+					releaseFn()
+					return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+				}
+				if fresh.ParentMaxConcurrency < parentCap {
+					pCur, pErr := s.cache.GetAccountConcurrency(ctx, parentID)
+					if pErr != nil || pCur > fresh.ParentMaxConcurrency {
+						releaseFn()
+						return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
+					}
 				}
 			}
 		}

@@ -198,7 +198,7 @@ func TestAdmissionGateHybridIngressRelaySkipsLocalGrantSliceForRemoteLanding(t *
 	// Simulate Central rejecting grant-slice because hybrid ingress node (node 8)
 	// does NOT own remote landing grant (grant 7 -> node 10).
 	var refillCalls atomic.Int32
-	refiller := func(_ context.Context, _ int64, _ int64) (string, int64, time.Time, error) {
+	refiller := func(_ context.Context, _ int64, _ int64, _ string) (string, int64, time.Time, error) {
 		refillCalls.Add(1)
 		return "", 0, time.Time{}, edgeproto.ErrGrantSliceExhausted
 	}

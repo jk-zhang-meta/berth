@@ -26,8 +26,9 @@ type GrantLimits struct {
 	MaxRPM         int
 }
 
-// SliceRefiller requests the next disjoint byte slice for grantID from Berth Central.
-type SliceRefiller func(ctx context.Context, grantID int64, wantBytes int64) (sliceID string, grantedBytes int64, expiresAt time.Time, err error)
+// SliceRefiller requests the next disjoint byte slice for grantID from Berth Central
+// using the caller's durably persisted idempotent operationID.
+type SliceRefiller func(ctx context.Context, grantID int64, wantBytes int64, operationID string) (sliceID string, grantedBytes int64, expiresAt time.Time, err error)
 
 type rpmWindow struct {
 	mu         sync.Mutex
@@ -279,20 +280,42 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 	}
 	refillMu := g.getGrantRefillLock(grantID)
 	refillMu.Lock()
-	defer refillMu.Unlock()
 
 	if !g.wal.NeedsRefill(grantID, max(g.lowWatermark, minNeeded)) {
+		refillMu.Unlock()
 		return nil
 	}
-	want := max(g.sliceBytes, minNeeded)
-	sliceID, granted, exp, err := g.refiller(ctx, grantID, want)
+	opID, err := g.wal.GetOrCreatePendingRefillOp(grantID)
 	if err != nil {
+		refillMu.Unlock()
 		return err
 	}
-	if granted <= 0 {
-		return edgeproto.ErrGrantSliceExhausted
+	want := max(g.sliceBytes, minNeeded)
+	// Run the refill RPC + WAL write in a detached goroutine that OWNS refillMu until completion,
+	// decoupled from caller cancellation so Central's committed slice is ALWAYS persisted to WAL
+	// and concurrent refills remain strictly serialized per grant!
+	done := make(chan error, 1)
+	go func() {
+		defer refillMu.Unlock()
+		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		sliceID, granted, exp, rErr := g.refiller(rpcCtx, grantID, want, opID)
+		if rErr != nil {
+			done <- rErr
+			return
+		}
+		if granted <= 0 {
+			done <- edgeproto.ErrGrantSliceExhausted
+			return
+		}
+		done <- g.wal.AddSlice(sliceID, grantID, granted, exp)
+	}()
+	select {
+	case rErr := <-done:
+		return rErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return g.wal.AddSlice(sliceID, grantID, granted, exp)
 }
 
 // AdmittedStream represents a live stream fenced by AdmissionGate.

@@ -328,10 +328,19 @@ impl CentralClient {
         Ok(self.heartbeat_full(&report).await?.revocation_snapshot)
     }
 
-    pub async fn request_grant_slice(&self, grant_id: i64, want_bytes: i64) -> Result<(String, i64, i64)> {
-        let mut nonce = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-        let op_id = format!("slice-{}-{}-{}", self.node_id, grant_id, hex::encode(nonce));
+    pub async fn request_grant_slice(
+        &self,
+        grant_id: i64,
+        want_bytes: i64,
+        operation_id: &str,
+    ) -> Result<(String, i64, i64)> {
+        let op_id = if operation_id.trim().is_empty() {
+            let mut nonce = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+            format!("slice-{}-{}-{}", self.node_id, grant_id, hex::encode(nonce))
+        } else {
+            operation_id.trim().to_string()
+        };
         let body = serde_json::to_vec(&serde_json::json!({
             "grant_id": grant_id,
             "requested_bytes": want_bytes,

@@ -475,10 +475,16 @@ async fn patch_session(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DeleteSessionQuery {
+    expected_change_seq: Option<i64>,
+}
+
 async fn delete_session(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(vault_id): Path<String>,
+    Query(q): Query<DeleteSessionQuery>,
 ) -> Response {
     let ip = extract_trusted_client_ip(&headers);
     let principal = match state.auth.authenticate_user(&headers, ip).await {
@@ -499,16 +505,17 @@ async fn delete_session(
 
     match state
         .db
-        .tombstone_session(principal.user_id, vault_id.trim())
+        .tombstone_session(principal.user_id, vault_id.trim(), q.expected_change_seq)
         .await
     {
-        Ok((quota, orphan_sha)) => {
+        Ok((quota, orphan_sha, change_seq)) => {
             if let Some(sha) = orphan_sha {
                 state.blobs.remove_blob(principal.user_id, &sha).await;
             }
             ok_json(serde_json::json!({
                 "deleted": true,
                 "quota": quota,
+                "change_seq": change_seq,
             }))
         }
         Err(e) => db_err_response(e),
@@ -659,6 +666,7 @@ fn auth_err_response(err: AuthError) -> Response {
 fn db_err_response(err: DbError) -> Response {
     match err {
         DbError::NotFound => err_json(StatusCode::NOT_FOUND, "vault session not found"),
+        DbError::Conflict(m) => err_json(StatusCode::CONFLICT, &m),
         DbError::InvalidInput(m) => err_json(StatusCode::BAD_REQUEST, &m),
         DbError::QuotaExceeded(detail) => (
             StatusCode::PAYLOAD_TOO_LARGE,

@@ -61,7 +61,7 @@ pub struct GrantLimits {
 }
 
 pub type SliceRefiller = Arc<
-    dyn Fn(i64, i64) -> BoxFuture<'static, Result<(String, i64, i64), WalError>> + Send + Sync,
+    dyn Fn(i64, i64, String) -> BoxFuture<'static, Result<(String, i64, i64), WalError>> + Send + Sync,
 >;
 
 pub type SnapshotRefresher = Arc<
@@ -334,18 +334,22 @@ impl AdmissionGate {
             return Ok(());
         };
         let lock = self.grant_refill_lock(grant_id);
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         if !wal.needs_refill(grant_id, threshold) {
             return Ok(());
         }
+        let op_id = wal.get_or_create_pending_refill_op(grant_id)?;
         let want = self.slice_bytes.max(min_needed);
-        // Run the refill RPC + WAL write inside a detached task so caller cancellation (disconnect/
-        // permit loss) can NEVER drop Central's committed slice before it is recorded in GrantWal!
+        // Move `OwnedMutexGuard` INTO the detached refill task so:
+        // 1) Caller cancellation can NEVER drop Central's committed slice before WAL commit.
+        // 2) Concurrent refills for the same grant stay strictly serialized until this refill finishes.
+        // 3) Transport/body failures leave `op_id` durably persisted so the next attempt replays it idempotently.
         let refiller_bg = Arc::clone(refiller);
         let wal_bg = Arc::clone(wal);
         let (res_tx, res_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let out = match refiller_bg(grant_id, want).await {
+            let _guard = guard;
+            let out = match refiller_bg(grant_id, want, op_id).await {
                 Ok((slice_id, granted, exp_unix)) => {
                     if granted <= 0 {
                         Err(WalError::GrantSliceExhausted {
@@ -586,8 +590,15 @@ impl AdmittedStream {
     }
 
     pub async fn pre_debit_up_to(&self, want_bytes: i64) -> Result<i64, AdmissionError> {
+        Ok(self.pre_debit_up_to_tracked(want_bytes).await?.0)
+    }
+
+    pub async fn pre_debit_up_to_tracked(
+        &self,
+        want_bytes: i64,
+    ) -> Result<(i64, String), AdmissionError> {
         if self.gate.wal.is_none() || self.claims.grant_id <= 0 || want_bytes <= 0 {
-            return Ok(want_bytes);
+            return Ok((want_bytes, String::new()));
         }
         if let Some(reason) = self.is_revoked() {
             return Err(AdmissionError::StreamRevoked(reason));
@@ -600,7 +611,7 @@ impl AdmittedStream {
                 .await;
         }
         match wal.pre_debit_up_to(self.claims.grant_id, want_bytes, now_unix()) {
-            Ok((admitted, _)) => Ok(admitted),
+            Ok((admitted, debit_id)) => Ok((admitted, debit_id)),
             Err(WalError::GrantSliceExhausted { .. }) => {
                 if self
                     .gate
@@ -608,9 +619,9 @@ impl AdmittedStream {
                     .await
                     .is_ok()
                 {
-                    let (admitted, _) =
+                    let (admitted, debit_id) =
                         wal.pre_debit_up_to(self.claims.grant_id, want_bytes, now_unix())?;
-                    return Ok(admitted);
+                    return Ok((admitted, debit_id));
                 }
                 Err(AdmissionError::Wal(WalError::GrantSliceExhausted {
                     grant_id: self.claims.grant_id,
@@ -619,6 +630,20 @@ impl AdmittedStream {
                 }))
             }
             Err(e) => Err(AdmissionError::Wal(e)),
+        }
+    }
+
+    pub fn refund_confirmed_unsent(&self, debit_id: &str, unused_bytes: i64) {
+        if let Some(wal) = &self.gate.wal {
+            if self.claims.grant_id > 0 && !debit_id.is_empty() && unused_bytes > 0 {
+                let _ = wal.refund_confirmed_unsent(debit_id, self.claims.grant_id, unused_bytes);
+            }
+        }
+    }
+
+    pub fn mark_debit_settled(&self, debit_id: &str) {
+        if let Some(wal) = &self.gate.wal {
+            wal.mark_debit_settled(debit_id);
         }
     }
 }

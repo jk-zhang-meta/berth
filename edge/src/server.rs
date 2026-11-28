@@ -1063,7 +1063,7 @@ impl EdgeServer {
                 let pa_tx = Mutex::new(Some(pa_tx));
                 let mut c2u_cancel = landing_admitted.cancel_receiver();
                 let c2u = async {
-                    let mut frag_text_buf: Option<Vec<u8>> = None;
+                    let mut frag_msg_buf: Option<(u8, Vec<u8>)> = None;
                     loop {
                         let Ok((op, payload)) =
                             read_rfc6455_frame(&mut client_br, DEFAULT_MAX_WS_FRAME_BYTES).await
@@ -1095,18 +1095,19 @@ impl EdgeServer {
                             }
                             in_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
                         }
-                        // Unconditionally reassemble fragmented RFC 6455 text messages so both
-                        // Codex metadata normalization and per-turn permit accounting see full messages.
+                        // Unconditionally reassemble BOTH fragmented text (1) AND binary (2) RFC 6455
+                        // messages so Codex metadata normalization and per-turn permit accounting
+                        // cover every message form accepted by Central/providers!
                         let mut out_op = op;
                         let mut out_payload = payload;
-                        if opcode == 1 {
+                        if opcode == 1 || opcode == 2 {
                             if !is_fin {
-                                frag_text_buf = Some(out_payload);
+                                frag_msg_buf = Some((opcode, out_payload));
                                 continue;
                             }
-                            frag_text_buf = None;
+                            frag_msg_buf = None;
                         } else if opcode == 0 {
-                            if let Some(mut buf) = frag_text_buf.take() {
+                            if let Some((orig_op, mut buf)) = frag_msg_buf.take() {
                                 if buf.len().saturating_add(out_payload.len())
                                     > DEFAULT_MAX_WS_FRAME_BYTES
                                 {
@@ -1119,14 +1120,14 @@ impl EdgeServer {
                                 }
                                 buf.extend_from_slice(&out_payload);
                                 if !is_fin {
-                                    frag_text_buf = Some(buf);
+                                    frag_msg_buf = Some((orig_op, buf));
                                     continue;
                                 }
-                                out_op = 0x80 | 1;
+                                out_op = 0x80 | orig_op;
                                 out_payload = buf;
                             }
                         }
-                        if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
+                        if matches!(out_op & 0x0F, 1 | 2) && !out_payload.is_empty() {
                             if let Some(ref ws_ctx) = codex_ws_ctx {
                                 match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
                                     Ok(Some(patched)) => out_payload = patched,
@@ -1168,10 +1169,19 @@ impl EdgeServer {
                                         let mut lrx = p.lost_receiver();
                                         let ltx = permit_lost_tx.clone();
                                         tokio::spawn(async move {
-                                            if wait_permit_lost_status(&mut lrx).await
-                                                && gen_ref.load(Ordering::Acquire) == my_gen
-                                            {
-                                                let _ = ltx.send(my_gen);
+                                            if wait_permit_lost_status(&mut lrx).await {
+                                                // Atomic monotonic publish prevents a delayed old watcher
+                                                // from overwriting an unread newer turn's permit loss!
+                                                ltx.send_if_modified(|cur| {
+                                                    if my_gen > *cur
+                                                        && gen_ref.load(Ordering::Acquire) == my_gen
+                                                    {
+                                                        *cur = my_gen;
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                });
                                             }
                                         });
                                         *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
@@ -1223,7 +1233,7 @@ impl EdgeServer {
                     }
                 };
                 let u2c = async {
-                    let mut u_frag_text_buf: Option<Vec<u8>> = None;
+                    let mut u_frag_msg_buf: Option<(u8, Vec<u8>)> = None;
                     loop {
                         let Ok((op, payload)) =
                             read_rfc6455_frame(&mut ws_br, DEFAULT_MAX_WS_FRAME_BYTES).await
@@ -1252,20 +1262,20 @@ impl EdgeServer {
                             }
                             out_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
                         }
-                        // Reassemble fragmented upstream text even if the final continuation frame is empty!
-                        // Fail closed (close session & release permit) if an oversized text message exceeds limit.
-                        if u_opcode == 1 || u_opcode == 0 {
-                            let mut complete_text: Option<Vec<u8>> = None;
-                            if u_opcode == 1 {
+                        // Reassemble BOTH fragmented text (1) AND binary (2) upstream JSON messages
+                        // even when the final continuation frame is empty; fail closed on oversize.
+                        if matches!(u_opcode, 0 | 1 | 2) {
+                            let mut complete_msg: Option<Vec<u8>> = None;
+                            if u_opcode == 1 || u_opcode == 2 {
                                 if u_is_fin {
-                                    u_frag_text_buf = None;
+                                    u_frag_msg_buf = None;
                                     if !payload.is_empty() {
-                                        complete_text = Some(payload.clone());
+                                        complete_msg = Some(payload.clone());
                                     }
                                 } else {
-                                    u_frag_text_buf = Some(payload.clone());
+                                    u_frag_msg_buf = Some((u_opcode, payload.clone()));
                                 }
-                            } else if let Some(mut buf) = u_frag_text_buf.take() {
+                            } else if let Some((orig_op, mut buf)) = u_frag_msg_buf.take() {
                                 if buf.len().saturating_add(payload.len()) > DEFAULT_MAX_WS_FRAME_BYTES {
                                     turn_gen.fetch_add(1, Ordering::AcqRel);
                                     let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1274,13 +1284,13 @@ impl EdgeServer {
                                 buf.extend_from_slice(&payload);
                                 if u_is_fin {
                                     if !buf.is_empty() {
-                                        complete_text = Some(buf);
+                                        complete_msg = Some(buf);
                                     }
                                 } else {
-                                    u_frag_text_buf = Some(buf);
+                                    u_frag_msg_buf = Some((orig_op, buf));
                                 }
                             }
-                            if let Some(ref msg) = complete_text {
+                            if let Some(ref msg) = complete_msg {
                                 sniffer
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -2014,13 +2024,13 @@ impl EdgeServer {
                                         std::future::pending::<()>().await;
                                     }
                                 } => None,
-                                res = admitted.pre_debit_up_to(out_chunk.len() as i64) => Some(res),
+                                res = admitted.pre_debit_up_to_tracked(out_chunk.len() as i64) => Some(res),
                             };
                             let Some(debit_res) = debit_res else {
                                 break;
                             };
                             match debit_res {
-                                Ok(allowed) => {
+                                Ok((allowed, debit_id)) => {
                                     let n = (allowed as usize).min(out_chunk.len());
                                     let exhausted = n < out_chunk.len();
                                     if exhausted {
@@ -2031,14 +2041,14 @@ impl EdgeServer {
                                         drop(permit_guard.take());
                                     }
                                     if n > 0 {
+                                        // Preserve already-funded delivery under healthy backpressure (no
+                                        // arbitrary 2s timeout!). If client closes or stream is revoked
+                                        // before enqueue, refund the confirmed-unsent debit in WAL!
                                         let send_ok = if exhausted {
                                             tokio::select! {
                                                 _ = tx.closed() => false,
                                                 _ = wait_revoked(&mut cancel_rx) => false,
-                                                res = tokio::time::timeout(
-                                                    Duration::from_secs(2),
-                                                    tx.send(Ok(Frame::data(out_chunk.slice(..n)))),
-                                                ) => matches!(res, Ok(Ok(()))),
+                                                res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => res.is_ok(),
                                             }
                                         } else {
                                             tokio::select! {
@@ -2055,8 +2065,10 @@ impl EdgeServer {
                                             }
                                         };
                                         if !send_ok {
+                                            admitted.refund_confirmed_unsent(&debit_id, n as i64);
                                             break;
                                         }
+                                        admitted.mark_debit_settled(&debit_id);
                                         egress_bytes += n as i64;
                                     }
                                     if exhausted {
@@ -2092,9 +2104,9 @@ impl EdgeServer {
                                 let debit_res = tokio::select! {
                                     _ = tx.closed() => None,
                                     _ = wait_revoked(&mut cancel_rx) => None,
-                                    res = admitted.pre_debit_up_to(tail.len() as i64) => Some(res),
+                                    res = admitted.pre_debit_up_to_tracked(tail.len() as i64) => Some(res),
                                 };
-                                if let Some(Ok(allowed)) = debit_res {
+                                if let Some(Ok((allowed, debit_id))) = debit_res {
                                     let n = (allowed as usize).min(tail.len());
                                     if n > 0 {
                                         let sent = tokio::select! {
@@ -2103,7 +2115,10 @@ impl EdgeServer {
                                             res = tx.send(Ok(Frame::data(Bytes::from(tail[..n].to_vec())))) => res.is_ok(),
                                         };
                                         if sent {
+                                            admitted.mark_debit_settled(&debit_id);
                                             egress_bytes += n as i64;
+                                        } else {
+                                            admitted.refund_confirmed_unsent(&debit_id, n as i64);
                                         }
                                     }
                                 }
@@ -2375,7 +2390,7 @@ impl EdgeServer {
             let pa_tx = Mutex::new(Some(pa_tx));
             let mut c2u_cancel = admitted.cancel_receiver();
             let c2u = async {
-                let mut frag_text_buf: Option<Vec<u8>> = None;
+                let mut frag_msg_buf: Option<(u8, Vec<u8>)> = None;
                 loop {
                     let Ok((op, payload)) = in_reader.read_ws_h2_frame().await else {
                         break;
@@ -2409,14 +2424,14 @@ impl EdgeServer {
                     }
                     let mut out_op = op;
                     let mut out_payload = payload;
-                    if opcode == 1 {
+                    if opcode == 1 || opcode == 2 {
                         if !is_fin {
-                            frag_text_buf = Some(out_payload);
+                            frag_msg_buf = Some((opcode, out_payload));
                             continue;
                         }
-                        frag_text_buf = None;
+                        frag_msg_buf = None;
                     } else if opcode == 0 {
-                        if let Some(mut buf) = frag_text_buf.take() {
+                        if let Some((orig_op, mut buf)) = frag_msg_buf.take() {
                             if buf.len().saturating_add(out_payload.len())
                                 > DEFAULT_MAX_WS_FRAME_BYTES
                             {
@@ -2429,14 +2444,14 @@ impl EdgeServer {
                             }
                             buf.extend_from_slice(&out_payload);
                             if !is_fin {
-                                frag_text_buf = Some(buf);
+                                frag_msg_buf = Some((orig_op, buf));
                                 continue;
                             }
-                            out_op = 0x80 | 1;
+                            out_op = 0x80 | orig_op;
                             out_payload = buf;
                         }
                     }
-                    if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
+                    if matches!(out_op & 0x0F, 1 | 2) && !out_payload.is_empty() {
                         if let Some(ref ws_ctx) = codex_ws_ctx {
                             match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
                                 Ok(Some(patched)) => out_payload = patched,
@@ -2484,10 +2499,19 @@ impl EdgeServer {
                                     let mut lrx = p.lost_receiver();
                                     let ltx = permit_lost_tx.clone();
                                     tokio::spawn(async move {
-                                        if wait_permit_lost_status(&mut lrx).await
-                                            && gen_ref.load(Ordering::Acquire) == my_gen
-                                        {
-                                            let _ = ltx.send(my_gen);
+                                        if wait_permit_lost_status(&mut lrx).await {
+                                            // Atomic monotonic publish prevents a delayed old watcher
+                                            // from overwriting an unread newer turn's permit loss!
+                                            ltx.send_if_modified(|cur| {
+                                                if my_gen > *cur
+                                                    && gen_ref.load(Ordering::Acquire) == my_gen
+                                                {
+                                                    *cur = my_gen;
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            });
                                         }
                                     });
                                     *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
@@ -2544,7 +2568,7 @@ impl EdgeServer {
             };
 
             let u2c = async {
-                let mut u_frag_text_buf: Option<Vec<u8>> = None;
+                let mut u_frag_msg_buf: Option<(u8, Vec<u8>)> = None;
                 loop {
                     let Ok((op, payload)) =
                         read_rfc6455_frame(&mut ws_br, DEFAULT_MAX_WS_FRAME_BYTES).await
@@ -2575,20 +2599,20 @@ impl EdgeServer {
                         }
                         out_b.fetch_add(payload.len() as i64, Ordering::Relaxed);
                     }
-                    // Reassemble fragmented upstream text even if the final continuation frame is empty!
-                    // Fail closed if aggregate length exceeds DEFAULT_MAX_WS_FRAME_BYTES.
-                    if u_opcode == 1 || u_opcode == 0 {
-                        let mut complete_text: Option<Vec<u8>> = None;
-                        if u_opcode == 1 {
+                    // Reassemble BOTH fragmented text (1) AND binary (2) upstream JSON messages
+                    // even when the final continuation frame is empty; fail closed on oversize.
+                    if matches!(u_opcode, 0 | 1 | 2) {
+                        let mut complete_msg: Option<Vec<u8>> = None;
+                        if u_opcode == 1 || u_opcode == 2 {
                             if u_is_fin {
-                                u_frag_text_buf = None;
+                                u_frag_msg_buf = None;
                                 if !payload.is_empty() {
-                                    complete_text = Some(payload.clone());
+                                    complete_msg = Some(payload.clone());
                                 }
                             } else {
-                                u_frag_text_buf = Some(payload.clone());
+                                u_frag_msg_buf = Some((u_opcode, payload.clone()));
                             }
-                        } else if let Some(mut buf) = u_frag_text_buf.take() {
+                        } else if let Some((orig_op, mut buf)) = u_frag_msg_buf.take() {
                             if buf.len().saturating_add(payload.len()) > DEFAULT_MAX_WS_FRAME_BYTES {
                                 turn_gen.fetch_add(1, Ordering::AcqRel);
                                 let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2597,13 +2621,13 @@ impl EdgeServer {
                             buf.extend_from_slice(&payload);
                             if u_is_fin {
                                 if !buf.is_empty() {
-                                    complete_text = Some(buf);
+                                    complete_msg = Some(buf);
                                 }
                             } else {
-                                u_frag_text_buf = Some(buf);
+                                u_frag_msg_buf = Some((orig_op, buf));
                             }
                         }
-                        if let Some(ref msg) = complete_text {
+                        if let Some(ref msg) = complete_msg {
                             sniffer
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())

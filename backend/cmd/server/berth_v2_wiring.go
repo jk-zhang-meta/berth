@@ -110,23 +110,47 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 	refreshWAL := service.NewBerthOAuthRefreshWAL(walStore, cageService)
 	deps.oAuthRefreshAPI.SetRefreshWAL(refreshWAL)
 
-	// Track B: Adaptive Concurrency Advisor + CNProvider Steward RBAC + universal gateway cap validator.
-	deps.concurrencyService.SetAccountCapValidator(func(ctx context.Context, accountID int64) (int, bool, error) {
+	// Track B: Adaptive Concurrency Advisor + CNProvider Steward RBAC + universal child+parent cap validator.
+	deps.concurrencyService.SetAccountCapValidator(func(ctx context.Context, accountID int64) (service.AccountCapSnapshot, error) {
 		var status string
 		var schedulable bool
 		var concurrency int
+		var parentID sql.NullInt64
 		err := deps.db.QueryRowContext(
 			ctx,
-			`SELECT status, schedulable, concurrency FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+			`SELECT status, schedulable, concurrency, parent_account_id FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
 			accountID,
-		).Scan(&status, &schedulable, &concurrency)
+		).Scan(&status, &schedulable, &concurrency, &parentID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return 0, false, nil
+				return service.AccountCapSnapshot{}, nil
 			}
-			return 0, false, err
+			return service.AccountCapSnapshot{}, err
 		}
-		return concurrency, status == service.StatusActive && schedulable, nil
+		snap := service.AccountCapSnapshot{
+			MaxConcurrency: concurrency,
+			Active:         status == service.StatusActive && schedulable,
+		}
+		if parentID.Valid && parentID.Int64 > 0 && parentID.Int64 != accountID {
+			snap.ParentAccountID = parentID.Int64
+			var pStatus string
+			var pConcurrency int
+			pErr := deps.db.QueryRowContext(
+				ctx,
+				`SELECT status, concurrency FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+				parentID.Int64,
+			).Scan(&pStatus, &pConcurrency)
+			if pErr != nil {
+				if errors.Is(pErr, sql.ErrNoRows) {
+					snap.ParentActive = false
+					return snap, nil
+				}
+				return service.AccountCapSnapshot{}, pErr
+			}
+			snap.ParentActive = pStatus == service.StatusActive
+			snap.ParentMaxConcurrency = pConcurrency
+		}
+		return snap, nil
 	})
 	concurrencyAdvisor := service.NewBerthConcurrencyAdvisor(deps.db)
 	managedAdmin, ok := deps.adminService.(interface {

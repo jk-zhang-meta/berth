@@ -28,12 +28,14 @@ const (
 	walOpRefundUnused  grantWALOp = "refund_unused"
 	walOpRevokeGrant   grantWALOp = "revoke_grant"
 	walOpSnapshotState grantWALOp = "snapshot_state"
+	walOpRefillPending grantWALOp = "refill_pending"
 )
 
 type grantWALRecord struct {
 	Op            grantWALOp `json:"op"`
 	SliceID       string     `json:"slice_id,omitempty"`
 	DebitID       string     `json:"debit_id,omitempty"`
+	OperationID   string     `json:"operation_id,omitempty"`
 	GrantID       int64      `json:"grant_id"`
 	Bytes         int64      `json:"bytes,omitempty"`
 	ExpiresAtUnix int64      `json:"expires_at_unix,omitempty"`
@@ -51,18 +53,21 @@ type grantState struct {
 // GrantWAL implements the Codex Blocker #1.5 pre-debited disjoint byte-slice WAL
 // for Landing nodes:
 //   - Slices granted by Central are deduplicated by slice_id and persisted durably.
+//   - Pending refill operation_ids are persisted BEFORE the Central RPC and cleared only when
+//     a slice is durably recorded, guaranteeing exact replay recovery after ambiguous/lost replies.
 //   - Every forwarded chunk is durably pre-debited (fsynced) BEFORE bytes cross the wire.
 //   - On restart/crash recovery, uncertain in-flight pre-debits remain charged (never refunded),
 //     guaranteeing a crash or parallel stream can NEVER double-spend a slice.
 //   - Fails closed with ErrGrantSliceExhausted at the exact last admitted byte.
 type GrantWAL struct {
-	mu           sync.Mutex
-	path         string
-	file         *os.File
-	grants       map[int64]*grantState
-	seenSlices   map[string]struct{}
-	activeDebits map[string]int64 // debitID -> remaining refundable bytes (only in-process before crash)
-	recordCount  int
+	mu               sync.Mutex
+	path             string
+	file             *os.File
+	grants           map[int64]*grantState
+	seenSlices       map[string]struct{}
+	pendingRefillOps map[int64]string
+	activeDebits     map[string]int64 // debitID -> remaining refundable bytes (only in-process before crash)
+	recordCount      int
 }
 
 // OpenGrantWAL opens (or creates) and replays a durable GrantWAL at path.
@@ -75,10 +80,11 @@ func OpenGrantWAL(path string) (*GrantWAL, error) {
 	}
 
 	w := &GrantWAL{
-		path:         path,
-		grants:       make(map[int64]*grantState),
-		seenSlices:   make(map[string]struct{}),
-		activeDebits: make(map[string]int64),
+		path:             path,
+		grants:           make(map[int64]*grantState),
+		seenSlices:       make(map[string]struct{}),
+		pendingRefillOps: make(map[int64]string),
+		activeDebits:     make(map[string]int64),
 	}
 
 	if err := w.replay(); err != nil {
@@ -134,6 +140,7 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 	st := w.getOrCreateLocked(rec.GrantID)
 	switch rec.Op {
 	case walOpSliceGranted:
+		delete(w.pendingRefillOps, rec.GrantID)
 		if rec.SliceID != "" {
 			if _, dup := w.seenSlices[rec.SliceID]; dup {
 				return
@@ -145,6 +152,10 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 		}
 		if rec.ExpiresAtUnix > 0 {
 			st.expiresAtUnix = rec.ExpiresAtUnix
+		}
+	case walOpRefillPending:
+		if rec.GrantID > 0 && rec.OperationID != "" {
+			w.pendingRefillOps[rec.GrantID] = rec.OperationID
 		}
 	case walOpPreDebit:
 		if rec.Bytes > 0 {
@@ -168,11 +179,14 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 			}
 		}
 	case walOpRevokeGrant:
+		delete(w.pendingRefillOps, rec.GrantID)
 		st.revoked = true
 		st.remaining = 0
 	case walOpSnapshotState:
 		if rec.SliceID != "" {
 			w.seenSlices[rec.SliceID] = struct{}{}
+		} else if rec.OperationID != "" && rec.GrantID > 0 {
+			w.pendingRefillOps[rec.GrantID] = rec.OperationID
 		} else {
 			st.remaining = rec.Bytes
 			st.expiresAtUnix = rec.ExpiresAtUnix
@@ -206,6 +220,35 @@ func newRandomHexID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// GetOrCreatePendingRefillOp durably persists an idempotent operation_id for grantID BEFORE
+// contacting Central so any transport/decode error or crash can replay the exact same
+// operation_id and recover an already-committed slice without stranding final quota bytes.
+func (w *GrantWAL) GetOrCreatePendingRefillOp(grantID int64) (string, error) {
+	if grantID <= 0 {
+		return "", ErrGrantInvalidAmount
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if st, ok := w.grants[grantID]; ok && st.revoked {
+		return "", ErrGrantWALRevoked
+	}
+	if opID := w.pendingRefillOps[grantID]; opID != "" {
+		return opID, nil
+	}
+	opID := fmt.Sprintf("slice-%d-%s", grantID, newRandomHexID())
+	rec := grantWALRecord{
+		Op:            walOpRefillPending,
+		OperationID:   opID,
+		GrantID:       grantID,
+		TimestampUnix: time.Now().Unix(),
+	}
+	if err := w.appendDurableLocked(rec); err != nil {
+		return "", err
+	}
+	w.applyRecordLocked(rec, false)
+	return opID, nil
+}
+
 // AddSlice durably records a disjoint byte slice reserved from Berth Central.
 // Replaying the same sliceID is idempotent and never adds bytes twice.
 func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresAt time.Time) error {
@@ -216,6 +259,7 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 	defer w.mu.Unlock()
 
 	if _, dup := w.seenSlices[sliceID]; dup {
+		delete(w.pendingRefillOps, grantID)
 		return nil
 	}
 	st := w.getOrCreateLocked(grantID)
@@ -436,6 +480,18 @@ func (w *GrantWAL) Compact() error {
 		if err := writeRec(grantWALRecord{
 			Op:            walOpSnapshotState,
 			SliceID:       sid,
+			TimestampUnix: nowUnix,
+		}); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	}
+	for gid, opID := range w.pendingRefillOps {
+		if err := writeRec(grantWALRecord{
+			Op:            walOpSnapshotState,
+			OperationID:   opID,
+			GrantID:       gid,
 			TimestampUnix: nowUnix,
 		}); err != nil {
 			_ = tmp.Close()

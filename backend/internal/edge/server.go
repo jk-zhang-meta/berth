@@ -279,12 +279,17 @@ func (c *CentralClient) DownloadBinary(ctx context.Context, path string, dst io.
 	return err
 }
 
-// RequestGrantSlice atomically reserves the next disjoint byte slice from Berth Central.
-func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantBytes int64) (string, int64, time.Time, error) {
-	code, raw, err := c.doSignedJSON(ctx, http.MethodPost, "/api/v1/internal/edge/grant-slice", map[string]any{
+// RequestGrantSlice atomically reserves the next disjoint byte slice from Berth Central
+// using the caller's durably persisted idempotent operationID.
+func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantBytes int64, operationID string) (string, int64, time.Time, error) {
+	payload := map[string]any{
 		"grant_id":        grantID,
 		"requested_bytes": wantBytes,
-	})
+	}
+	if strings.TrimSpace(operationID) != "" {
+		payload["operation_id"] = strings.TrimSpace(operationID)
+	}
+	code, raw, err := c.doSignedJSON(ctx, http.MethodPost, "/api/v1/internal/edge/grant-slice", payload)
 	if err != nil {
 		return "", 0, time.Time{}, err
 	}
@@ -607,7 +612,9 @@ func (s *EdgeServer) startAccountPermit(
 			return
 		}
 		stopOnce.Do(func() { close(stopCh) })
-		cancelPermit(nil)
+		// Note: Do NOT cancel permitCtx on ordinary release so an ordinary WS CLOSE releasing
+		// its permit never falsely triggers revocation/permit-loss close handling!
+		// permitCtx is cancelled solely by parentCtx revocation or actual renewal loss.
 		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = s.central.ReleaseAccountPermit(relCtx, permit.AccountID, permit.ParentAccountID, opID)
@@ -1601,9 +1608,13 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 
 	startTime := time.Now()
 	leaseToken := extractBearerLease(r)
+	rc := http.NewResponseController(w)
 
 	// SINGLE FENCED ADMISSION GATE (Codex Blocker #1.1 & #1.2).
-	admitted, err := s.gate.Admit(r.Context(), leaseToken, s.cfg.NodeID, nil)
+	// Set immediate write deadline on revocation so any blocked downstream write unblocks promptly.
+	admitted, err := s.gate.Admit(r.Context(), leaseToken, s.cfg.NodeID, func(_ error) {
+		_ = rc.SetWriteDeadline(time.Now())
+	})
 	if err != nil {
 		writeAdmissionError(w, err)
 		return
@@ -1718,7 +1729,9 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 		if err := permitCtx.Err(); err != nil {
 			_ = upResp.Body.Close()
 			releasePermit()
+			admitted.Release()
 			if isSSE {
+				_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				_, _ = io.WriteString(w, "event: error\ndata: {\"code\":\"cage_rebind_required\",\"reason\":\"stream_revoked\"}\n\n")
 				if flusher != nil {
 					flusher.Flush()
@@ -1732,18 +1745,27 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 				ttftMs = time.Since(startTime).Milliseconds()
 			}
 			// Pre-debit up to n bytes BEFORE forwarding to stop at the exact last admitted byte!
-			allowed, _, derr := admitted.PreDebitUpTo(permitCtx, int64(n))
+			allowed, debitID, derr := admitted.PreDebitUpTo(permitCtx, int64(n))
 			exhausted := derr != nil || allowed < int64(n)
 			if exhausted {
-				// Release upstream body & account permit BEFORE flushing the final prefix/error to a potentially slow client!
+				// Release upstream body, account permit, AND grant concurrency slot BEFORE
+				// flushing the final prefix/error so a stalled peer can NEVER retain capacity!
 				_ = upResp.Body.Close()
 				releasePermit()
+				admitted.Release()
+				_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			}
 			if allowed > 0 {
-				if _, werr := w.Write(buf[:allowed]); werr != nil {
+				written, werr := w.Write(buf[:allowed])
+				if written > 0 {
+					egressBytes += int64(written)
+				}
+				if int64(written) < allowed {
+					admitted.RefundConfirmedUnsent(debitID, allowed-int64(written))
+				}
+				if werr != nil {
 					break
 				}
-				egressBytes += allowed
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -1751,6 +1773,7 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 			if exhausted {
 				// Exact byte-cap cutoff reached — fail closed immediately!
 				if isSSE {
+					_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 					_, _ = io.WriteString(w, "event: error\ndata: {\"code\":\"landing_grant_exhausted\"}\n\n")
 					if flusher != nil {
 						flusher.Flush()
@@ -1765,6 +1788,7 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 	}
 	_ = upResp.Body.Close()
 	releasePermit()
+	admitted.Release()
 
 	// DURABLY PERSIST TERMINAL RECEIPT TO OUTBOX WAL BEFORE COMPLETING (Codex Blocker #1.1).
 	s.recordReceipt(claims, ingressBytes, egressBytes, upResp.StatusCode, ttftMs, time.Since(startTime))
@@ -1903,62 +1927,53 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		fl.Flush()
 	}
 
+	rc := http.NewResponseController(w)
 	var ingressBytes, egressBytes int64
 	var bytesMu sync.Mutex
-	var writeRespMu sync.Mutex
-	var respClosed atomic.Bool
-
-	writeRespFrame := func(op byte, payload []byte) error {
-		if respClosed.Load() {
-			return io.ErrClosedPipe
+	var abortReasonMu sync.Mutex
+	var abortReason string
+	setAbortReason := func(reason string) {
+		abortReasonMu.Lock()
+		if abortReason == "" {
+			abortReason = reason
 		}
-		writeRespMu.Lock()
-		defer writeRespMu.Unlock()
-		if respClosed.Load() {
-			return io.ErrClosedPipe
-		}
-		return edgeproto.WriteWSFrame(w, op, payload)
+		abortReasonMu.Unlock()
+	}
+	getAbortReason := func() string {
+		abortReasonMu.Lock()
+		defer abortReasonMu.Unlock()
+		return abortReason
 	}
 
-	sendClose4009Bounded := func(reason string) {
+	writeClose4009OnOwner := func(reason string) {
 		payload := make([]byte, 2+len(reason))
 		binary.BigEndian.PutUint16(payload[:2], WSCloseCageRebind)
 		copy(payload[2:], reason)
-		done := make(chan struct{})
-		go func() {
-			_ = writeRespFrame(edgeproto.WSOpClose, payload)
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_ = edgeproto.WriteWSFrame(w, edgeproto.WSOpClose, payload)
 	}
 
 	inboundDone := make(chan struct{})
 	outboundDone := make(chan struct{})
-	var closeInOnce sync.Once
-	var closeOutOnce sync.Once
-	markInDone := func() { closeInOnce.Do(func() { close(inboundDone) }) }
-	markOutDone := func() { closeOutOnce.Do(func() { close(outboundDone) }) }
 
-	// Inbound H2 bridge -> Upstream WS (pre-debiting ingress frames!)
+	// Inbound H2 bridge -> Upstream WS (pre-debiting ingress frames!).
+	// NEVER touches http.ResponseWriter directly — outbound goroutine is the SOLE writer owner!
 	go func() {
 		defer func() {
 			_ = conn.Close()
-			markInDone()
+			close(inboundDone)
 		}()
 		for {
 			op, payload, rerr := edgeproto.ReadWSFrame(r.Body, edgeproto.DefaultMaxWSFrameBytes)
 			if rerr != nil {
 				return
 			}
-			if len(payload) > 0 {
+			if len(payload) > 0 && (op&0x0F) != edgeproto.WSOpClose {
 				if _, derr := admitted.PreDebit(permitCtx, int64(len(payload))); derr != nil {
-					_ = conn.Close()
+					setAbortReason("landing_grant_exhausted")
 					releasePermit()
-					markInDone()
-					sendClose4009Bounded("landing_grant_exhausted")
+					admitted.Release()
+					_ = conn.Close()
 					return
 				}
 				bytesMu.Lock()
@@ -1977,25 +1992,31 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		}
 	}()
 
-	// Upstream WS -> Outbound H2 bridge (pre-debiting egress frames!)
+	// Upstream WS -> Outbound H2 bridge (SOLE owner of http.ResponseWriter w!).
+	// Handler unconditionally joins <-outboundDone before returning so w is NEVER used after return.
 	go func() {
-		defer markOutDone()
+		defer close(outboundDone)
 		for {
 			op, payload, rerr := ReadRFC6455Frame(br, edgeproto.DefaultMaxWSFrameBytes)
 			if rerr != nil {
-				if permitCtx.Err() != nil {
+				reason := getAbortReason()
+				if reason == "" && permitCtx.Err() != nil {
+					reason = "stream_revoked"
+				}
+				if reason != "" {
 					releasePermit()
-					markOutDone()
-					sendClose4009Bounded("stream_revoked")
+					admitted.Release()
+					writeClose4009OnOwner(reason)
 				}
 				return
 			}
 			if len(payload) > 0 && (op&0x0F) != edgeproto.WSOpClose {
 				if _, derr := admitted.PreDebit(permitCtx, int64(len(payload))); derr != nil {
-					_ = conn.Close()
+					setAbortReason("landing_grant_exhausted")
 					releasePermit()
-					markOutDone()
-					sendClose4009Bounded("landing_grant_exhausted")
+					admitted.Release()
+					_ = conn.Close()
+					writeClose4009OnOwner("landing_grant_exhausted")
 					return
 				}
 				bytesMu.Lock()
@@ -2004,19 +2025,12 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 			}
 			if (op & 0x0F) == edgeproto.WSOpClose {
 				releasePermit()
-				markOutDone()
-				done := make(chan struct{})
-				go func() {
-					_ = writeRespFrame(op, payload)
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-time.After(2 * time.Second):
-				}
+				admitted.Release()
+				_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = edgeproto.WriteWSFrame(w, op, payload)
 				return
 			}
-			if werr := writeRespFrame(op, payload); werr != nil {
+			if werr := edgeproto.WriteWSFrame(w, op, payload); werr != nil {
 				return
 			}
 		}
@@ -2024,26 +2038,27 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 
 	select {
 	case <-permitCtx.Done():
-		// Terminate upstream and release permit FIRST so a blocked downstream writer can never hold capacity!
+		// Terminate upstream and release permit+grant FIRST, then bound downstream write and join owner!
+		setAbortReason("stream_revoked")
+		releasePermit()
+		admitted.Release()
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_ = WriteRFC6455Close(conn, WSCloseCageRebind, "stream_revoked", true)
 		_ = conn.Close()
-		releasePermit()
-		sendClose4009Bounded("stream_revoked")
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	case <-inboundDone:
 		releasePermit()
-	case <-outboundDone:
+		admitted.Release()
 		_ = conn.Close()
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	case <-outboundDone:
 		releasePermit()
+		admitted.Release()
+		_ = conn.Close()
 	}
 
-	// Mark response closed atomically (never blocking indefinitely on a stalled writer mutex!).
-	respClosed.Store(true)
-	_ = conn.Close()
-	select {
-	case <-outboundDone:
-	case <-time.After(2 * time.Second):
-	}
+	// Join the single ResponseWriter owner unconditionally so Write/Flush can NEVER outlive this handler!
+	<-outboundDone
 
 	bytesMu.Lock()
 	inB, outB := ingressBytes, egressBytes
