@@ -258,6 +258,25 @@ type AccountCapSnapshot struct {
 // Central gateway acquisition paths.
 type AccountCapValidator func(ctx context.Context, accountID int64) (AccountCapSnapshot, error)
 
+// RenewableAccountSlotCache allows ConcurrencyService to periodically refresh active
+// regular child (and shadow-parent) Redis slot timestamps while a request is still running
+// so long-running upstream calls never lose capacity when slotTTLMinutes < upstream wait.
+type RenewableAccountSlotCache interface {
+	AccountSlotTTLSeconds() int
+	RefreshAccountSlot(ctx context.Context, accountID int64, parentAccountID int64, requestID string) (bool, error)
+}
+
+// LookupAccountCapSnapshot returns the authoritative SQL capacity + shadow-parent snapshot
+// for accountID when a validator is wired. Returns (snap, true, nil) when validated,
+// (zero, false, nil) when no validator is configured.
+func (s *ConcurrencyService) LookupAccountCapSnapshot(ctx context.Context, accountID int64) (AccountCapSnapshot, bool, error) {
+	if s == nil || s.accountCapValidator == nil || accountID <= 0 {
+		return AccountCapSnapshot{}, false, nil
+	}
+	snap, err := s.accountCapValidator(ctx, accountID)
+	return snap, true, err
+}
+
 // ShadowAccountConcurrencyCache atomically reserves and releases a slot across both a
 // shadow account and its credential-owning parent account in the shared Redis namespace.
 type ShadowAccountConcurrencyCache interface {
@@ -458,7 +477,9 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 	}
 
 	if acquired {
-		releaseFn := func() {
+		stopRenew := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseRedis := func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if parentID > 0 {
@@ -472,6 +493,12 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 			if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
 				logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
 			}
+		}
+		releaseFn := func() {
+			releaseOnce.Do(func() {
+				close(stopRenew)
+				releaseRedis()
+			})
 		}
 		if s.accountCapValidator != nil {
 			fresh, vErr := s.accountCapValidator(ctx, accountID)
@@ -506,6 +533,30 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 						return &AcquireResult{Acquired: false, BlockReason: AcquireBlockConcurrency}, nil
 					}
 				}
+			}
+		}
+		// Keep active regular child (+ shadow parent) slots fresh while the request is running
+		// so a short configured concurrency_slot_ttl_minutes cannot prune an in-flight call.
+		if renewer, ok := s.cache.(RenewableAccountSlotCache); ok {
+			if ttlSec := renewer.AccountSlotTTLSeconds(); ttlSec > 0 {
+				interval := time.Duration(max(ttlSec/3, 5)) * time.Second
+				go func() {
+					ticker := time.NewTicker(interval)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-stopRenew:
+							return
+						case <-ticker.C:
+							rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+							owned, rErr := renewer.RefreshAccountSlot(rCtx, accountID, parentID, requestID)
+							rCancel()
+							if rErr == nil && !owned {
+								return
+							}
+						}
+					}
+				}()
 			}
 		}
 		return &AcquireResult{

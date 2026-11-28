@@ -515,6 +515,14 @@ impl VaultDb {
         let mut client = self.pool.get().await.map_err(map_pool_err)?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
 
+        // Serialize ALL per-user change_seq allocations through commit so `/changes?since=`
+        // observers NEVER skip a lower-numbered concurrent transaction!
+        // Strict lock order across all mutations: berth_vault_user_seq:{user_id} -> row/blob locks.
+        let user_seq_lock = format!("berth_vault_user_seq:{user_id}");
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&user_seq_lock])
+            .await
+            .map_err(map_pg_err)?;
+
         // Serialize blob publication vs concurrent last-reference deletion for (user_id, sha256).
         let lock_key = format!("berth_vault_blob:{user_id}:{sha256}");
         tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
@@ -865,8 +873,13 @@ impl VaultDb {
         let tags_json = serde_json::Value::Array(
             tags.into_iter().map(serde_json::Value::String).collect(),
         );
-        let client = self.pool.get().await.map_err(map_pool_err)?;
-        let row = client
+        let mut client = self.pool.get().await.map_err(map_pool_err)?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let user_seq_lock = format!("berth_vault_user_seq:{user_id}");
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&user_seq_lock])
+            .await
+            .map_err(map_pg_err)?;
+        let row = tx
             .query_opt(
                 &format!(
                     "UPDATE berth_session_vault_items \
@@ -879,19 +892,34 @@ impl VaultDb {
             )
             .await
             .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
         row.map(|r| row_to_item(&r)).ok_or(DbError::NotFound)
     }
 
     /// Marks an item as tombstoned (preserving digest-bound tombstone for multi-device sync),
-    /// compacts metadata fields, frees quota immediately, and returns `(updated_quota, Option<orphan_sha256_to_unlink>)`.
+    /// compacts metadata fields, frees quota immediately, and returns
+    /// `(updated_quota, Option<orphan_sha256_to_unlink>, new_change_seq, tombstoned_sha256)`.
     pub async fn tombstone_session(
         &self,
         user_id: i64,
         vault_id: &str,
         expected_change_seq: Option<i64>,
-    ) -> Result<(UserVaultQuota, Option<String>, i64), DbError> {
+    ) -> Result<(UserVaultQuota, Option<String>, i64, String), DbError> {
+        if let Some(exp_seq) = expected_change_seq {
+            if exp_seq <= 0 {
+                return Err(DbError::InvalidInput(
+                    "expected_change_seq must be a positive integer".into(),
+                ));
+            }
+        }
         let mut client = self.pool.get().await.map_err(map_pool_err)?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
+
+        // Strict lock order: per-user change_seq lock FIRST, then row/blob locks.
+        let user_seq_lock = format!("berth_vault_user_seq:{user_id}");
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&user_seq_lock])
+            .await
+            .map_err(map_pg_err)?;
 
         let cur = tx
             .query_opt(
@@ -910,7 +938,7 @@ impl VaultDb {
         let sha256: String = cur.get(1);
         let cur_change_seq: i64 = cur.get(2);
         if let Some(exp_seq) = expected_change_seq {
-            if exp_seq > 0 && cur_change_seq > exp_seq {
+            if cur_change_seq > exp_seq {
                 return Err(DbError::Conflict(format!(
                     "vault session `{vault_id}` was revived or updated at change_seq {cur_change_seq} (> expected {exp_seq})"
                 )));
@@ -970,8 +998,8 @@ impl VaultDb {
 
         let quota = Self::query_user_quota_tx(&tx, user_id).await?;
         tx.commit().await.map_err(map_pg_err)?;
-        let orphan_sha = (remaining_refs == 0).then_some(sha256);
-        Ok((quota, orphan_sha, new_change_seq))
+        let orphan_sha = (remaining_refs == 0).then_some(sha256.clone());
+        Ok((quota, orphan_sha, new_change_seq, sha256))
     }
 
     pub async fn list_admin_user_usage(

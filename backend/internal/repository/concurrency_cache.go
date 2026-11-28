@@ -250,6 +250,76 @@ var (
 		return 1
 	`)
 
+	// acquireLiveLeaseWithParentScript atomically acquires a renewable Live lease on BOTH
+	// the shadow child account and its parent account (plus user and API key keys) so parent
+	// capacity remains occupied after the scheduler's regular child+parent pair is released.
+	acquireLiveLeaseWithParentScript = redis.NewScript(`
+		redis.replicate_commands()
+		local accountRegular = KEYS[1]
+		local accountLive = KEYS[2]
+		local userRegular = KEYS[3]
+		local userLive = KEYS[4]
+		local apiLive = KEYS[5]
+		local parentRegular = KEYS[6]
+		local parentLive = KEYS[7]
+		local accountMax = tonumber(ARGV[1])
+		local userMax = tonumber(ARGV[2])
+		local ttl = tonumber(ARGV[3])
+		local leaseID = ARGV[4]
+		local replacing = tonumber(ARGV[5])
+		local parentMax = tonumber(ARGV[6])
+		local regTTL = tonumber(ARGV[7])
+		local now = tonumber(redis.call('TIME')[1])
+		local liveExpireBefore = now - ttl
+		local regExpireBefore = now - regTTL
+		redis.call('ZREMRANGEBYSCORE', accountRegular, '-inf', regExpireBefore)
+		redis.call('ZREMRANGEBYSCORE', accountLive, '-inf', liveExpireBefore)
+		redis.call('ZREMRANGEBYSCORE', parentRegular, '-inf', regExpireBefore)
+		redis.call('ZREMRANGEBYSCORE', parentLive, '-inf', liveExpireBefore)
+		redis.call('ZREMRANGEBYSCORE', userLive, '-inf', liveExpireBefore)
+		redis.call('ZREMRANGEBYSCORE', apiLive, '-inf', liveExpireBefore)
+		if redis.call('ZSCORE', accountLive, leaseID) ~= false and redis.call('ZSCORE', parentLive, leaseID) ~= false then
+			return 1
+		end
+		local accountCount = redis.call('ZCARD', accountRegular) + redis.call('ZCARD', accountLive)
+		local parentCount = redis.call('ZCARD', parentRegular) + redis.call('ZCARD', parentLive)
+		local userCount = redis.call('ZCARD', userRegular) + redis.call('ZCARD', userLive)
+		local allowance = 0
+		if replacing == 1 then allowance = 1 end
+		if accountMax > 0 and accountCount >= accountMax + allowance then return 0 end
+		if parentMax > 0 and parentCount >= parentMax + allowance then return 0 end
+		if userMax > 0 and userCount >= userMax + allowance then return 0 end
+		redis.call('ZADD', accountLive, now, leaseID)
+		redis.call('ZADD', parentLive, now, leaseID)
+		redis.call('ZADD', userLive, now, leaseID)
+		redis.call('ZADD', apiLive, now, leaseID)
+		redis.call('EXPIRE', accountLive, ttl)
+		redis.call('EXPIRE', parentLive, ttl)
+		redis.call('EXPIRE', userLive, ttl)
+		redis.call('EXPIRE', apiLive, ttl)
+		return 1
+	`)
+
+	// refreshAccountSlotScript refreshes active regular account (+ optional shadow parent)
+	// ZSET timestamps only when requestID is still present in EVERY key (never resurrects
+	// a released slot).
+	refreshAccountSlotScript = redis.NewScript(`
+		redis.replicate_commands()
+		local ttl = tonumber(ARGV[1])
+		local requestID = ARGV[2]
+		local now = tonumber(redis.call('TIME')[1])
+		local cutoff = now - ttl
+		for _, key in ipairs(KEYS) do
+			redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+			if redis.call('ZSCORE', key, requestID) == false then return {0, now} end
+		end
+		for _, key in ipairs(KEYS) do
+			redis.call('ZADD', key, now, requestID)
+			redis.call('EXPIRE', key, ttl)
+		end
+		return {1, now}
+	`)
+
 	// acquireEdgeAccountPermitScript atomically reserves one renewable Edge Landing
 	// permit against the SAME regular+live account slot namespace used by the gateway.
 	// KEYS[1] = concurrency:account:{accountID}
@@ -780,6 +850,42 @@ func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int
 }
 
 var _ service.ShadowAccountConcurrencyCache = (*concurrencyCache)(nil)
+var _ service.RenewableAccountSlotCache = (*concurrencyCache)(nil)
+var _ service.ShadowLiveConcurrencyCache = (*concurrencyCache)(nil)
+
+func (c *concurrencyCache) AccountSlotTTLSeconds() int {
+	if c == nil {
+		return 0
+	}
+	return c.slotTTLSeconds
+}
+
+func (c *concurrencyCache) RefreshAccountSlot(
+	ctx context.Context,
+	accountID int64,
+	parentAccountID int64,
+	requestID string,
+) (bool, error) {
+	if c == nil || c.rdb == nil || accountID <= 0 || requestID == "" {
+		return false, nil
+	}
+	keys := []string{accountSlotKey(accountID)}
+	if parentAccountID > 0 && parentAccountID != accountID {
+		keys = append(keys, accountSlotKey(parentAccountID))
+	}
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, refreshAccountSlotScript, keys, c.slotTTLSeconds, requestID)
+	if err != nil {
+		return false, err
+	}
+	if result == 1 {
+		exp := now + int64(c.slotTTLSeconds)
+		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, exp)
+		if parentAccountID > 0 && parentAccountID != accountID {
+			c.touchActiveIndexAt(ctx, accountActiveIndexKey, parentAccountID, exp)
+		}
+	}
+	return result == 1, nil
+}
 
 func (c *concurrencyCache) AcquireAccountSlotWithParent(
 	ctx context.Context,
@@ -1064,6 +1170,80 @@ func (c *concurrencyCache) ReleaseLiveLease(ctx context.Context, accountID, user
 	}
 	pipe := c.rdb.TxPipeline()
 	pipe.ZRem(ctx, liveAccountSlotKey(accountID), leaseID)
+	pipe.ZRem(ctx, liveUserSlotKey(userID), leaseID)
+	pipe.ZRem(ctx, liveAPIKeySlotKey(apiKeyID), leaseID)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+func (c *concurrencyCache) AcquireLiveLeaseWithParent(
+	ctx context.Context,
+	accountID int64,
+	accountMax int,
+	parentAccountID int64,
+	parentAccountMax int,
+	userID int64,
+	userMax int,
+	apiKeyID int64,
+	leaseID string,
+	replacingRegularSlots bool,
+) (bool, error) {
+	if parentAccountID <= 0 || parentAccountID == accountID {
+		return c.AcquireLiveLease(ctx, accountID, accountMax, userID, userMax, apiKeyID, leaseID, replacingRegularSlots)
+	}
+	if c == nil || c.rdb == nil || accountID <= 0 || userID <= 0 || apiKeyID <= 0 || leaseID == "" {
+		return false, nil
+	}
+	replacing := 0
+	if replacingRegularSlots {
+		replacing = 1
+	}
+	result, err := acquireLiveLeaseWithParentScript.Run(ctx, c.rdb, []string{
+		accountSlotKey(accountID),
+		liveAccountSlotKey(accountID),
+		userSlotKey(userID),
+		liveUserSlotKey(userID),
+		liveAPIKeySlotKey(apiKeyID),
+		accountSlotKey(parentAccountID),
+		liveAccountSlotKey(parentAccountID),
+	}, accountMax, userMax, liveLeaseTTLSeconds, leaseID, replacing, parentAccountMax, c.slotTTLSeconds).Int()
+	return result == 1, err
+}
+
+func (c *concurrencyCache) RefreshLiveLeaseWithParent(
+	ctx context.Context,
+	accountID, parentAccountID, userID, apiKeyID int64,
+	leaseID string,
+) (bool, error) {
+	if parentAccountID <= 0 || parentAccountID == accountID {
+		return c.RefreshLiveLease(ctx, accountID, userID, apiKeyID, leaseID)
+	}
+	if c == nil || c.rdb == nil || leaseID == "" {
+		return false, nil
+	}
+	result, err := refreshLiveLeaseScript.Run(ctx, c.rdb, []string{
+		liveAccountSlotKey(accountID),
+		liveAccountSlotKey(parentAccountID),
+		liveUserSlotKey(userID),
+		liveAPIKeySlotKey(apiKeyID),
+	}, liveLeaseTTLSeconds, leaseID).Int()
+	return result == 1, err
+}
+
+func (c *concurrencyCache) ReleaseLiveLeaseWithParent(
+	ctx context.Context,
+	accountID, parentAccountID, userID, apiKeyID int64,
+	leaseID string,
+) error {
+	if parentAccountID <= 0 || parentAccountID == accountID {
+		return c.ReleaseLiveLease(ctx, accountID, userID, apiKeyID, leaseID)
+	}
+	if c == nil || c.rdb == nil || leaseID == "" {
+		return nil
+	}
+	pipe := c.rdb.TxPipeline()
+	pipe.ZRem(ctx, liveAccountSlotKey(accountID), leaseID)
+	pipe.ZRem(ctx, liveAccountSlotKey(parentAccountID), leaseID)
 	pipe.ZRem(ctx, liveUserSlotKey(userID), leaseID)
 	pipe.ZRem(ctx, liveAPIKeySlotKey(apiKeyID), leaseID)
 	_, err := pipe.Exec(ctx)

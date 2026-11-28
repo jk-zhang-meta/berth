@@ -176,17 +176,67 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 
 		account := selection.Account
+		effectiveAccountCap := account.Concurrency
+		var parentAccountID int64
+		var parentAccountCap int
+		if s.concurrencyService != nil {
+			snap, validated, vErr := s.concurrencyService.LookupAccountCapSnapshot(ctx, account.ID)
+			if vErr != nil {
+				selection.ReleaseFunc()
+				return nil, vErr
+			}
+			if validated {
+				if !snap.Active || snap.MaxConcurrency <= 0 {
+					selection.ReleaseFunc()
+					return nil, ErrLiveConcurrencyFull
+				}
+				if effectiveAccountCap <= 0 || snap.MaxConcurrency < effectiveAccountCap {
+					effectiveAccountCap = snap.MaxConcurrency
+				}
+				if snap.ParentAccountID > 0 && snap.ParentAccountID != account.ID {
+					if !snap.ParentActive || snap.ParentMaxConcurrency <= 0 {
+						selection.ReleaseFunc()
+						return nil, ErrLiveConcurrencyFull
+					}
+					parentAccountID = snap.ParentAccountID
+					parentAccountCap = snap.ParentMaxConcurrency
+				}
+			}
+		}
+
 		leaseID := generateRequestID()
-		acquired, acquireErr := liveCache.AcquireLiveLease(
-			ctx,
-			account.ID,
-			account.Concurrency,
-			identity.UserID,
-			userMaxConcurrency,
-			identity.APIKeyID,
-			leaseID,
-			true,
-		)
+		var acquired bool
+		var acquireErr error
+		if parentAccountID > 0 {
+			shadowLive, ok := liveCache.(ShadowLiveConcurrencyCache)
+			if !ok {
+				selection.ReleaseFunc()
+				return nil, ErrLiveUnavailable
+			}
+			acquired, acquireErr = shadowLive.AcquireLiveLeaseWithParent(
+				ctx,
+				account.ID,
+				effectiveAccountCap,
+				parentAccountID,
+				parentAccountCap,
+				identity.UserID,
+				userMaxConcurrency,
+				identity.APIKeyID,
+				leaseID,
+				true,
+			)
+		} else {
+			acquired, acquireErr = liveCache.AcquireLiveLease(
+				ctx,
+				account.ID,
+				effectiveAccountCap,
+				identity.UserID,
+				userMaxConcurrency,
+				identity.APIKeyID,
+				leaseID,
+				true,
+			)
+		}
 		if acquireErr != nil || !acquired {
 			selection.ReleaseFunc()
 			if acquireErr != nil {
@@ -198,7 +248,7 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		created, createErr := s.createUpstreamLiveCall(ctx, account, request, attestation)
 		selection.ReleaseFunc()
 		if createErr != nil {
-			s.releaseLiveLease(account.ID, identity.UserID, identity.APIKeyID, leaseID)
+			s.releaseLiveLease(account.ID, parentAccountID, identity.UserID, identity.APIKeyID, leaseID)
 			if !s.shouldFailoverLiveCreateError(account, createErr) {
 				return nil, createErr
 			}
@@ -216,6 +266,7 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			CallID:                created.CallID,
 			CallHash:              hashLiveCallID(created.CallID),
 			AccountID:             account.ID,
+			ParentAccountID:       parentAccountID,
 			APIKeyID:              identity.APIKeyID,
 			UserID:                identity.UserID,
 			GroupID:               liveGroupID(identity.GroupID),
@@ -232,7 +283,7 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 		mappingTTL := s.liveMaxSessionDuration() + 5*time.Minute
 		if saveErr := store.SaveLiveCall(ctx, record, mappingTTL); saveErr != nil {
-			s.releaseLiveLease(account.ID, identity.UserID, identity.APIKeyID, leaseID)
+			s.releaseLiveLease(account.ID, parentAccountID, identity.UserID, identity.APIKeyID, leaseID)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
 		created.Account = account
@@ -780,17 +831,31 @@ func (s *OpenAIGatewayService) refreshLiveLease(record *LiveCallRecord) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
 	defer cancel()
+	if record.ParentAccountID > 0 && record.ParentAccountID != record.AccountID {
+		shadowLive, ok := cache.(ShadowLiveConcurrencyCache)
+		if !ok {
+			return false
+		}
+		refreshed, err := shadowLive.RefreshLiveLeaseWithParent(ctx, record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)
+		return err == nil && refreshed
+	}
 	refreshed, err := cache.RefreshLiveLease(ctx, record.AccountID, record.UserID, record.APIKeyID, record.LeaseID)
 	return err == nil && refreshed
 }
 
-func (s *OpenAIGatewayService) releaseLiveLease(accountID, userID, apiKeyID int64, leaseID string) {
+func (s *OpenAIGatewayService) releaseLiveLease(accountID, parentAccountID, userID, apiKeyID int64, leaseID string) {
 	cache, err := s.liveConcurrencyCache()
 	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
 	defer cancel()
+	if parentAccountID > 0 && parentAccountID != accountID {
+		if shadowLive, ok := cache.(ShadowLiveConcurrencyCache); ok {
+			_ = shadowLive.ReleaseLiveLeaseWithParent(ctx, accountID, parentAccountID, userID, apiKeyID, leaseID)
+			return
+		}
+	}
 	_ = cache.ReleaseLiveLease(ctx, accountID, userID, apiKeyID, leaseID)
 }
 
@@ -808,7 +873,7 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 	if err != nil || !first {
 		return
 	}
-	s.releaseLiveLease(record.AccountID, record.UserID, record.APIKeyID, record.LeaseID)
+	s.releaseLiveLease(record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)
 	if s.usageLogRepo == nil {
 		return
 	}

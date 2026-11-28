@@ -53,6 +53,7 @@ type LiveCallRecord struct {
 	CallID          string
 	CallHash        string
 	AccountID       int64
+	ParentAccountID int64
 	APIKeyID        int64
 	UserID          int64
 	GroupID         int64
@@ -100,4 +101,24 @@ type LiveConcurrencyCache interface {
 	) (bool, error)
 	RefreshLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID string) (bool, error)
 	ReleaseLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID string) error
+}
+
+// ShadowLiveConcurrencyCache extends LiveConcurrencyCache to atomically hold, renew,
+// and release BOTH child and parent Live leases for OpenAI OAuth shadow accounts so
+// parent capacity remains occupied for the entire lifetime of a Live call.
+type ShadowLiveConcurrencyCache interface {
+	AcquireLiveLeaseWithParent(
+		ctx context.Context,
+		accountID int64,
+		accountMax int,
+		parentAccountID int64,
+		parentAccountMax int,
+		userID int64,
+		userMax int,
+		apiKeyID int64,
+		leaseID string,
+		replacingRegularSlots bool,
+	) (bool, error)
+	RefreshLiveLeaseWithParent(ctx context.Context, accountID, parentAccountID, userID, apiKeyID int64, leaseID string) (bool, error)
+	ReleaseLiveLeaseWithParent(ctx context.Context, accountID, parentAccountID, userID, apiKeyID int64, leaseID string) error
 }

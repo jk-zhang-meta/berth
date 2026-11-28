@@ -1061,36 +1061,10 @@ func (s *sqlLandingGrantStore) ReserveGrantByteSliceWithOp(
 	defer func() { _ = tx.Rollback() }()
 
 	operationID = strings.TrimSpace(operationID)
-	if operationID != "" {
-		var existingSliceID string
-		var existingGrantID, existingNodeID, existingBytes int64
-		var existingExp time.Time
-		qErr := tx.QueryRowContext(ctx, `
-			SELECT slice_id, grant_id, node_id, granted_bytes, expires_at
-			FROM berth_landing_grant_slices
-			WHERE operation_id = $1`, operationID).Scan(&existingSliceID, &existingGrantID, &existingNodeID, &existingBytes, &existingExp)
-		if qErr == nil {
-			if existingGrantID != grantID || existingNodeID != nodeID {
-				return nil, ErrLandingGrantForbidden
-			}
-			_ = tx.Rollback()
-			exp := existingExp
-			return &GrantSliceReservation{
-				SliceID:             existingSliceID,
-				GrantID:             existingGrantID,
-				NodeID:              existingNodeID,
-				GrantedBytes:        existingBytes,
-				ExpiresAt:           &exp,
-				GrantRemainingBytes: -1,
-				NodeRemainingBytes:  -1,
-			}, nil
-		}
-		if !errors.Is(qErr, sql.ErrNoRows) {
-			return nil, qErr
-		}
-	}
 
 	// Strict lock order: berth_edge_nodes -> berth_landing_node_grants.
+	// Acquire row locks BEFORE checking operation_id so concurrent duplicate requests for
+	// the same (nodeID, grantID, operationID) strictly serialize and can NEVER double-reserve!
 	var nodeStatus string
 	var nodeMax, nodeUsed, nodeRes int64
 	err = tx.QueryRowContext(ctx, `
@@ -1125,6 +1099,41 @@ func (s *sqlLandingGrantStore) ReserveGrantByteSliceWithOp(
 	if gNodeID != nodeID {
 		return nil, ErrLandingGrantForbidden
 	}
+
+	// Idempotent replay lookup AFTER locking node+grant so serialized retries observe the
+	// committed operation_id and return identical grant-expiry semantics (gExp, NOT the
+	// 30-minute slice-table GC timestamp!).
+	if operationID != "" {
+		var existingSliceID string
+		var existingGrantID, existingNodeID, existingBytes int64
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT slice_id, grant_id, node_id, granted_bytes
+			FROM berth_landing_grant_slices
+			WHERE operation_id = $1`, operationID).Scan(&existingSliceID, &existingGrantID, &existingNodeID, &existingBytes)
+		if qErr == nil {
+			if existingGrantID != grantID || existingNodeID != nodeID {
+				return nil, ErrLandingGrantForbidden
+			}
+			_ = tx.Rollback()
+			res := &GrantSliceReservation{
+				SliceID:             existingSliceID,
+				GrantID:             existingGrantID,
+				NodeID:              existingNodeID,
+				GrantedBytes:        existingBytes,
+				GrantRemainingBytes: -1,
+				NodeRemainingBytes:  -1,
+			}
+			if gExp.Valid {
+				t := gExp.Time
+				res.ExpiresAt = &t
+			}
+			return res, nil
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return nil, qErr
+		}
+	}
+
 	if gStatus != GrantStatusActive {
 		return nil, ErrLandingGrantInactive
 	}
@@ -1169,6 +1178,54 @@ func (s *sqlLandingGrantStore) ReserveGrantByteSliceWithOp(
 		return nil, ErrLandingGrantQuotaExhausted
 	}
 
+	sliceID := uuid.NewString()
+	sliceExp := now.Add(30 * time.Minute)
+	if gExp.Valid && gExp.Time.Before(sliceExp) {
+		sliceExp = gExp.Time
+	}
+	// Claim operation_id BEFORE incrementing reservation counters; on any unique conflict
+	// (e.g., cross-grant/cross-node duplicate operation_id racing concurrently), roll back
+	// without touching counters and reconcile against the winning row.
+	if operationID != "" {
+		var insertedSliceID string
+		insErr := tx.QueryRowContext(ctx, `
+			INSERT INTO berth_landing_grant_slices (operation_id, slice_id, grant_id, node_id, granted_bytes, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (operation_id) DO NOTHING
+			RETURNING slice_id`,
+			operationID, sliceID, grantID, nodeID, slice, sliceExp).Scan(&insertedSliceID)
+		if errors.Is(insErr, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			var existingSliceID string
+			var existingGrantID, existingNodeID, existingBytes int64
+			if qErr := s.db.QueryRowContext(ctx, `
+				SELECT slice_id, grant_id, node_id, granted_bytes
+				FROM berth_landing_grant_slices
+				WHERE operation_id = $1`, operationID).Scan(&existingSliceID, &existingGrantID, &existingNodeID, &existingBytes); qErr != nil {
+				return nil, qErr
+			}
+			if existingGrantID != grantID || existingNodeID != nodeID {
+				return nil, ErrLandingGrantForbidden
+			}
+			res := &GrantSliceReservation{
+				SliceID:             existingSliceID,
+				GrantID:             existingGrantID,
+				NodeID:              existingNodeID,
+				GrantedBytes:        existingBytes,
+				GrantRemainingBytes: -1,
+				NodeRemainingBytes:  -1,
+			}
+			if gExp.Valid {
+				t := gExp.Time
+				res.ExpiresAt = &t
+			}
+			return res, nil
+		}
+		if insErr != nil {
+			return nil, insErr
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE berth_landing_node_grants
 		SET reserved_bytes = reserved_bytes + $2, updated_at = NOW()
@@ -1180,20 +1237,6 @@ func (s *sqlLandingGrantStore) ReserveGrantByteSliceWithOp(
 		SET reserved_bytes_month = reserved_bytes_month + $2, updated_at = NOW()
 		WHERE id = $1`, nodeID, slice); err != nil {
 		return nil, err
-	}
-	sliceID := uuid.NewString()
-	sliceExp := now.Add(30 * time.Minute)
-	if gExp.Valid && gExp.Time.Before(sliceExp) {
-		sliceExp = gExp.Time
-	}
-	if operationID != "" {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO berth_landing_grant_slices (operation_id, slice_id, grant_id, node_id, granted_bytes, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (operation_id) DO NOTHING`,
-			operationID, sliceID, grantID, nodeID, slice, sliceExp); err != nil {
-			return nil, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

@@ -1946,6 +1946,7 @@ impl EdgeServer {
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
         let me = Arc::clone(&self);
         tokio::spawn(async move {
+            let mut admitted = admitted;
             let mut permit_guard = account_permit;
             let mut permit_lost_rx = permit_guard.as_ref().map(|p| p.lost_receiver());
             let mut body_opt = Some(up_resp.into_body());
@@ -2034,11 +2035,12 @@ impl EdgeServer {
                                     let n = (allowed as usize).min(out_chunk.len());
                                     let exhausted = n < out_chunk.len();
                                     if exhausted {
-                                        // Exhaustion is already known: drop upstream body & release renewable
-                                        // permit BEFORE sending the final funded prefix so a backpressured
-                                        // client can NEVER retain provider or account capacity!
+                                        // Exhaustion is already known: drop upstream body, release renewable
+                                        // permit, AND release grant concurrency slot BEFORE waiting to enqueue
+                                        // the final funded prefix so a backpressured client NEVER retains capacity!
                                         drop(body_opt.take());
                                         drop(permit_guard.take());
+                                        admitted.release_grant_slot();
                                     }
                                     if n > 0 {
                                         // Preserve already-funded delivery under healthy backpressure (no
@@ -2094,9 +2096,11 @@ impl EdgeServer {
                         }
                     }
                     Some(Err(_)) | None => {
-                        // Upstream finished: drop upstream body & release account permit BEFORE flushing final tail!
+                        // Upstream finished: drop upstream body, release account permit, AND
+                        // release grant concurrency slot BEFORE flushing final Agy EOF tail!
                         drop(body_opt.take());
                         drop(permit_guard.take());
+                        admitted.release_grant_slot();
                         if let Some(ref mut unwrapper) = agy_unwrapper {
                             let tail = unwrapper.finish();
                             if !tail.is_empty() {

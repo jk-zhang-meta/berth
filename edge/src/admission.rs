@@ -590,12 +590,20 @@ impl AdmittedStream {
     }
 
     pub async fn pre_debit_up_to(&self, want_bytes: i64) -> Result<i64, AdmissionError> {
-        Ok(self.pre_debit_up_to_tracked(want_bytes).await?.0)
+        Ok(self.pre_debit_up_to_inner(want_bytes, false).await?.0)
     }
 
     pub async fn pre_debit_up_to_tracked(
         &self,
         want_bytes: i64,
+    ) -> Result<(i64, String), AdmissionError> {
+        self.pre_debit_up_to_inner(want_bytes, true).await
+    }
+
+    async fn pre_debit_up_to_inner(
+        &self,
+        want_bytes: i64,
+        track_active: bool,
     ) -> Result<(i64, String), AdmissionError> {
         if self.gate.wal.is_none() || self.claims.grant_id <= 0 || want_bytes <= 0 {
             return Ok((want_bytes, String::new()));
@@ -610,7 +618,14 @@ impl AdmittedStream {
                 .ensure_slice_capacity(self.claims.grant_id, want_bytes)
                 .await;
         }
-        match wal.pre_debit_up_to(self.claims.grant_id, want_bytes, now_unix()) {
+        let debit_fn = |now| {
+            if track_active {
+                wal.pre_debit_up_to_tracked(self.claims.grant_id, want_bytes, now)
+            } else {
+                wal.pre_debit_up_to(self.claims.grant_id, want_bytes, now)
+            }
+        };
+        match debit_fn(now_unix()) {
             Ok((admitted, debit_id)) => Ok((admitted, debit_id)),
             Err(WalError::GrantSliceExhausted { .. }) => {
                 if self
@@ -619,8 +634,7 @@ impl AdmittedStream {
                     .await
                     .is_ok()
                 {
-                    let (admitted, debit_id) =
-                        wal.pre_debit_up_to(self.claims.grant_id, want_bytes, now_unix())?;
+                    let (admitted, debit_id) = debit_fn(now_unix())?;
                     return Ok((admitted, debit_id));
                 }
                 Err(AdmissionError::Wal(WalError::GrantSliceExhausted {
@@ -645,6 +659,24 @@ impl AdmittedStream {
         if let Some(wal) = &self.gate.wal {
             wal.mark_debit_settled(debit_id);
         }
+    }
+
+    /// Releases the per-grant concurrency slot immediately once upstream execution has ended
+    /// (while keeping `cancel_rx` active until `Drop` so revocation can still abort a backpressured
+    /// final funded-prefix flush and confirmed-unsent WAL refunds still work).
+    pub fn release_grant_slot(&mut self) {
+        if !self.counted_inflight || self.claims.grant_id <= 0 {
+            return;
+        }
+        let mut st = self.gate.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = st.grant_inflight.get_mut(&self.claims.grant_id) {
+            if *cur <= 1 {
+                st.grant_inflight.remove(&self.claims.grant_id);
+            } else {
+                *cur -= 1;
+            }
+        }
+        self.counted_inflight = false;
     }
 }
 

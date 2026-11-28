@@ -534,6 +534,15 @@ func (s *EdgeServer) startAccountPermit(
 	claims *edgeproto.SessionLeaseClaims,
 	opID string,
 ) (context.Context, func(), error) {
+	return s.startAccountPermitWithOnLost(parentCtx, claims, opID, nil)
+}
+
+func (s *EdgeServer) startAccountPermitWithOnLost(
+	parentCtx context.Context,
+	claims *edgeproto.SessionLeaseClaims,
+	opID string,
+	onLost func(),
+) (context.Context, func(), error) {
 	if s.central == nil || claims == nil || claims.AccountID <= 0 || claims.LeaseID == "" {
 		return parentCtx, func() {}, nil
 	}
@@ -557,6 +566,12 @@ func (s *EdgeServer) startAccountPermit(
 	var released atomic.Bool
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
+	notifyLost := func(cause error) {
+		cancelPermit(cause)
+		if onLost != nil {
+			onLost()
+		}
+	}
 
 	go func() {
 		deadline := rpcStart.Add(safeTTL)
@@ -572,14 +587,14 @@ func (s *EdgeServer) startAccountPermit(
 				return
 			case <-timer.C:
 				if !released.Load() {
-					cancelPermit(errors.New("edge: account permit TTL deadline reached"))
+					notifyLost(errors.New("edge: account permit TTL deadline reached"))
 				}
 				return
 			case <-ticker.C:
 				rem := time.Until(deadline)
 				if rem <= 0 {
 					if !released.Load() {
-						cancelPermit(errors.New("edge: account permit TTL deadline reached"))
+						notifyLost(errors.New("edge: account permit TTL deadline reached"))
 					}
 					return
 				}
@@ -600,7 +615,7 @@ func (s *EdgeServer) startAccountPermit(
 					}
 					timer.Reset(max(time.Until(deadline), time.Millisecond))
 				} else if rErr == nil && !owned {
-					cancelPermit(errors.New("edge: account permit ownership lost"))
+					notifyLost(errors.New("edge: account permit ownership lost"))
 					return
 				}
 			}
@@ -1609,11 +1624,27 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 	startTime := time.Now()
 	leaseToken := extractBearerLease(r)
 	rc := http.NewResponseController(w)
+	var rcMu sync.Mutex
+	rcDisarmed := false
+	interruptIO := func() {
+		rcMu.Lock()
+		if !rcDisarmed {
+			now := time.Now()
+			_ = rc.SetReadDeadline(now)
+			_ = rc.SetWriteDeadline(now)
+		}
+		rcMu.Unlock()
+	}
+	defer func() {
+		rcMu.Lock()
+		rcDisarmed = true
+		rcMu.Unlock()
+	}()
 
 	// SINGLE FENCED ADMISSION GATE (Codex Blocker #1.1 & #1.2).
-	// Set immediate write deadline on revocation so any blocked downstream write unblocks promptly.
+	// Set immediate read+write deadlines on revocation so blocked r.Body.Read or w.Write unblocks promptly!
 	admitted, err := s.gate.Admit(r.Context(), leaseToken, s.cfg.NodeID, func(_ error) {
-		_ = rc.SetWriteDeadline(time.Now())
+		interruptIO()
 	})
 	if err != nil {
 		writeAdmissionError(w, err)
@@ -1669,7 +1700,7 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 	}
 
 	opID := fmt.Sprintf("go-http-%d-%d", s.cfg.NodeID, time.Now().UnixNano())
-	permitCtx, releasePermit, pErr := s.startAccountPermit(admitted.Context(), claims, opID)
+	permitCtx, releasePermit, pErr := s.startAccountPermitWithOnLost(admitted.Context(), claims, opID, interruptIO)
 	if pErr != nil {
 		statusCode := http.StatusServiceUnavailable
 		if errors.Is(pErr, ErrAccountPermitSaturated) {
@@ -1762,6 +1793,8 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 				}
 				if int64(written) < allowed {
 					admitted.RefundConfirmedUnsent(debitID, allowed-int64(written))
+				} else {
+					admitted.MarkDebitSettled(debitID)
 				}
 				if werr != nil {
 					break
@@ -1769,6 +1802,8 @@ func (s *EdgeServer) handleLandingExecute(w http.ResponseWriter, r *http.Request
 				if flusher != nil {
 					flusher.Flush()
 				}
+			} else if debitID != "" {
+				admitted.MarkDebitSettled(debitID)
 			}
 			if exhausted {
 				// Exact byte-cap cutoff reached — fail closed immediately!
@@ -1955,6 +1990,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 
 	inboundDone := make(chan struct{})
 	outboundDone := make(chan struct{})
+	var ordinaryClose atomic.Bool
 
 	// Inbound H2 bridge -> Upstream WS (pre-debiting ingress frames!).
 	// NEVER touches http.ResponseWriter directly — outbound goroutine is the SOLE writer owner!
@@ -1981,6 +2017,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 				bytesMu.Unlock()
 			}
 			if (op & 0x0F) == edgeproto.WSOpClose {
+				ordinaryClose.Store(true)
 				releasePermit()
 				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				_ = WriteRFC6455Frame(conn, op, payload, true)
@@ -2000,7 +2037,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 			op, payload, rerr := ReadRFC6455Frame(br, edgeproto.DefaultMaxWSFrameBytes)
 			if rerr != nil {
 				reason := getAbortReason()
-				if reason == "" && permitCtx.Err() != nil {
+				if reason == "" && permitCtx.Err() != nil && !ordinaryClose.Load() {
 					reason = "stream_revoked"
 				}
 				if reason != "" {
@@ -2024,6 +2061,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 				bytesMu.Unlock()
 			}
 			if (op & 0x0F) == edgeproto.WSOpClose {
+				ordinaryClose.Store(true)
 				releasePermit()
 				admitted.Release()
 				_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -2047,6 +2085,9 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		_ = conn.Close()
 		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	case <-inboundDone:
+		if getAbortReason() == "" && permitCtx.Err() == nil {
+			ordinaryClose.Store(true)
+		}
 		releasePermit()
 		admitted.Release()
 		_ = conn.Close()

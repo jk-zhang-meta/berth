@@ -508,7 +508,7 @@ async fn delete_session(
         .tombstone_session(principal.user_id, vault_id.trim(), q.expected_change_seq)
         .await
     {
-        Ok((quota, orphan_sha, change_seq)) => {
+        Ok((quota, orphan_sha, change_seq, deleted_sha)) => {
             if let Some(sha) = orphan_sha {
                 state.blobs.remove_blob(principal.user_id, &sha).await;
             }
@@ -516,6 +516,7 @@ async fn delete_session(
                 "deleted": true,
                 "quota": quota,
                 "change_seq": change_seq,
+                "sha256": deleted_sha,
             }))
         }
         Err(e) => db_err_response(e),

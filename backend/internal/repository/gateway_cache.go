@@ -446,9 +446,10 @@ func (c *gatewayCache) SaveLiveCall(ctx context.Context, record *service.LiveCal
 		return fmt.Errorf("invalid live call record")
 	}
 	values := map[string]any{
-		"call_id":          record.CallID,
-		"account_id":       record.AccountID,
-		"api_key_id":       record.APIKeyID,
+		"call_id":           record.CallID,
+		"account_id":        record.AccountID,
+		"parent_account_id": record.ParentAccountID,
+		"api_key_id":        record.APIKeyID,
 		"user_id":          record.UserID,
 		"group_id":         record.GroupID,
 		"subscription_id":  record.SubscriptionID,
@@ -489,6 +490,7 @@ func (c *gatewayCache) GetLiveCall(ctx context.Context, callHash string) (*servi
 		CallID:                values["call_id"],
 		CallHash:              callHash,
 		AccountID:             parseInt("account_id"),
+		ParentAccountID:       parseInt("parent_account_id"),
 		APIKeyID:              parseInt("api_key_id"),
 		UserID:                parseInt("user_id"),
 		GroupID:               parseInt("group_id"),

@@ -58,22 +58,36 @@ func (w *rpmWindow) allow(limit int, now time.Time) bool {
 }
 
 type activeStreamEntry struct {
-	id        uint64
-	claims    *edgeproto.SessionLeaseClaims
-	cancel    context.CancelCauseFunc
-	onRevoke  func(reason error)
+	id         uint64
+	claims     *edgeproto.SessionLeaseClaims
+	cancel     context.CancelCauseFunc
+	cbMu       sync.Mutex
+	disarmed   bool
+	onRevoke   func(reason error)
 	revokeOnce sync.Once
 }
 
 func (e *activeStreamEntry) terminate(reason error) {
 	e.revokeOnce.Do(func() {
-		if e.onRevoke != nil {
-			e.onRevoke(reason)
-		}
 		if e.cancel != nil {
 			e.cancel(reason)
 		}
+		e.cbMu.Lock()
+		if !e.disarmed && e.onRevoke != nil {
+			e.onRevoke(reason)
+		}
+		e.cbMu.Unlock()
 	})
+}
+
+// disarm prevents any future revocation sweep from invoking onRevoke AND synchronously
+// joins any in-flight onRevoke call before Release returns (so captured ResponseControllers
+// can NEVER be touched after the HTTP handler exits!).
+func (e *activeStreamEntry) disarm() {
+	e.cbMu.Lock()
+	e.disarmed = true
+	e.onRevoke = nil
+	e.cbMu.Unlock()
 }
 
 // AdmissionGate is the SINGLE fenced admission authority shared across HTTP, SSE,
@@ -97,11 +111,11 @@ type AdmissionGate struct {
 	snapRefreshMu     sync.Mutex
 	grantLimits       map[int64]GrantLimits
 	grantPolicyLoaded bool
-	grantInflight     map[int64]int
-	grantRPM        map[int64]*rpmWindow
-	refillMuByGrant map[int64]*sync.Mutex
-	activeStreams   map[uint64]*activeStreamEntry
-	nextStreamID    atomic.Uint64
+	grantInflight    map[int64]int
+	grantRPM         map[int64]*rpmWindow
+	refillSemByGrant map[int64]chan struct{}
+	activeStreams    map[uint64]*activeStreamEntry
+	nextStreamID     atomic.Uint64
 }
 
 // NewAdmissionGate constructs a single fenced AdmissionGate.
@@ -120,17 +134,17 @@ func NewAdmissionGate(
 		lowWatermark = min(DefaultGrantLowWatermark, sliceBytes/4)
 	}
 	return &AdmissionGate{
-		centralPubKey:   centralPubKey,
-		wal:             wal,
-		refiller:        refiller,
-		sliceBytes:      sliceBytes,
-		lowWatermark:    lowWatermark,
-		nowFn:           time.Now,
-		grantLimits:     make(map[int64]GrantLimits),
-		grantInflight:   make(map[int64]int),
-		grantRPM:        make(map[int64]*rpmWindow),
-		refillMuByGrant: make(map[int64]*sync.Mutex),
-		activeStreams:   make(map[uint64]*activeStreamEntry),
+		centralPubKey:    centralPubKey,
+		wal:              wal,
+		refiller:         refiller,
+		sliceBytes:       sliceBytes,
+		lowWatermark:     lowWatermark,
+		nowFn:            time.Now,
+		grantLimits:      make(map[int64]GrantLimits),
+		grantInflight:    make(map[int64]int),
+		grantRPM:         make(map[int64]*rpmWindow),
+		refillSemByGrant: make(map[int64]chan struct{}),
+		activeStreams:    make(map[uint64]*activeStreamEntry),
 	}
 }
 
@@ -257,46 +271,54 @@ func (g *AdmissionGate) ActiveStreamCount() int {
 	return len(g.activeStreams)
 }
 
-func (g *AdmissionGate) getGrantRefillLock(grantID int64) *sync.Mutex {
+func (g *AdmissionGate) getGrantRefillSem(grantID int64) chan struct{} {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	m, ok := g.refillMuByGrant[grantID]
+	sem, ok := g.refillSemByGrant[grantID]
 	if !ok {
-		m = &sync.Mutex{}
-		g.refillMuByGrant[grantID] = m
+		sem = make(chan struct{}, 1)
+		g.refillSemByGrant[grantID] = sem
 	}
-	return m
+	return sem
 }
 
 func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, minNeeded int64) error {
 	if g.wal == nil || grantID <= 0 {
 		return nil
 	}
-	if !g.wal.NeedsRefill(grantID, max(g.lowWatermark, minNeeded)) {
+	if !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
 		return nil
 	}
 	if g.refiller == nil {
 		return nil
 	}
-	refillMu := g.getGrantRefillLock(grantID)
-	refillMu.Lock()
+	refillSem := g.getGrantRefillSem(grantID)
+	select {
+	case refillSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-refillSem
+		return err
+	}
 
-	if !g.wal.NeedsRefill(grantID, max(g.lowWatermark, minNeeded)) {
-		refillMu.Unlock()
+	if !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
+		<-refillSem
 		return nil
 	}
 	opID, err := g.wal.GetOrCreatePendingRefillOp(grantID)
 	if err != nil {
-		refillMu.Unlock()
+		<-refillSem
 		return err
 	}
 	want := max(g.sliceBytes, minNeeded)
-	// Run the refill RPC + WAL write in a detached goroutine that OWNS refillMu until completion,
+	// Run the refill RPC + WAL write in a detached goroutine that OWNS refillSem until completion,
 	// decoupled from caller cancellation so Central's committed slice is ALWAYS persisted to WAL
 	// and concurrent refills remain strictly serialized per grant!
 	done := make(chan error, 1)
 	go func() {
-		defer refillMu.Unlock()
+		defer func() { <-refillSem }()
 		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		sliceID, granted, exp, rErr := g.refiller(rpcCtx, grantID, want, opID)
@@ -322,6 +344,7 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 type AdmittedStream struct {
 	gate                 *AdmissionGate
 	id                   uint64
+	entry                *activeStreamEntry
 	claims               *edgeproto.SessionLeaseClaims
 	countedGrantInflight bool
 	ctx                  context.Context
@@ -336,8 +359,8 @@ func (s *AdmittedStream) Context() context.Context { return s.ctx }
 func (s *AdmittedStream) Claims() *edgeproto.SessionLeaseClaims { return s.claims }
 
 // PreDebit durably pre-debits exactly chunkBytes BEFORE forwarding in either direction.
-// Transparently requests the next disjoint slice from Berth Central if below watermark,
-// failing closed with edgeproto.ErrGrantSliceExhausted if quota is exhausted.
+// Uses PreDebitSettled because callers do not refund these debits, preventing unbounded
+// activeDebits map growth under sustained traffic.
 func (s *AdmittedStream) PreDebit(ctx context.Context, chunkBytes int64) (string, error) {
 	if s.gate.wal == nil || s.claims.GrantID <= 0 || chunkBytes <= 0 {
 		return "", nil
@@ -346,9 +369,9 @@ func (s *AdmittedStream) PreDebit(ctx context.Context, chunkBytes int64) (string
 		return "", context.Cause(s.ctx)
 	}
 	now := s.gate.nowFn()
-	if debitID, err := s.gate.wal.PreDebit(s.claims.GrantID, chunkBytes, now); err == nil {
+	if debitID, err := s.gate.wal.PreDebitSettled(s.claims.GrantID, chunkBytes, now); err == nil {
 		// Proactively trigger refill if below low watermark (best-effort).
-		if s.gate.wal.NeedsRefill(s.claims.GrantID, s.gate.lowWatermark) {
+		if s.gate.wal.NeedsRefillAt(s.claims.GrantID, s.gate.lowWatermark, now) {
 			_ = s.gate.ensureSliceCapacity(ctx, s.claims.GrantID, chunkBytes)
 		}
 		return debitID, nil
@@ -360,11 +383,12 @@ func (s *AdmittedStream) PreDebit(ctx context.Context, chunkBytes int64) (string
 	if err := s.gate.ensureSliceCapacity(ctx, s.claims.GrantID, chunkBytes); err != nil {
 		return "", edgeproto.ErrGrantSliceExhausted
 	}
-	return s.gate.wal.PreDebit(s.claims.GrantID, chunkBytes, s.gate.nowFn())
+	return s.gate.wal.PreDebitSettled(s.claims.GrantID, chunkBytes, s.gate.nowFn())
 }
 
 // PreDebitUpTo durably pre-debits min(wantBytes, remaining) so streaming stops at
-// the exact last admitted byte without overspending.
+// the exact last admitted byte without overspending. Callers MUST call MarkDebitSettled
+// or RefundConfirmedUnsent for every non-empty returned debitID.
 func (s *AdmittedStream) PreDebitUpTo(ctx context.Context, wantBytes int64) (int64, string, error) {
 	if s.gate.wal == nil || s.claims.GrantID <= 0 || wantBytes <= 0 {
 		return wantBytes, "", nil
@@ -372,7 +396,7 @@ func (s *AdmittedStream) PreDebitUpTo(ctx context.Context, wantBytes int64) (int
 	if err := s.ctx.Err(); err != nil {
 		return 0, "", context.Cause(s.ctx)
 	}
-	if s.gate.wal.NeedsRefill(s.claims.GrantID, s.gate.lowWatermark) {
+	if s.gate.wal.NeedsRefillAt(s.claims.GrantID, s.gate.lowWatermark, s.gate.nowFn()) {
 		_ = s.gate.ensureSliceCapacity(ctx, s.claims.GrantID, wantBytes)
 	}
 	admitted, debitID, err := s.gate.wal.PreDebitUpTo(s.claims.GrantID, wantBytes, s.gate.nowFn())
@@ -392,9 +416,21 @@ func (s *AdmittedStream) RefundConfirmedUnsent(debitID string, unusedBytes int64
 	_ = s.gate.wal.RefundConfirmedUnsent(debitID, s.claims.GrantID, unusedBytes)
 }
 
-// Release unregisters the stream and releases per-grant concurrency capacity.
+// MarkDebitSettled clears an active in-process debit entry once its bytes have been written.
+func (s *AdmittedStream) MarkDebitSettled(debitID string) {
+	if s.gate.wal == nil || debitID == "" {
+		return
+	}
+	s.gate.wal.MarkDebitSettled(debitID)
+}
+
+// Release disarms any revocation callback (joining any in-flight invocation), unregisters
+// the stream, and releases per-grant concurrency capacity.
 func (s *AdmittedStream) Release() {
 	s.releaseOnce.Do(func() {
+		if s.entry != nil {
+			s.entry.disarm()
+		}
 		s.cancel(nil)
 		s.gate.mu.Lock()
 		delete(s.gate.activeStreams, s.id)
@@ -493,17 +529,19 @@ func (g *AdmissionGate) Admit(
 
 	streamCtx, cancel := context.WithCancelCause(parentCtx)
 	streamID := g.nextStreamID.Add(1)
-	g.activeStreams[streamID] = &activeStreamEntry{
+	entry := &activeStreamEntry{
 		id:       streamID,
 		claims:   claims,
 		cancel:   cancel,
 		onRevoke: onRevoke,
 	}
+	g.activeStreams[streamID] = entry
 	g.mu.Unlock()
 
 	stream := &AdmittedStream{
 		gate:                 g,
 		id:                   streamID,
+		entry:                entry,
 		claims:               claims,
 		countedGrantInflight: countedGrantInflight,
 		ctx:                  streamCtx,
@@ -515,13 +553,13 @@ func (g *AdmissionGate) Admit(
 	// before admitting the request. Hybrid ingress_relay+landing nodes skip local WAL debiting
 	// when forwarding an ingress stream to a remote landing node.
 	if isLandingHop && g.wal != nil && claims.GrantID > 0 {
-		if g.wal.Remaining(claims.GrantID) <= 0 {
+		if g.wal.RemainingAt(claims.GrantID, g.nowFn()) <= 0 {
 			if err := g.ensureSliceCapacity(streamCtx, claims.GrantID, 1); err != nil {
 				stream.Release()
 				return nil, edgeproto.ErrGrantSliceExhausted
 			}
 		}
-		if g.wal.Remaining(claims.GrantID) <= 0 {
+		if g.wal.RemainingAt(claims.GrantID, g.nowFn()) <= 0 {
 			stream.Release()
 			return nil, edgeproto.ErrGrantSliceExhausted
 		}

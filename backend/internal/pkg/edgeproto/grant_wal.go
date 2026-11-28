@@ -2,11 +2,13 @@ package edgeproto
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -107,24 +109,73 @@ func (w *GrantWAL) replay() error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var validOffset int64
+	needsTruncate := false
+	for {
+		chunk, rErr := reader.ReadBytes('\n')
+		if len(chunk) > 0 {
+			endsWithNL := chunk[len(chunk)-1] == '\n'
+			trimmed := bytes.TrimSpace(chunk)
+			if len(trimmed) == 0 {
+				if endsWithNL {
+					validOffset += int64(len(chunk))
+				} else {
+					needsTruncate = true
+					break
+				}
+			} else {
+				var rec grantWALRecord
+				if uErr := json.Unmarshal(trimmed, &rec); uErr != nil {
+					if !endsWithNL {
+						// Torn trailing record without newline at EOF: truncate to last
+						// verified newline boundary so future O_APPEND writes never
+						// concatenate onto malformed JSON!
+						needsTruncate = true
+						break
+					}
+					// Ignore malformed historical line if followed by newline.
+					validOffset += int64(len(chunk))
+				} else if !endsWithNL {
+					// Valid JSON missing trailing newline at EOF: truncate before O_APPEND
+					// so the next fsynced record starts cleanly on its own line.
+					needsTruncate = true
+					break
+				} else {
+					w.applyRecordLocked(rec, true)
+					w.recordCount++
+					validOffset += int64(len(chunk))
+				}
+			}
 		}
-		var rec grantWALRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// Ignore truncated trailing line from mid-write crash.
-			continue
+		if errors.Is(rErr, io.EOF) {
+			break
 		}
-		w.applyRecordLocked(rec, true)
-		w.recordCount++
+		if rErr != nil {
+			_ = f.Close()
+			return rErr
+		}
 	}
-	return scanner.Err()
+	_ = f.Close()
+	if needsTruncate {
+		wf, oErr := os.OpenFile(w.path, os.O_WRONLY, 0o600)
+		if oErr != nil {
+			return oErr
+		}
+		tErr := wf.Truncate(validOffset)
+		sErr := wf.Sync()
+		cErr := wf.Close()
+		if tErr != nil {
+			return tErr
+		}
+		if sErr != nil {
+			return sErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+	}
+	return nil
 }
 
 func (w *GrantWAL) getOrCreateLocked(grantID int64) *grantState {
@@ -285,9 +336,20 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 	return nil
 }
 
-// PreDebit durably commits chunkBytes BEFORE forwarding bytes in either direction.
-// Fails closed with ErrGrantSliceExhausted if fewer than chunkBytes remain.
+// PreDebit durably commits chunkBytes BEFORE forwarding bytes in either direction,
+// tracking the debit in activeDebits so the caller can refund confirmed-unsent tail bytes
+// or call MarkDebitSettled once sent.
 func (w *GrantWAL) PreDebit(grantID int64, chunkBytes int64, now time.Time) (string, error) {
+	return w.preDebitInternal(grantID, chunkBytes, now, true)
+}
+
+// PreDebitSettled durably commits chunkBytes for callers that never refund that debit
+// (e.g. HTTP ingress, WS frames, raw tunnel), avoiding unbounded activeDebits growth.
+func (w *GrantWAL) PreDebitSettled(grantID int64, chunkBytes int64, now time.Time) (string, error) {
+	return w.preDebitInternal(grantID, chunkBytes, now, false)
+}
+
+func (w *GrantWAL) preDebitInternal(grantID int64, chunkBytes int64, now time.Time, trackActive bool) (string, error) {
 	if grantID <= 0 || chunkBytes <= 0 {
 		return "", ErrGrantInvalidAmount
 	}
@@ -315,7 +377,7 @@ func (w *GrantWAL) PreDebit(grantID int64, chunkBytes int64, now time.Time) (str
 	if err := w.appendDurableLocked(rec); err != nil {
 		return "", err
 	}
-	w.applyRecordLocked(rec, false)
+	w.applyRecordLocked(rec, !trackActive)
 	return debitID, nil
 }
 
@@ -418,12 +480,20 @@ func (w *GrantWAL) RevokeGrant(grantID int64) error {
 	return nil
 }
 
-// Remaining returns the currently available pre-debitable bytes for grantID.
+// Remaining returns the currently available pre-debitable bytes for grantID at wall clock now.
 func (w *GrantWAL) Remaining(grantID int64) int64 {
+	return w.RemainingAt(grantID, time.Now())
+}
+
+// RemainingAt returns the currently available pre-debitable bytes for grantID at now.
+func (w *GrantWAL) RemainingAt(grantID int64, now time.Time) int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	st, ok := w.grants[grantID]
 	if !ok || st.revoked {
+		return 0
+	}
+	if st.expiresAtUnix > 0 && now.Unix() >= st.expiresAtUnix {
 		return 0
 	}
 	return st.remaining
@@ -440,8 +510,15 @@ func (w *GrantWAL) TotalConsumed(grantID int64) int64 {
 	return st.consumed
 }
 
-// NeedsRefill reports whether grantID's remaining slice is at or below lowWatermark.
+// NeedsRefill reports whether grantID's remaining slice is at or below lowWatermark
+// or its cached slice expiry has elapsed at wall clock now.
 func (w *GrantWAL) NeedsRefill(grantID int64, lowWatermark int64) bool {
+	return w.NeedsRefillAt(grantID, lowWatermark, time.Now())
+}
+
+// NeedsRefillAt reports whether grantID's remaining slice is at or below lowWatermark
+// or its cached slice expiry has elapsed at now.
+func (w *GrantWAL) NeedsRefillAt(grantID int64, lowWatermark int64, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	st, ok := w.grants[grantID]
@@ -450,6 +527,9 @@ func (w *GrantWAL) NeedsRefill(grantID int64, lowWatermark int64) bool {
 	}
 	if st.revoked {
 		return false
+	}
+	if st.expiresAtUnix > 0 && now.Unix() >= st.expiresAtUnix {
+		return true
 	}
 	return st.remaining <= lowWatermark
 }

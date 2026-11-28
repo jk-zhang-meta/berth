@@ -288,7 +288,9 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, false);
+        // Ordinary pre_debit is never refunded by callers; do NOT populate active_debits
+        // so sustained traffic never causes unbounded map growth.
+        apply_grant_record(&mut inner, &rec, true);
         Ok(debit_id)
     }
 
@@ -297,6 +299,27 @@ impl GrantWal {
         grant_id: i64,
         want_bytes: i64,
         now_secs: i64,
+    ) -> Result<(i64, String), WalError> {
+        self.pre_debit_up_to_inner(grant_id, want_bytes, now_secs, false)
+    }
+
+    /// Tracked variant for callers that commit to calling either `mark_debit_settled` or
+    /// `refund_confirmed_unsent` for the returned `debit_id`.
+    pub fn pre_debit_up_to_tracked(
+        &self,
+        grant_id: i64,
+        want_bytes: i64,
+        now_secs: i64,
+    ) -> Result<(i64, String), WalError> {
+        self.pre_debit_up_to_inner(grant_id, want_bytes, now_secs, true)
+    }
+
+    fn pre_debit_up_to_inner(
+        &self,
+        grant_id: i64,
+        want_bytes: i64,
+        now_secs: i64,
+        track_active: bool,
     ) -> Result<(i64, String), WalError> {
         if grant_id <= 0 || want_bytes <= 0 {
             return Err(WalError::InvalidAmount);
@@ -331,7 +354,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, false);
+        apply_grant_record(&mut inner, &rec, !track_active);
         Ok((admit, debit_id))
     }
 
@@ -407,21 +430,33 @@ impl GrantWal {
 
     pub fn remaining(&self, grant_id: i64) -> i64 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
         inner
             .grants
             .get(&grant_id)
-            .filter(|st| !st.revoked)
+            .filter(|st| !st.revoked && (st.expires_at_unix == 0 || now < st.expires_at_unix))
             .map(|st| st.remaining)
             .unwrap_or(0)
     }
 
     pub fn needs_refill(&self, grant_id: i64, low_watermark: i64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
         match inner.grants.get(&grant_id) {
             None => true,
             Some(st) if st.revoked => false,
+            Some(st) if st.expires_at_unix > 0 && now >= st.expires_at_unix => true,
             Some(st) => st.remaining <= low_watermark,
         }
+    }
+
+    #[cfg(test)]
+    pub fn active_debits_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_debits
+            .len()
     }
 
     pub fn path(&self) -> &Path {
@@ -747,4 +782,40 @@ fn random_hex_12() -> String {
     let mut b = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut b);
     hex::encode(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_debits_bounded_for_untracked_and_settled_for_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = GrantWal::open(dir.path().join("grant.wal")).unwrap();
+        let now = now_unix();
+        wal.add_slice("slice-1", 42, 10_000, now + 3600).unwrap();
+
+        for _ in 0..25 {
+            wal.pre_debit(42, 100, now).unwrap();
+        }
+        assert_eq!(wal.active_debits_len(), 0, "untracked pre_debit must not grow active_debits");
+
+        let (n1, d1) = wal.pre_debit_up_to_tracked(42, 500, now).unwrap();
+        assert_eq!(n1, 500);
+        assert_eq!(wal.active_debits_len(), 1);
+        wal.mark_debit_settled(&d1);
+        assert_eq!(wal.active_debits_len(), 0);
+
+        let (n2, d2) = wal.pre_debit_up_to_tracked(42, 500, now).unwrap();
+        assert_eq!(n2, 500);
+        assert_eq!(wal.active_debits_len(), 1);
+        wal.refund_confirmed_unsent(&d2, 42, 200).unwrap();
+        assert_eq!(wal.active_debits_len(), 0);
+        assert_eq!(wal.remaining(42), 10_000 - 2500 - 500 - 300);
+
+        // Expired balance must return remaining=0 and needs_refill=true.
+        wal.add_slice("slice-exp", 99, 50_000, now - 10).unwrap();
+        assert_eq!(wal.remaining(99), 0);
+        assert!(wal.needs_refill(99, 100));
+    }
 }
