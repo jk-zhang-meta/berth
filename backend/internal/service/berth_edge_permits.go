@@ -1,0 +1,263 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
+)
+
+const (
+	// EdgeAccountPermitTTLSeconds matches repository liveLeaseTTLSeconds (60s) so
+	// crashed Landing nodes automatically release capacity while healthy streams refresh.
+	EdgeAccountPermitTTLSeconds = 60
+)
+
+var (
+	ErrEdgePermitUnavailable         = infraerrors.New(http.StatusServiceUnavailable, "EDGE_PERMIT_UNAVAILABLE", "Account concurrency permit authority is unavailable")
+	ErrEdgeAccountConcurrencyLimited = infraerrors.New(http.StatusTooManyRequests, "EDGE_ACCOUNT_CONCURRENCY_LIMITED", "Account concurrency limit reached")
+	ErrEdgePermitLost                = infraerrors.New(http.StatusConflict, "EDGE_PERMIT_LOST", "Account concurrency permit ownership lost")
+)
+
+// EdgeAccountPermitCache coordinates short-lived, renewable account-level concurrency
+// permits against the SAME Redis slot namespace used by the ordinary Central gateway.
+type EdgeAccountPermitCache interface {
+	AcquireEdgeAccountPermit(
+		ctx context.Context,
+		accountID int64,
+		maxConcurrency int,
+		parentAccountID int64,
+		parentMaxConcurrency int,
+		permitID string,
+		ttlSeconds int,
+	) (acquired bool, current int, err error)
+	RefreshEdgeAccountPermit(
+		ctx context.Context,
+		accountID int64,
+		parentAccountID int64,
+		permitID string,
+		ttlSeconds int,
+	) (owned bool, err error)
+	ReleaseEdgeAccountPermit(
+		ctx context.Context,
+		accountID int64,
+		parentAccountID int64,
+		permitID string,
+	) error
+}
+
+// EdgeAccountPermitResult describes the authoritative permit state returned to a Landing node.
+type EdgeAccountPermitResult struct {
+	Acquired           bool  `json:"acquired"`
+	AccountID          int64 `json:"account_id"`
+	ParentAccountID    int64 `json:"parent_account_id,omitempty"`
+	MaxConcurrency     int   `json:"max_concurrency"`
+	CurrentConcurrency int   `json:"current_concurrency"`
+	TTLSeconds         int   `json:"ttl_seconds"`
+	PolicyVersion      int64 `json:"policy_version"`
+}
+
+func formatEdgePermitMember(nodeID int64, operationID string) string {
+	return fmt.Sprintf("edge:%d:%s", nodeID, strings.TrimSpace(operationID))
+}
+
+func verifyEdgeLeaseAndBinding(
+	ctx context.Context,
+	leases *BerthEdgeLeaseService,
+	callingNodeID int64,
+	leaseID string,
+	accountID int64,
+	now time.Time,
+) error {
+	if leases == nil {
+		return ErrEdgePermitUnavailable
+	}
+	if callingNodeID <= 0 || strings.TrimSpace(leaseID) == "" || accountID <= 0 {
+		return ErrEdgeLeaseInvalid
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	lease, err := leases.GetLeaseRecord(ctx, leaseID)
+	if err != nil {
+		return err
+	}
+	if lease.RevokedAt != nil {
+		return ErrEdgeLeaseRevoked
+	}
+	if !now.Before(lease.ExpiresAt) {
+		return ErrEdgeLeaseForbidden
+	}
+	if lease.LandingNodeID != callingNodeID || lease.AccountID != accountID {
+		return fmt.Errorf("%w: node/account mismatch for lease %s", ErrEdgeCredentialForbidden, leaseID)
+	}
+	if leases.store != nil {
+		if authVerifier, ok := leases.store.(edgeLandingOAuthAuthVerifier); ok {
+			if aErr := authVerifier.VerifyAccountEdgeLandingAuthorization(ctx, accountID, callingNodeID); aErr != nil {
+				return fmt.Errorf("%w: %v", ErrEdgeCredentialForbidden, aErr)
+			}
+		}
+		if cageResolver, ok := leases.store.(edgeLeaseAccountCageResolver); ok {
+			_, dbEpoch, gateState, _, _, _, found, cErr := cageResolver.ResolveAccountCageState(ctx, accountID)
+			if cErr != nil {
+				return fmt.Errorf("%w: cage lookup failed: %v", ErrEdgePermitUnavailable, cErr)
+			}
+			if found {
+				if gateState == CageGateStateQuarantined || gateState == CageGateStateClosed {
+					return fmt.Errorf("%w: account cage is %s", ErrEdgeCredentialForbidden, gateState)
+				}
+				if lease.CageEpoch > 0 && dbEpoch > lease.CageEpoch {
+					return fmt.Errorf("%w: lease cage epoch %d is stale (current %d)", ErrEdgeCredentialForbidden, lease.CageEpoch, dbEpoch)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// AcquireEdgeAccountPermitForLease atomically reserves one account-level concurrency slot
+// against the authoritative Web account.Concurrency setting (and parent account if shadow).
+func AcquireEdgeAccountPermitForLease(
+	ctx context.Context,
+	leases *BerthEdgeLeaseService,
+	lookup EdgeAccountLookup,
+	permits EdgeAccountPermitCache,
+	callingNodeID int64,
+	leaseID string,
+	accountID int64,
+	operationID string,
+	now time.Time,
+) (*EdgeAccountPermitResult, error) {
+	if lookup == nil || permits == nil {
+		return nil, ErrEdgePermitUnavailable
+	}
+	opID := strings.TrimSpace(operationID)
+	if opID == "" || len(opID) > 128 {
+		return nil, ErrEdgeLeaseInvalid
+	}
+	if err := verifyEdgeLeaseAndBinding(ctx, leases, callingNodeID, leaseID, accountID, now); err != nil {
+		return nil, err
+	}
+
+	acc, err := lookup.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: account lookup failed: %v", ErrEdgePermitUnavailable, err)
+	}
+	if acc == nil || acc.Status != StatusActive {
+		return nil, fmt.Errorf("%w: account %d is not active", ErrEdgeCredentialForbidden, accountID)
+	}
+	if acc.Concurrency <= 0 {
+		return nil, fmt.Errorf("%w: account %d has non-positive concurrency %d", ErrEdgePermitUnavailable, acc.ID, acc.Concurrency)
+	}
+
+	var parentID int64
+	var parentConc int
+	policyVersion := acc.UpdatedAt.UnixNano()
+	if acc.ParentAccountID != nil && *acc.ParentAccountID > 0 && *acc.ParentAccountID != acc.ID {
+		parent, pErr := lookup.GetAccount(ctx, *acc.ParentAccountID)
+		if pErr != nil {
+			return nil, fmt.Errorf("%w: parent account %d lookup failed: %v", ErrEdgePermitUnavailable, *acc.ParentAccountID, pErr)
+		}
+		if parent == nil || parent.Status != StatusActive {
+			return nil, fmt.Errorf("%w: parent account %d is not active", ErrEdgeCredentialForbidden, *acc.ParentAccountID)
+		}
+		if parent.Concurrency <= 0 {
+			return nil, fmt.Errorf("%w: parent account %d has non-positive concurrency %d", ErrEdgePermitUnavailable, parent.ID, parent.Concurrency)
+		}
+		parentID = parent.ID
+		parentConc = parent.Concurrency
+		if pv := parent.UpdatedAt.UnixNano(); pv > policyVersion {
+			policyVersion = pv
+		}
+	}
+
+	member := formatEdgePermitMember(callingNodeID, opID)
+	acquired, current, err := permits.AcquireEdgeAccountPermit(
+		ctx,
+		acc.ID,
+		acc.Concurrency,
+		parentID,
+		parentConc,
+		member,
+		EdgeAccountPermitTTLSeconds,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrEdgePermitUnavailable, err)
+	}
+	return &EdgeAccountPermitResult{
+		Acquired:           acquired,
+		AccountID:          acc.ID,
+		ParentAccountID:    parentID,
+		MaxConcurrency:     acc.Concurrency,
+		CurrentConcurrency: current,
+		TTLSeconds:         EdgeAccountPermitTTLSeconds,
+		PolicyVersion:      policyVersion,
+	}, nil
+}
+
+// RefreshEdgeAccountPermitForLease renews an owned permit while validating that the
+// binding lease is still active and non-revoked. Never recreates an expired/lost permit.
+func RefreshEdgeAccountPermitForLease(
+	ctx context.Context,
+	leases *BerthEdgeLeaseService,
+	lookup EdgeAccountLookup,
+	permits EdgeAccountPermitCache,
+	callingNodeID int64,
+	leaseID string,
+	accountID int64,
+	operationID string,
+	now time.Time,
+) (bool, error) {
+	if lookup == nil || permits == nil {
+		return false, ErrEdgePermitUnavailable
+	}
+	opID := strings.TrimSpace(operationID)
+	if opID == "" || len(opID) > 128 {
+		return false, ErrEdgeLeaseInvalid
+	}
+	if err := verifyEdgeLeaseAndBinding(ctx, leases, callingNodeID, leaseID, accountID, now); err != nil {
+		return false, err
+	}
+
+	var parentID int64
+	if acc, err := lookup.GetAccount(ctx, accountID); err == nil && acc != nil && acc.ParentAccountID != nil && *acc.ParentAccountID > 0 && *acc.ParentAccountID != acc.ID {
+		parentID = *acc.ParentAccountID
+	}
+
+	member := formatEdgePermitMember(callingNodeID, opID)
+	owned, err := permits.RefreshEdgeAccountPermit(ctx, accountID, parentID, member, EdgeAccountPermitTTLSeconds)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrEdgePermitUnavailable, err)
+	}
+	return owned, nil
+}
+
+// ReleaseEdgeAccountPermitForNode idempotently releases a node-owned permit even if
+// the underlying lease has already expired or been revoked.
+func ReleaseEdgeAccountPermitForNode(
+	ctx context.Context,
+	lookup EdgeAccountLookup,
+	permits EdgeAccountPermitCache,
+	callingNodeID int64,
+	accountID int64,
+	parentAccountID int64,
+	operationID string,
+) error {
+	if permits == nil {
+		return nil
+	}
+	opID := strings.TrimSpace(operationID)
+	if callingNodeID <= 0 || accountID <= 0 || opID == "" || len(opID) > 128 {
+		return ErrEdgeLeaseInvalid
+	}
+	if parentAccountID <= 0 && lookup != nil {
+		if acc, err := lookup.GetAccount(ctx, accountID); err == nil && acc != nil && acc.ParentAccountID != nil && *acc.ParentAccountID > 0 && *acc.ParentAccountID != acc.ID {
+			parentAccountID = *acc.ParentAccountID
+		}
+	}
+	member := formatEdgePermitMember(callingNodeID, opID)
+	return permits.ReleaseEdgeAccountPermit(ctx, accountID, parentAccountID, member)
+}

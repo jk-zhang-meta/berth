@@ -65,7 +65,9 @@ pub type SliceRefiller = Arc<
 >;
 
 pub type SnapshotRefresher = Arc<
-    dyn Fn() -> BoxFuture<'static, anyhow::Result<RevocationSnapshot>> + Send + Sync,
+    dyn Fn() -> BoxFuture<'static, anyhow::Result<(RevocationSnapshot, Option<HashMap<i64, GrantLimits>>)>>
+        + Send
+        + Sync,
 >;
 
 struct RpmWindow {
@@ -101,6 +103,7 @@ struct ActiveStreamEntry {
 struct GateState {
     snapshot: Option<RevocationSnapshot>,
     grant_limits: HashMap<i64, GrantLimits>,
+    grant_policy_loaded: bool,
     grant_inflight: HashMap<i64, usize>,
     grant_rpm: HashMap<i64, RpmWindow>,
     active_streams: HashMap<u64, ActiveStreamEntry>,
@@ -149,6 +152,7 @@ impl AdmissionGate {
             state: RwLock::new(GateState {
                 snapshot: None,
                 grant_limits: HashMap::new(),
+                grant_policy_loaded: false,
                 grant_inflight: HashMap::new(),
                 grant_rpm: HashMap::new(),
                 active_streams: HashMap::new(),
@@ -166,18 +170,58 @@ impl AdmissionGate {
     }
 
     pub fn set_grant_limits(&self, grant_id: i64, limits: GrantLimits) {
-        self.state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .grant_limits
-            .insert(grant_id, limits);
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.grant_limits.insert(grant_id, limits);
+        st.grant_policy_loaded = true;
     }
 
     pub fn replace_grant_limits(&self, limits: HashMap<i64, GrantLimits>) {
-        self.state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .grant_limits = limits;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.grant_limits = limits;
+        st.grant_policy_loaded = true;
+    }
+
+    pub fn update_snapshot_and_grant_limits(
+        &self,
+        snap: RevocationSnapshot,
+        limits: Option<HashMap<i64, GrantLimits>>,
+    ) -> Result<(), AdmissionError> {
+        let now = now_unix();
+        let pub_key = self
+            .central_pub_key
+            .as_ref()
+            .ok_or(ProtoError::RevocationSnapshotInvalid)?;
+        verify_revocation_snapshot(pub_key, &snap, now)?;
+
+        let mut to_terminate = Vec::new();
+        {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = &st.snapshot {
+                if snap.seq < cur.seq {
+                    return Err(AdmissionError::Proto(ProtoError::RevocationSnapshotBehind));
+                }
+            }
+            for entry in st.active_streams.values() {
+                if let Err(reason) = snap.is_authorized(&entry.claims, now) {
+                    to_terminate.push((entry.cancel_tx.clone(), reason.to_string()));
+                }
+            }
+            st.snapshot = Some(snap.clone());
+            if let Some(lim_map) = limits {
+                st.grant_limits = lim_map;
+                st.grant_policy_loaded = true;
+            }
+        }
+
+        if let Some(wal) = &self.wal {
+            for &gid in &snap.revoked_grant_ids {
+                let _ = wal.revoke_grant(gid);
+            }
+        }
+        for (tx, reason) in to_terminate {
+            let _ = tx.send(Some(reason));
+        }
+        Ok(())
     }
 
     pub fn active_stream_count(&self) -> usize {
@@ -324,15 +368,23 @@ impl AdmissionGate {
             });
         }
 
+        let has_refresher = self
+            .snap_refresher
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let is_landing = expected_landing_node_id > 0;
         let needs_refresh = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            match &st.snapshot {
+            let snap_needs = match &st.snapshot {
                 Some(snap) => matches!(
                     snap.is_authorized(&claims, now),
                     Err(ProtoError::RevocationSnapshotBehind)
                 ),
                 None => true,
-            }
+            };
+            let policy_needs = is_landing && claims.grant_id > 0 && has_refresher && !st.grant_policy_loaded;
+            snap_needs || policy_needs
         };
 
         if needs_refresh {
@@ -345,13 +397,16 @@ impl AdmissionGate {
                 let _guard = self.snap_refresh_mu.lock().await;
                 let still_behind = {
                     let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-                    st.snapshot
+                    let snap_behind = st
+                        .snapshot
                         .as_ref()
-                        .is_none_or(|s| s.seq < claims.rev_seq || now_unix() >= s.valid_until)
+                        .is_none_or(|s| s.seq < claims.rev_seq || now_unix() >= s.valid_until);
+                    let policy_missing = is_landing && claims.grant_id > 0 && !st.grant_policy_loaded;
+                    snap_behind || policy_missing
                 };
                 if still_behind {
-                    if let Ok(fresh) = refresher().await {
-                        let _ = self.update_snapshot(fresh);
+                    if let Ok((fresh, limits)) = refresher().await {
+                        let _ = self.update_snapshot_and_grant_limits(fresh, limits);
                     }
                 }
             }
@@ -365,12 +420,14 @@ impl AdmissionGate {
         };
         auth_res?;
 
-        let is_landing = expected_landing_node_id > 0;
         if is_landing && self.wal.is_some() && claims.user_id > 0 && claims.grant_id <= 0 {
             return Err(AdmissionError::MissingLandingGrant);
         }
         let mut counted_inflight = false;
         if is_landing && claims.grant_id > 0 {
+            if has_refresher && !st.grant_policy_loaded {
+                return Err(AdmissionError::Proto(ProtoError::RevocationSnapshotMissing));
+            }
             let lim = st
                 .grant_limits
                 .get(&claims.grant_id)

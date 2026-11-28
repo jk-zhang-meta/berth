@@ -116,7 +116,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 			}
 			for {
 				op, payload, err := edge.ReadRFC6455Frame(rw, 1024*1024)
-				if err != nil || op == edgeproto.WSOpClose {
+				if err != nil || (op&0x0F) == edgeproto.WSOpClose {
 					return
 				}
 				if err := edge.WriteRFC6455Frame(conn, op, append([]byte("echo:"), payload...), false); err != nil {
@@ -519,7 +519,8 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	require.NoError(t, edge.WriteRFC6455Frame(wsConn, edgeproto.WSOpText, []byte("hello-ws-reverse"), true))
 	op, payload, err := edge.ReadRFC6455Frame(wsBR, 1024*1024)
 	require.NoError(t, err)
-	require.Equal(t, edgeproto.WSOpText, op)
+	require.Equal(t, byte(0x80|edgeproto.WSOpText), op)
+	require.Equal(t, edgeproto.WSOpText, op&0x0F)
 	require.Equal(t, "echo:hello-ws-reverse", string(payload))
 	require.NoError(t, edge.WriteRFC6455Close(wsConn, edge.WSCloseNormalClosure, "bye", true))
 	_ = wsConn.Close()
@@ -562,7 +563,8 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	_ = liveWSConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	wsOp, wsPayload, wsErr := edge.ReadRFC6455Frame(liveWSBR, 1024*1024)
 	if wsErr == nil {
-		require.Equal(t, edgeproto.WSOpClose, wsOp)
+		require.Equal(t, byte(0x80|edgeproto.WSOpClose), wsOp)
+		require.Equal(t, edgeproto.WSOpClose, wsOp&0x0F)
 		require.GreaterOrEqual(t, len(wsPayload), 2)
 		closeCode := binary.BigEndian.Uint16(wsPayload[:2])
 		require.Equal(t, edge.WSCloseCageRebind, closeCode)

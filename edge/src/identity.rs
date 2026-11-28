@@ -240,7 +240,7 @@ pub fn prepare_landing_ws_session(
     client_headers: &HeaderMap,
     claims: &SessionLeaseClaims,
     cred: Option<&UpstreamCredentialDto>,
-) -> (HeaderMap, Option<CodexWsContext>) {
+) -> Result<(HeaderMap, Option<CodexWsContext>), IdentityError> {
     let platform = cred
         .map(|c| c.platform.as_str())
         .filter(|s| !s.is_empty())
@@ -253,7 +253,7 @@ pub fn prepare_landing_ws_session(
     let cage = cred.and_then(|c| c.cage_identity.as_ref());
 
     if matches!(platform.as_str(), "openai" | "codex") && acc_type == "oauth" {
-        let prepared = prepare_openai_codex_oauth_http(
+        let mut h = prepare_openai_codex_oauth_http(
             Method::GET,
             "wss://chatgpt.com/backend-api/codex/responses",
             client_headers,
@@ -262,14 +262,11 @@ pub fn prepare_landing_ws_session(
             cred,
             cage,
             false,
-        );
-        let mut h = match prepared {
-            Ok(p) => p.headers,
-            Err(_) => HeaderMap::new(),
-        };
+        )?
+        .headers;
         // Preserve RFC 6455 subprotocol header if the client requested one.
-        if let Some(proto) = client_headers.get("sec-websocket-protocol") {
-            h.insert(
+        for proto in client_headers.get_all("sec-websocket-protocol") {
+            h.append(
                 HeaderName::from_static("sec-websocket-protocol"),
                 proto.clone(),
             );
@@ -289,7 +286,7 @@ pub fn prepare_landing_ws_session(
                     sandbox: codex_sandbox_for_os(&codex_os).to_string(),
                 }
             });
-        return (h, ws_ctx);
+        return Ok((h, ws_ctx));
     }
 
     let mut dst = HeaderMap::new();
@@ -312,7 +309,7 @@ pub fn prepare_landing_ws_session(
         apply_credential_headers(&mut dst, &c.headers);
     }
     set_accept_language(&mut dst, cage, claims);
-    (dst, None)
+    Ok((dst, None))
 }
 
 /// Builds strictly allowlisted, Cage-converged WebSocket upgrade headers for Landing execution.
@@ -321,7 +318,9 @@ pub fn prepare_landing_ws_headers(
     claims: &SessionLeaseClaims,
     cred: Option<&UpstreamCredentialDto>,
 ) -> HeaderMap {
-    prepare_landing_ws_session(client_headers, claims, cred).0
+    prepare_landing_ws_session(client_headers, claims, cred)
+        .map(|(h, _)| h)
+        .unwrap_or_default()
 }
 
 // ---------- Anthropic / Claude OAuth Convergence ----------
@@ -2066,6 +2065,8 @@ mod tests {
             headers: cred_hdrs,
             base_url: "https://api.anthropic.com".into(),
             expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
             cage_identity: Some(CageIdentityDto {
                 client_os: "MacOS".into(),
                 client_arch: "arm64".into(),
@@ -2199,6 +2200,8 @@ mod tests {
             headers: cred_hdrs,
             base_url: "https://chatgpt.com/backend-api/codex".into(),
             expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
             cage_identity: Some(CageIdentityDto {
                 client_os: "MacOS".into(),
                 client_arch: "arm64".into(),
@@ -2290,6 +2293,8 @@ mod tests {
             headers: cred_hdrs,
             base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
             expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
             cage_identity: Some(CageIdentityDto {
                 client_os: "Windows".into(),
                 client_arch: "x64".into(),
@@ -2531,6 +2536,8 @@ mod tests {
             headers: cred_hdrs.clone(),
             base_url: "https://chatgpt.com/backend-api/codex".into(),
             expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
             cage_identity: Some(cage.clone()),
         };
         let mut custom_linux_hdrs = HeaderMap::new();
@@ -2538,7 +2545,8 @@ mod tests {
         custom_linux_hdrs.insert("x-berth-exec-os-version", HeaderValue::from_static("NixOS 25.05"));
         custom_linux_hdrs.insert("x-berth-exec-arch", HeaderValue::from_static("arm64"));
         let (ws_hdrs, ws_ctx) =
-            prepare_landing_ws_session(&custom_linux_hdrs, &dummy_claims("openai"), Some(&codex_cred));
+            prepare_landing_ws_session(&custom_linux_hdrs, &dummy_claims("openai"), Some(&codex_cred))
+                .expect("prepare_landing_ws_session must succeed");
         let ws_ctx = ws_ctx.expect("codex oauth WS must return normalization context");
         assert_eq!(ws_ctx.sandbox, "linux-sandbox");
         assert_ne!(ws_ctx.install_id, base_codex_iid);
@@ -2674,6 +2682,8 @@ mod tests {
             headers: cred_hdrs.clone(),
             base_url: "https://api.anthropic.com".into(),
             expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
             cage_identity: None,
         };
         let prep_claude = prepare_landing_http_request(
@@ -2696,6 +2706,8 @@ mod tests {
             headers: cred_hdrs,
             base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
             expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
             cage_identity: Some(cage),
         };
         for bad_body in [b"{bad".as_slice(), b"[1,2,3]".as_slice(), b"\"scalar\"".as_slice(), b"".as_slice()] {

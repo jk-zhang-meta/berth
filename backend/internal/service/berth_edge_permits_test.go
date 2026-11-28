@@ -1,0 +1,202 @@
+package service
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
+)
+
+type memEdgePermitCache struct {
+	mu    sync.Mutex
+	slots map[int64]map[string]time.Time
+}
+
+func newMemEdgePermitCache() *memEdgePermitCache {
+	return &memEdgePermitCache{slots: make(map[int64]map[string]time.Time)}
+}
+
+func (m *memEdgePermitCache) AcquireEdgeAccountPermit(
+	_ context.Context,
+	accountID int64,
+	maxConcurrency int,
+	parentAccountID int64,
+	parentMaxConcurrency int,
+	permitID string,
+	_ int,
+) (bool, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.slots[accountID] == nil {
+		m.slots[accountID] = make(map[string]time.Time)
+	}
+	if _, exists := m.slots[accountID][permitID]; exists {
+		return true, len(m.slots[accountID]), nil
+	}
+	if len(m.slots[accountID]) >= maxConcurrency {
+		return false, len(m.slots[accountID]), nil
+	}
+	if parentAccountID > 0 && parentAccountID != accountID {
+		if m.slots[parentAccountID] == nil {
+			m.slots[parentAccountID] = make(map[string]time.Time)
+		}
+		if len(m.slots[parentAccountID]) >= parentMaxConcurrency {
+			return false, len(m.slots[accountID]), nil
+		}
+		m.slots[parentAccountID][permitID] = time.Now()
+	}
+	m.slots[accountID][permitID] = time.Now()
+	return true, len(m.slots[accountID]), nil
+}
+
+func (m *memEdgePermitCache) RefreshEdgeAccountPermit(
+	_ context.Context,
+	accountID int64,
+	parentAccountID int64,
+	permitID string,
+	_ int,
+) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.slots[accountID][permitID]; !ok {
+		return false, nil
+	}
+	if parentAccountID > 0 && parentAccountID != accountID {
+		if _, ok := m.slots[parentAccountID][permitID]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (m *memEdgePermitCache) ReleaseEdgeAccountPermit(
+	_ context.Context,
+	accountID int64,
+	parentAccountID int64,
+	permitID string,
+) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.slots[accountID], permitID)
+	if parentAccountID > 0 && parentAccountID != accountID {
+		delete(m.slots[parentAccountID], permitID)
+	}
+	return nil
+}
+
+type fakePermitAccountLookup struct {
+	mu       sync.Mutex
+	accounts map[int64]*Account
+}
+
+func (f *fakePermitAccountLookup) GetAccount(_ context.Context, id int64) (*Account, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	acc, ok := f.accounts[id]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	cp := *acc
+	return &cp, nil
+}
+
+func TestEdgeAccountPermitLifecycleAndLiveWebConcurrencyEdit(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	zoneStore := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	zList, err := zoneSvc.ListZones(ctx)
+	if err != nil || len(zList) == 0 {
+		t.Fatalf("list zones: %v", err)
+	}
+	var revSeq int64 = 1
+	grantStore := NewMemoryLandingGrantStore(zoneStore, &revSeq)
+	grantSvc := NewBerthLandingGrantServiceWithStore(grantStore)
+	leaseStore := NewMemoryEdgeLeaseStore(&revSeq)
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(leaseStore, zoneSvc, grantSvc, pub, priv, edgeproto.KeyIDFromPublicKey(pub))
+
+	node, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name:            "land-1",
+		ZoneID:          zList[0].ID,
+		Roles:           []string{EdgeRoleLanding},
+		PublicAddr:      "http://1.2.3.4:19443",
+		TunnelAddr:      "1.2.3.4:19443",
+		ExitCountryCode: "US",
+		ExitTimezone:    "America/Chicago",
+		ExitLocale:      "en_US.UTF-8",
+		Status:          EdgeNodeStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 1, APIKeyID: 10, WorkSessionID: 1, Platform: PlatformAnthropic,
+		AccountID: 26, CageID: 1, CageEpoch: 1, LandingNodeID: node.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lookup := &fakePermitAccountLookup{accounts: map[int64]*Account{
+		26: {ID: 26, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 2, UpdatedAt: now},
+	}}
+	permits := newMemEdgePermitCache()
+
+	// Acquire 2 permits under concurrency=2 -> both succeed.
+	r1, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-1", now)
+	if err != nil || !r1.Acquired || r1.CurrentConcurrency != 1 || r1.MaxConcurrency != 2 {
+		t.Fatalf("unexpected r1: %+v err=%v", r1, err)
+	}
+	r2, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-2", now)
+	if err != nil || !r2.Acquired || r2.CurrentConcurrency != 2 {
+		t.Fatalf("unexpected r2: %+v err=%v", r2, err)
+	}
+	// Third concurrent operation MUST be rejected (saturated).
+	r3, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-3", now)
+	if err != nil || r3.Acquired || r3.CurrentConcurrency != 2 {
+		t.Fatalf("expected saturation for r3: %+v err=%v", r3, err)
+	}
+
+	// Simulate immediate Web UI edit lowering concurrency 2 -> 1 while 2 streams active.
+	lookup.mu.Lock()
+	lookup.accounts[26].Concurrency = 1
+	lookup.accounts[26].UpdatedAt = now.Add(time.Second)
+	lookup.mu.Unlock()
+
+	// Release 1 slot (occupancy 2 -> 1): new acquire STILL blocked because cap is now 1!
+	if err := ReleaseEdgeAccountPermitForNode(ctx, lookup, permits, node.ID, 26, 0, "op-1"); err != nil {
+		t.Fatal(err)
+	}
+	r4, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-4", now)
+	if err != nil || r4.Acquired || r4.MaxConcurrency != 1 || r4.CurrentConcurrency != 1 {
+		t.Fatalf("expected cap=1 block for r4: %+v err=%v", r4, err)
+	}
+
+	// Refresh active op-2 succeeds; refresh released op-1 returns owned=false!
+	owned2, err := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-2", now)
+	if err != nil || !owned2 {
+		t.Fatalf("expected op-2 owned=true, got owned=%v err=%v", owned2, err)
+	}
+	owned1, err := RefreshEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-1", now)
+	if err != nil || owned1 {
+		t.Fatalf("expected op-1 owned=false, got owned=%v err=%v", owned1, err)
+	}
+
+	// Release second slot -> now op-4 succeeds cleanly under cap=1!
+	if err := ReleaseEdgeAccountPermitForNode(ctx, lookup, permits, node.ID, 26, 0, "op-2"); err != nil {
+		t.Fatal(err)
+	}
+	r4After, err := AcquireEdgeAccountPermitForLease(ctx, leaseSvc, lookup, permits, node.ID, lease.LeaseID, 26, "op-4", now)
+	if err != nil || !r4After.Acquired || r4After.CurrentConcurrency != 1 {
+		t.Fatalf("expected r4 acquire after drain: %+v err=%v", r4After, err)
+	}
+}

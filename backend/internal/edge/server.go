@@ -931,7 +931,7 @@ func (s *EdgeServer) handleIngressWebSocket(
 			if werr := edgeproto.WriteWSFrame(pw, op, payload); werr != nil {
 				return
 			}
-			if op == edgeproto.WSOpClose {
+			if (op & 0x0F) == edgeproto.WSOpClose {
 				return
 			}
 		}
@@ -948,7 +948,7 @@ func (s *EdgeServer) handleIngressWebSocket(
 			if werr := writeClientFrame(op, payload); werr != nil {
 				return
 			}
-			if op == edgeproto.WSOpClose {
+			if (op & 0x0F) == edgeproto.WSOpClose {
 				return
 			}
 		}
@@ -1693,7 +1693,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 			if werr := WriteRFC6455Frame(conn, op, payload, true); werr != nil {
 				return
 			}
-			if op == edgeproto.WSOpClose {
+			if (op & 0x0F) == edgeproto.WSOpClose {
 				return
 			}
 		}
@@ -1710,7 +1710,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 				}
 				return
 			}
-			if len(payload) > 0 && op != edgeproto.WSOpClose {
+			if len(payload) > 0 && (op&0x0F) != edgeproto.WSOpClose {
 				if _, derr := admitted.PreDebit(admitted.Context(), int64(len(payload))); derr != nil {
 					sendClose4009("landing_grant_exhausted")
 					return
@@ -1720,7 +1720,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 				bytesMu.Unlock()
 			}
 			werr := writeRespFrame(op, payload)
-			if werr != nil || op == edgeproto.WSOpClose {
+			if werr != nil || (op&0x0F) == edgeproto.WSOpClose {
 				return
 			}
 		}

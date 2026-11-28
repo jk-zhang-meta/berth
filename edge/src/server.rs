@@ -27,7 +27,7 @@ use tracing::{info, warn};
 
 use crate::admission::{AdmissionError, AdmissionGate, AdmittedStream};
 use crate::cage::{LandingCageExecutor, rewrite_url_for_credential_base_strict};
-use crate::central::{CentralClient, CredentialError, UpstreamCredentialDto};
+use crate::central::{CentralClient, CredentialError, PermitError, UpstreamCredentialDto};
 use crate::config::{
     Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT, normalize_listen_addr,
 };
@@ -101,6 +101,188 @@ fn admission_error_response(err: &AdmissionError) -> Response<EdgeBody> {
     )
 }
 
+const HEADER_LOCAL_LIMIT: &str = "x-berth-local-limit";
+const HEADER_WS_SUBPROTOCOL: &str = "x-berth-ws-subprotocol";
+const ACCOUNT_WAIT_QUEUE_MAX: usize = 2;
+const ACCOUNT_WAIT_MAX: Duration = Duration::from_secs(10);
+const ACCOUNT_WAIT_POLL: Duration = Duration::from_millis(250);
+
+struct AccountWaitQueue {
+    /// Bounds queued waiters per account_id (at most ACCOUNT_WAIT_QUEUE_MAX).
+    wait_slots: Arc<Semaphore>,
+    /// Serializes FIFO wake/retry polling order among queued waiters.
+    fifo_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AccountWaitQueue {
+    fn new() -> Self {
+        Self {
+            wait_slots: Arc::new(Semaphore::new(ACCOUNT_WAIT_QUEUE_MAX)),
+            fifo_turn: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+struct ActiveAccountPermit {
+    central: Arc<CentralClient>,
+    account_id: i64,
+    parent_account_id: i64,
+    operation_id: String,
+    stop_tx: watch::Sender<bool>,
+    lost_rx: watch::Receiver<bool>,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl ActiveAccountPermit {
+    fn start(
+        central: Arc<CentralClient>,
+        lease_id: String,
+        account_id: i64,
+        parent_account_id: i64,
+        operation_id: String,
+        ttl_seconds: u64,
+    ) -> Self {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (lost_tx, lost_rx) = watch::channel(false);
+        let ttl = ttl_seconds.max(15);
+        let refresh_interval = Duration::from_secs((ttl / 3).max(5));
+        let max_unconfirmed = Duration::from_secs(ttl);
+        let c_bg = Arc::clone(&central);
+        let op_bg = operation_id.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(refresh_interval);
+            ticker.tick().await; // skip immediate tick
+            let mut last_confirmed = Instant::now();
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        match c_bg.refresh_account_permit(&lease_id, account_id, &op_bg).await {
+                            Ok(true) => {
+                                last_confirmed = Instant::now();
+                            }
+                            Ok(false) => {
+                                let _ = lost_tx.send(true);
+                                return;
+                            }
+                            Err(e) => {
+                                warn!("berth-edge account permit refresh failed account={account_id} op={op_bg}: {e}");
+                                if last_confirmed.elapsed() >= max_unconfirmed {
+                                    let _ = lost_tx.send(true);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            central,
+            account_id,
+            parent_account_id,
+            operation_id,
+            stop_tx,
+            lost_rx,
+            released: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn lost_receiver(&self) -> watch::Receiver<bool> {
+        self.lost_rx.clone()
+    }
+
+    fn release_now(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.stop_tx.send(true);
+        let c = Arc::clone(&self.central);
+        let account_id = self.account_id;
+        let parent_account_id = self.parent_account_id;
+        let op = self.operation_id.clone();
+        tokio::spawn(async move {
+            for attempt in 0..3 {
+                if c.release_account_permit(account_id, parent_account_id, &op)
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                }
+            }
+            warn!("berth-edge failed releasing account permit account={account_id} op={op} after retries");
+        });
+    }
+}
+
+impl Drop for ActiveAccountPermit {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+async fn wait_permit_lost(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn account_concurrency_limited_response(max: usize, current: usize) -> Response<EdgeBody> {
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "error": {
+            "code": "account_concurrency_limited",
+            "message": format!("account concurrency limit reached ({current}/{max}); retry shortly"),
+        }
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::RETRY_AFTER, "1")
+        .header(HEADER_LOCAL_LIMIT, "account_concurrency")
+        .body(full_body(raw))
+        .unwrap()
+}
+
+fn ws_client_frame_starts_turn(payload: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    matches!(
+        v.get("type").and_then(|t| t.as_str()),
+        Some("response.create")
+    )
+}
+
+fn ws_server_frame_ends_turn(payload: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    matches!(
+        v.get("type").and_then(|t| t.as_str()),
+        Some(
+            "response.completed"
+                | "response.failed"
+                | "response.incomplete"
+                | "response.cancelled"
+                | "error"
+        )
+    )
+}
+
 #[derive(Clone)]
 struct CachedCred {
     cred: UpstreamCredentialDto,
@@ -118,6 +300,7 @@ pub struct EdgeServer {
     h2c_client: LegacyClient<HttpConnector, EdgeBody>,
     roles: RwLock<Vec<String>>,
     creds: RwLock<HashMap<String, CachedCred>>,
+    account_queues: Mutex<HashMap<i64, Arc<AccountWaitQueue>>>,
     conn_sem: Arc<Semaphore>,
     oauth_sem: Arc<Semaphore>,
     oauth_inflight: Mutex<HashSet<String>>,
@@ -156,6 +339,7 @@ impl EdgeServer {
             h2c_client,
             roles: RwLock::new(initial_roles),
             creds: RwLock::new(HashMap::new()),
+            account_queues: Mutex::new(HashMap::new()),
             conn_sem: Arc::new(Semaphore::new(conn_limit)),
             oauth_sem: Arc::new(Semaphore::new(8)),
             oauth_inflight: Mutex::new(HashSet::new()),
@@ -404,6 +588,7 @@ impl EdgeServer {
                     .await;
                 if attempt == 0
                     && matches!(resp.status().as_u16(), 429 | 529)
+                    && !resp.headers().contains_key(HEADER_LOCAL_LIMIT)
                     && self.central.is_some()
                 {
                     if let Some(alt) = self
@@ -448,6 +633,7 @@ impl EdgeServer {
             let status = resp.status();
             if attempt == 0
                 && matches!(status.as_u16(), 429 | 529)
+                && !resp.headers().contains_key(HEADER_LOCAL_LIMIT)
                 && self.central.is_some()
             {
                 if let Some(alt) = self
@@ -702,8 +888,18 @@ impl EdgeServer {
                 }
             }
             let (up_headers, codex_ws_ctx) =
-                prepare_landing_ws_session(&headers, &claims, cred.as_ref());
-            let up_ws = match self
+                match prepare_landing_ws_session(&headers, &claims, cred.as_ref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let sc = e.status_code();
+                        self.record_receipt(&claims, 0, 0, sc, 0, start.elapsed());
+                        return json_response(
+                            sc,
+                            &serde_json::json!({ "error": { "code": e.code(), "message": e.to_string() } }),
+                        );
+                    }
+                };
+            let (up_ws, selected_subproto) = match self
                 .upstream
                 .dial_websocket(&up_url, &up_headers, Some(&claims))
                 .await
@@ -734,10 +930,14 @@ impl EdgeServer {
                 let out_b = AtomicI64::new(0);
                 let ttft_ms = AtomicI64::new(0);
                 let sniffer = Mutex::new(UsageStreamSniffer::new_ws(extract_request_meta(&up_url, &[])));
+                // Idle open WebSocket holds ZERO account work slots; permits are acquired per active turn.
+                let active_turn_permit: Mutex<Option<ActiveAccountPermit>> = Mutex::new(None);
+                let (permit_lost_tx, mut permit_lost_rx) = watch::channel(false);
 
                 let mut policy_abort_tx = Some(tokio::sync::oneshot::channel::<()>());
                 let (pa_tx, pa_rx) = policy_abort_tx.take().unwrap();
                 let pa_tx = Mutex::new(Some(pa_tx));
+                let mut c2u_cancel = landing_admitted.cancel_receiver();
                 let c2u = async {
                     let mut frag_text_buf: Option<Vec<u8>> = None;
                     loop {
@@ -859,6 +1059,49 @@ impl EdgeServer {
                             }
                         }
                         if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
+                            if ws_client_frame_starts_turn(&out_payload) {
+                                let has_active = active_turn_permit
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .is_some();
+                                if has_active {
+                                    let err_evt = br#"{"type":"error","error":{"type":"rate_limit_error","code":"ws_turn_already_in_flight","message":"another turn is already active on this WebSocket"}}"#;
+                                    let mut cw = client_w.lock().await;
+                                    let _ = write_rfc6455_frame(&mut *cw, 0x80 | 1, err_evt, false).await;
+                                    continue;
+                                }
+                                match me.acquire_account_permit_with_wait(&claims, &mut c2u_cancel).await {
+                                    Ok(Some(p)) => {
+                                        let mut lrx = p.lost_receiver();
+                                        let ltx = permit_lost_tx.clone();
+                                        tokio::spawn(async move {
+                                            wait_permit_lost(&mut lrx).await;
+                                            let _ = ltx.send(true);
+                                        });
+                                        *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err_resp) => {
+                                        let code = if err_resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                                            "account_concurrency_limited"
+                                        } else {
+                                            "account_permit_unavailable"
+                                        };
+                                        let err_evt = serde_json::json!({
+                                            "type": "error",
+                                            "error": {
+                                                "type": "rate_limit_error",
+                                                "code": code,
+                                                "message": format!("account concurrency permit rejected (HTTP {})", err_resp.status().as_u16()),
+                                            }
+                                        })
+                                        .to_string();
+                                        let mut cw = client_w.lock().await;
+                                        let _ = write_rfc6455_frame(&mut *cw, 0x80 | 1, err_evt.as_bytes(), false).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             sniffer
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -908,6 +1151,12 @@ impl EdgeServer {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .feed_ws_server_text(&payload);
+                                if ws_server_frame_ends_turn(&payload) {
+                                    let _ = active_turn_permit
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .take();
+                                }
                             }
                         }
                         let write_res = {
@@ -923,18 +1172,28 @@ impl EdgeServer {
                     }
                 };
                 let mut revoked = false;
+                let mut permit_lost = false;
                 tokio::select! {
                     _ = wait_revoked(&mut cancel_rx) => {
                         revoked = true;
                     }
+                    _ = wait_permit_lost(&mut permit_lost_rx) => {
+                        permit_lost = true;
+                    }
                     _ = pa_rx => {}
-                    _ = async { tokio::join!(c2u, u2c) } => {}
+                    _ = c2u => {}
+                    _ = u2c => {}
                 }
-                if revoked {
+                if revoked || permit_lost {
+                    let reason = if revoked { "stream_revoked" } else { "account_permit_lost" };
                     let mut cw = client_w.lock().await;
-                    let _ = write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, "stream_revoked", false).await;
-                    let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, "stream_revoked", true).await;
+                    let _ = write_rfc6455_close(&mut *cw, WS_CLOSE_CAGE_REBIND, reason, false).await;
+                    let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, reason, true).await;
                 }
+                let _ = active_turn_permit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 let extracted = sniffer.into_inner().unwrap_or_else(|e| e.into_inner()).finish();
                 me.record_receipt_with_usage(
                     &claims,
@@ -947,13 +1206,15 @@ impl EdgeServer {
                 );
                 drop(landing_admitted);
             });
-            return Response::builder()
+            let mut resp_b = Response::builder()
                 .status(StatusCode::SWITCHING_PROTOCOLS)
                 .header(http::header::UPGRADE, "websocket")
                 .header(http::header::CONNECTION, "Upgrade")
-                .header("Sec-WebSocket-Accept", accept)
-                .body(full_body(Bytes::new()))
-                .unwrap();
+                .header("Sec-WebSocket-Accept", accept);
+            if let Some(proto) = selected_subproto {
+                resp_b = resp_b.header("Sec-WebSocket-Protocol", proto);
+            }
+            return resp_b.body(full_body(Bytes::new())).unwrap();
         }
 
         let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
@@ -980,6 +1241,8 @@ impl EdgeServer {
                 .unwrap_or_default();
             return text_response(status, String::from_utf8_lossy(&err_body).into_owned());
         }
+        let selected_subproto = header_str(bridge_resp.headers(), HEADER_WS_SUBPROTOCOL)
+            .filter(|s| !s.is_empty());
 
         let accept = compute_websocket_accept(&sec_key);
         tokio::spawn(async move {
@@ -1035,13 +1298,15 @@ impl EdgeServer {
             drop(admitted);
         });
 
-        Response::builder()
+        let mut resp_b = Response::builder()
             .status(StatusCode::SWITCHING_PROTOCOLS)
             .header(http::header::UPGRADE, "websocket")
             .header(http::header::CONNECTION, "Upgrade")
-            .header("Sec-WebSocket-Accept", accept)
-            .body(full_body(Bytes::new()))
-            .unwrap()
+            .header("Sec-WebSocket-Accept", accept);
+        if let Some(proto) = selected_subproto {
+            resp_b = resp_b.header("Sec-WebSocket-Protocol", proto);
+        }
+        resp_b.body(full_body(Bytes::new())).unwrap()
     }
 
     // ---------- Multi-Hop Tunnel Dispatch ----------
@@ -1329,6 +1594,27 @@ impl EdgeServer {
         let req_meta = extract_request_meta(&up_url, &prepared.body);
         let agy_bridge = prepared.agy_bridge;
 
+        // Reserve authoritative per-account concurrency permit from Central immediately BEFORE
+        // dispatching to the upstream provider (shared atomically with Central gateway slots!).
+        let mut pre_dispatch_cancel = admitted.cancel_receiver();
+        let account_permit = match self
+            .acquire_account_permit_with_wait(&claims, &mut pre_dispatch_cancel)
+            .await
+        {
+            Ok(p) => p,
+            Err(err_resp) => {
+                self.record_receipt(
+                    &claims,
+                    ingress_bytes,
+                    0,
+                    err_resp.status().as_u16(),
+                    0,
+                    start.elapsed(),
+                );
+                return err_resp;
+            }
+        };
+
         let up_resp = match self
             .upstream
             .do_http(
@@ -1342,6 +1628,7 @@ impl EdgeServer {
         {
             Ok(r) => r,
             Err(e) => {
+                drop(account_permit);
                 let sc = match &e {
                     crate::cage::UpstreamError::Ssrf(se) if se.is_policy_forbidden() => 403,
                     _ => 502,
@@ -1383,10 +1670,12 @@ impl EdgeServer {
             let raw_body = match collect_capped(up_resp.into_body(), 16 * 1024 * 1024).await {
                 Ok(b) => b,
                 Err(e) => {
+                    drop(account_permit);
                     self.record_receipt(&claims, ingress_bytes, 0, 502, 0, start.elapsed());
                     return text_response(502, format!("read upstream response failed: {e}"));
                 }
             };
+            drop(account_permit);
             let transformed = match agy_bridge {
                 AntigravityBridgeMode::ModelsList => transform_v1internal_models_response(&raw_body),
                 AntigravityBridgeMode::UnaryGenerate => unwrap_v1internal_unary_response(&raw_body),
@@ -1449,6 +1738,8 @@ impl EdgeServer {
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
         let me = Arc::clone(&self);
         tokio::spawn(async move {
+            let _permit_guard = account_permit;
+            let mut permit_lost_rx = _permit_guard.as_ref().map(|p| p.lost_receiver());
             let mut body = up_resp.into_body();
             let mut egress_bytes = 0i64;
             let mut ttft_ms = 0i64;
@@ -1459,11 +1750,29 @@ impl EdgeServer {
 
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        // Downstream disconnected even on a quiet stream: abort upstream and release permit immediately!
+                        break;
+                    }
                     _ = wait_revoked(&mut cancel_rx) => {
                         // Never append plaintext SSE error bytes into a compressed stream!
                         if is_sse && !is_compressed {
                             let _ = tx.send(Ok(Frame::data(Bytes::from_static(
                                 b"event: error\ndata: {\"code\":\"cage_rebind_required\",\"reason\":\"stream_revoked\"}\n\n"
+                            )))).await;
+                        }
+                        break;
+                    }
+                    _ = async {
+                        if let Some(ref mut prx) = permit_lost_rx {
+                            wait_permit_lost(prx).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if is_sse && !is_compressed {
+                            let _ = tx.send(Ok(Frame::data(Bytes::from_static(
+                                b"event: error\ndata: {\"code\":\"account_permit_lost\",\"reason\":\"permit_lost\"}\n\n"
                             )))).await;
                         }
                         break;
@@ -1547,6 +1856,7 @@ impl EdgeServer {
                 start.elapsed(),
                 Some(extracted),
             );
+            drop(_permit_guard);
             drop(admitted);
         });
 
@@ -1748,9 +2058,19 @@ impl EdgeServer {
             }
         }
         let (up_headers, codex_ws_ctx) =
-            prepare_landing_ws_session(&headers, &claims, cred.as_ref());
+            match prepare_landing_ws_session(&headers, &claims, cred.as_ref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let sc = e.status_code();
+                    self.record_receipt(&claims, 0, 0, sc, 0, start.elapsed());
+                    return json_response(
+                        sc,
+                        &serde_json::json!({ "error": { "code": e.code(), "message": e.to_string() } }),
+                    );
+                }
+            };
 
-        let up_ws = match self
+        let (up_ws, selected_subproto) = match self
             .upstream
             .dial_websocket(&up_url, &up_headers, Some(&claims))
             .await
@@ -1778,9 +2098,12 @@ impl EdgeServer {
             let out_b = AtomicI64::new(0);
             let ttft_ms = AtomicI64::new(0);
             let sniffer = Mutex::new(UsageStreamSniffer::new_ws(extract_request_meta(&up_url, &[])));
+            let active_turn_permit: Mutex<Option<ActiveAccountPermit>> = Mutex::new(None);
+            let (permit_lost_tx, mut permit_lost_rx) = watch::channel(false);
 
             let (pa_tx, pa_rx) = tokio::sync::oneshot::channel::<()>();
             let pa_tx = Mutex::new(Some(pa_tx));
+            let mut c2u_cancel = admitted.cancel_receiver();
             let c2u = async {
                 let mut frag_text_buf: Option<Vec<u8>> = None;
                 loop {
@@ -1899,6 +2222,57 @@ impl EdgeServer {
                         }
                     }
                     if (out_op & 0x0F) == 1 && !out_payload.is_empty() {
+                        if ws_client_frame_starts_turn(&out_payload) {
+                            let has_active = active_turn_permit
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some();
+                            if has_active {
+                                let err_evt = br#"{"type":"error","error":{"type":"rate_limit_error","code":"ws_turn_already_in_flight","message":"another turn is already active on this WebSocket"}}"#;
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
+                                        0x80 | 1,
+                                        err_evt,
+                                    )))))
+                                    .await;
+                                continue;
+                            }
+                            match me.acquire_account_permit_with_wait(&claims, &mut c2u_cancel).await {
+                                Ok(Some(p)) => {
+                                    let mut lrx = p.lost_receiver();
+                                    let ltx = permit_lost_tx.clone();
+                                    tokio::spawn(async move {
+                                        wait_permit_lost(&mut lrx).await;
+                                        let _ = ltx.send(true);
+                                    });
+                                    *active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+                                }
+                                Ok(None) => {}
+                                Err(err_resp) => {
+                                    let code = if err_resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                                        "account_concurrency_limited"
+                                    } else {
+                                        "account_permit_unavailable"
+                                    };
+                                    let err_evt = serde_json::json!({
+                                        "type": "error",
+                                        "error": {
+                                            "type": "rate_limit_error",
+                                            "code": code,
+                                            "message": format!("account concurrency permit rejected (HTTP {})", err_resp.status().as_u16()),
+                                        }
+                                    })
+                                    .to_string();
+                                    let _ = tx
+                                        .send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
+                                            0x80 | 1,
+                                            err_evt.as_bytes(),
+                                        )))))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                        }
                         sniffer
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1949,6 +2323,12 @@ impl EdgeServer {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .feed_ws_server_text(&payload);
+                            if ws_server_frame_ends_turn(&payload) {
+                                let _ = active_turn_permit
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                            }
                         }
                     }
                     if tx
@@ -1967,15 +2347,27 @@ impl EdgeServer {
             };
 
             tokio::select! {
+                _ = tx.closed() => {}
                 _ = wait_revoked(&mut cancel_rx) => {
                     let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
                     close_p.extend_from_slice(b"stream_revoked");
                     let _ = tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(0x80 | WS_OP_CLOSE, &close_p))))).await;
                     let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, "stream_revoked", true).await;
                 }
+                _ = wait_permit_lost(&mut permit_lost_rx) => {
+                    let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
+                    close_p.extend_from_slice(b"account_permit_lost");
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(0x80 | WS_OP_CLOSE, &close_p))))).await;
+                    let _ = write_rfc6455_close(&mut ws_w, WS_CLOSE_CAGE_REBIND, "account_permit_lost", true).await;
+                }
                 _ = pa_rx => {}
-                _ = async { tokio::join!(c2u, u2c) } => {}
+                _ = c2u => {}
+                _ = u2c => {}
             }
+            let _ = active_turn_permit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let extracted = sniffer.into_inner().unwrap_or_else(|e| e.into_inner()).finish();
             me.record_receipt_with_usage(
                 &claims,
@@ -1989,10 +2381,11 @@ impl EdgeServer {
             drop(admitted);
         });
 
-        Response::builder()
-            .status(StatusCode::OK)
-            .body(channel_body(rx))
-            .unwrap()
+        let mut resp_b = Response::builder().status(StatusCode::OK);
+        if let Some(proto) = selected_subproto {
+            resp_b = resp_b.header(HEADER_WS_SUBPROTOCOL, proto);
+        }
+        resp_b.body(channel_body(rx)).unwrap()
     }
 
     // ---------- Landing OAuth Long-Poll Worker ----------
@@ -2224,6 +2617,164 @@ impl EdgeServer {
                     &e.to_string(),
                 )
                 .await;
+            }
+        }
+    }
+
+    // ---------- Authoritative Per-Account Concurrency Permit Acquisition ----------
+
+    fn account_queue(&self, account_id: i64) -> Arc<AccountWaitQueue> {
+        let mut map = self
+            .account_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(account_id)
+            .or_insert_with(|| Arc::new(AccountWaitQueue::new()))
+            .clone()
+    }
+
+    async fn acquire_account_permit_with_wait(
+        &self,
+        claims: &SessionLeaseClaims,
+        cancel_rx: &mut watch::Receiver<Option<String>>,
+    ) -> Result<Option<ActiveAccountPermit>, Response<EdgeBody>> {
+        let Some(central) = self.central.clone() else {
+            return Ok(None);
+        };
+        if claims.lease_id.is_empty() || claims.account_id <= 0 {
+            return Ok(None);
+        }
+        let mut rb = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut rb);
+        let op_id = format!("op-{}", hex::encode(rb));
+
+        // Fast path: try immediate atomic reservation against Central/Redis.
+        match central
+            .acquire_account_permit(&claims.lease_id, claims.account_id, &op_id)
+            .await
+        {
+            Ok(Some(dto)) => {
+                return Ok(Some(ActiveAccountPermit::start(
+                    central,
+                    claims.lease_id.clone(),
+                    dto.account_id,
+                    dto.parent_account_id,
+                    op_id,
+                    dto.ttl_seconds,
+                )));
+            }
+            Ok(None) => return Ok(None),
+            Err(PermitError::Forbidden(sc, msg)) => {
+                return Err(json_response(
+                    sc,
+                    &serde_json::json!({
+                        "error": {
+                            "code": "account_permit_forbidden",
+                            "message": msg,
+                        }
+                    }),
+                ));
+            }
+            Err(PermitError::Unavailable(msg)) => {
+                return Err(json_response(
+                    503,
+                    &serde_json::json!({
+                        "error": {
+                            "code": "account_permit_unavailable",
+                            "message": msg,
+                        }
+                    }),
+                ));
+            }
+            Err(PermitError::Saturated { max, current }) => {
+                // Bounded FIFO wait (at most ACCOUNT_WAIT_QUEUE_MAX waiters, max ACCOUNT_WAIT_MAX total wait).
+                let queue = self.account_queue(claims.account_id);
+                let Ok(_wait_slot) = Arc::clone(&queue.wait_slots).try_acquire_owned() else {
+                    return Err(account_concurrency_limited_response(max, current));
+                };
+                let deadline = Instant::now() + ACCOUNT_WAIT_MAX;
+                let _fifo_guard = tokio::select! {
+                    _ = wait_revoked(cancel_rx) => {
+                        return Err(json_response(
+                            403,
+                            &serde_json::json!({
+                                "error": {
+                                    "code": "lease_revoked",
+                                    "message": "lease revoked while waiting for account concurrency slot",
+                                }
+                            }),
+                        ));
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        return Err(account_concurrency_limited_response(max, current));
+                    }
+                    g = queue.fifo_turn.lock() => g,
+                };
+                let mut last_max = max;
+                let mut last_cur = current;
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(account_concurrency_limited_response(last_max, last_cur));
+                    }
+                    let sleep_dur = ACCOUNT_WAIT_POLL.min(deadline.saturating_duration_since(now));
+                    tokio::select! {
+                        _ = wait_revoked(cancel_rx) => {
+                            return Err(json_response(
+                                403,
+                                &serde_json::json!({
+                                    "error": {
+                                        "code": "lease_revoked",
+                                        "message": "lease revoked while waiting for account concurrency slot",
+                                    }
+                                }),
+                            ));
+                        }
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                    match central
+                        .acquire_account_permit(&claims.lease_id, claims.account_id, &op_id)
+                        .await
+                    {
+                        Ok(Some(dto)) => {
+                            return Ok(Some(ActiveAccountPermit::start(
+                                central,
+                                claims.lease_id.clone(),
+                                dto.account_id,
+                                dto.parent_account_id,
+                                op_id,
+                                dto.ttl_seconds,
+                            )));
+                        }
+                        Ok(None) => return Ok(None),
+                        Err(PermitError::Saturated { max: m, current: c }) => {
+                            last_max = m;
+                            last_cur = c;
+                        }
+                        Err(PermitError::Forbidden(sc, msg)) => {
+                            return Err(json_response(
+                                sc,
+                                &serde_json::json!({
+                                    "error": {
+                                        "code": "account_permit_forbidden",
+                                        "message": msg,
+                                    }
+                                }),
+                            ));
+                        }
+                        Err(PermitError::Unavailable(msg)) => {
+                            return Err(json_response(
+                                503,
+                                &serde_json::json!({
+                                    "error": {
+                                        "code": "account_permit_unavailable",
+                                        "message": msg,
+                                    }
+                                }),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2552,6 +3103,9 @@ fn stream_incoming_with_revocation_mode(
         let mut cancel_rx = admitted.cancel_receiver();
         loop {
             tokio::select! {
+                _ = tx.closed() => {
+                    break;
+                }
                 _ = wait_revoked(&mut cancel_rx) => {
                     if is_ws_bridge {
                         let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();

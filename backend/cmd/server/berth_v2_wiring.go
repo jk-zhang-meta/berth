@@ -37,6 +37,7 @@ type berthV2Deps struct {
 	paymentConfigService     *service.PaymentConfigService
 	stewardStore             *service.StewardStore
 	billingService           *service.BillingService
+	concurrencyCache         service.EdgeAccountPermitCache
 	cnProviderHandler        *admin.CNProviderHandler
 	handlers                 *handler.Handlers
 }
@@ -63,6 +64,9 @@ func validateBerthV2Deps(deps berthV2Deps) error {
 	}
 	if deps.stewardStore == nil {
 		missing = append(missing, "stewardStore")
+	}
+	if deps.concurrencyCache == nil {
+		missing = append(missing, "concurrencyCache")
 	}
 	if deps.cnProviderHandler == nil {
 		missing = append(missing, "cnProviderHandler")
@@ -154,6 +158,7 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 	deps.handlers.BerthEdge = handler.NewBerthEdgeHandler(zoneService, grantService, edgeLeaseService)
 	deps.handlers.BerthEdge.SetAccountLookup(deps.adminService)
 	deps.handlers.BerthEdge.SetCageLookup(cageService)
+	deps.handlers.BerthEdge.SetAccountPermitCache(deps.concurrencyCache)
 	deps.handlers.BerthEdge.SetTokenRefresher(&service.MultiPlatformEdgeTokenRefresher{
 		Claude:      deps.claudeTokenProvider,
 		OpenAI:      deps.openAITokenProvider,

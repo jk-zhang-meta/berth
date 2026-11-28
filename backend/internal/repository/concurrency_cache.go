@@ -202,6 +202,71 @@ var (
 		return 1
 	`)
 
+	// acquireEdgeAccountPermitScript atomically reserves one renewable Edge Landing
+	// permit against the SAME regular+live account slot namespace used by the gateway.
+	// KEYS[1] = concurrency:account:{accountID}
+	// KEYS[2] = concurrency:live:account:{accountID}
+	// Optional for shadow accounts:
+	// KEYS[3] = concurrency:account:{parentAccountID}
+	// KEYS[4] = concurrency:live:account:{parentAccountID}
+	// ARGV[1] = accountMax, ARGV[2] = parentMax, ARGV[3] = regularTTL, ARGV[4] = liveTTL, ARGV[5] = permitID
+	// Returns {acquired (1|0), currentCount}
+	acquireEdgeAccountPermitScript = redis.NewScript(`
+		redis.replicate_commands()
+		local accReg = KEYS[1]
+		local accLive = KEYS[2]
+		local accMax = tonumber(ARGV[1])
+		local parentMax = tonumber(ARGV[2])
+		local regTTL = tonumber(ARGV[3])
+		local liveTTL = tonumber(ARGV[4])
+		local permitID = ARGV[5]
+
+		local now = tonumber(redis.call('TIME')[1])
+		local regCutoff = now - regTTL
+		local liveCutoff = now - liveTTL
+
+		redis.call('ZREMRANGEBYSCORE', accReg, '-inf', regCutoff)
+		redis.call('ZREMRANGEBYSCORE', accLive, '-inf', liveCutoff)
+
+		local hasParent = #KEYS >= 4
+		if hasParent then
+			redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', regCutoff)
+			redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', liveCutoff)
+		end
+
+		local cur = redis.call('ZCARD', accReg) + redis.call('ZCARD', accLive)
+		local already = redis.call('ZSCORE', accLive, permitID) ~= false
+		if already then
+			if (not hasParent) or (redis.call('ZSCORE', KEYS[4], permitID) ~= false) then
+				redis.call('ZADD', accLive, now, permitID)
+				redis.call('EXPIRE', accLive, liveTTL)
+				if hasParent then
+					redis.call('ZADD', KEYS[4], now, permitID)
+					redis.call('EXPIRE', KEYS[4], liveTTL)
+				end
+				return {1, cur}
+			end
+		end
+
+		if accMax <= 0 or cur >= accMax then
+			return {0, cur}
+		end
+		if hasParent then
+			local parentCur = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+			if parentMax <= 0 or parentCur >= parentMax then
+				return {0, cur}
+			end
+		end
+
+		redis.call('ZADD', accLive, now, permitID)
+		redis.call('EXPIRE', accLive, liveTTL)
+		if hasParent then
+			redis.call('ZADD', KEYS[4], now, permitID)
+			redis.call('EXPIRE', KEYS[4], liveTTL)
+		end
+		return {1, cur + 1}
+	`)
+
 	// trackSlotScript 记录 stats-only 槽位，不做并发上限判断。
 	// KEYS[1] = 有序集合键
 	// ARGV[1] = TTL（秒）
@@ -891,6 +956,94 @@ func (c *concurrencyCache) ReleaseLiveLease(ctx context.Context, accountID, user
 	pipe.ZRem(ctx, liveAccountSlotKey(accountID), leaseID)
 	pipe.ZRem(ctx, liveUserSlotKey(userID), leaseID)
 	pipe.ZRem(ctx, liveAPIKeySlotKey(apiKeyID), leaseID)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+var _ service.EdgeAccountPermitCache = (*concurrencyCache)(nil)
+
+func (c *concurrencyCache) AcquireEdgeAccountPermit(
+	ctx context.Context,
+	accountID int64,
+	maxConcurrency int,
+	parentAccountID int64,
+	parentMaxConcurrency int,
+	permitID string,
+	ttlSeconds int,
+) (bool, int, error) {
+	if c == nil || c.rdb == nil {
+		return false, 0, errors.New("redis concurrency cache unavailable")
+	}
+	if accountID <= 0 || maxConcurrency <= 0 || permitID == "" {
+		return false, 0, nil
+	}
+	if ttlSeconds <= 0 {
+		ttlSeconds = liveLeaseTTLSeconds
+	}
+	keys := []string{accountSlotKey(accountID), liveAccountSlotKey(accountID)}
+	if parentAccountID > 0 && parentAccountID != accountID {
+		keys = append(keys, accountSlotKey(parentAccountID), liveAccountSlotKey(parentAccountID))
+	}
+	vals, err := acquireEdgeAccountPermitScript.Run(
+		ctx,
+		c.rdb,
+		keys,
+		maxConcurrency,
+		parentMaxConcurrency,
+		c.slotTTLSeconds,
+		ttlSeconds,
+		permitID,
+	).Int64Slice()
+	if err != nil {
+		return false, 0, err
+	}
+	if len(vals) < 2 {
+		return false, 0, errors.New("unexpected redis edge permit script result")
+	}
+	return vals[0] == 1, int(vals[1]), nil
+}
+
+func (c *concurrencyCache) RefreshEdgeAccountPermit(
+	ctx context.Context,
+	accountID int64,
+	parentAccountID int64,
+	permitID string,
+	ttlSeconds int,
+) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("redis concurrency cache unavailable")
+	}
+	if accountID <= 0 || permitID == "" {
+		return false, nil
+	}
+	if ttlSeconds <= 0 {
+		ttlSeconds = liveLeaseTTLSeconds
+	}
+	keys := []string{liveAccountSlotKey(accountID)}
+	if parentAccountID > 0 && parentAccountID != accountID {
+		keys = append(keys, liveAccountSlotKey(parentAccountID))
+	}
+	res, err := refreshLiveLeaseScript.Run(ctx, c.rdb, keys, ttlSeconds, permitID).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseEdgeAccountPermit(
+	ctx context.Context,
+	accountID int64,
+	parentAccountID int64,
+	permitID string,
+) error {
+	if c == nil || c.rdb == nil || accountID <= 0 || permitID == "" {
+		return nil
+	}
+	pipe := c.rdb.TxPipeline()
+	pipe.ZRem(ctx, liveAccountSlotKey(accountID), permitID)
+	if parentAccountID > 0 && parentAccountID != accountID {
+		pipe.ZRem(ctx, liveAccountSlotKey(parentAccountID), permitID)
+	}
 	_, err := pipe.Exec(ctx)
 	return err
 }

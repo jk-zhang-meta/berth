@@ -599,7 +599,7 @@ impl LandingCageExecutor {
         target_url: &str,
         headers: &HeaderMap,
         lease: Option<&SessionLeaseClaims>,
-    ) -> Result<BoxedWsStream, UpstreamError> {
+    ) -> Result<(BoxedWsStream, Option<String>), UpstreamError> {
         let (host, port, _is_test) = self.guard.validate_ws_url(target_url)?;
         let parsed = Url::parse(target_url)
             .map_err(|e| UpstreamError::Http(format!("invalid ws url: {e}")))?;
@@ -684,6 +684,7 @@ impl LandingCageExecutor {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         let mut accept_hdr = String::new();
+        let mut selected_proto: Option<String> = None;
         loop {
             let mut line = String::new();
             let n = br
@@ -694,8 +695,14 @@ impl LandingCageExecutor {
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
+                let kt = k.trim();
+                if kt.eq_ignore_ascii_case("sec-websocket-accept") {
                     accept_hdr = v.trim().to_string();
+                } else if kt.eq_ignore_ascii_case("sec-websocket-protocol") {
+                    let proto = v.trim();
+                    if !proto.is_empty() {
+                        selected_proto = Some(proto.to_string());
+                    }
                 }
             }
         }
@@ -709,7 +716,23 @@ impl LandingCageExecutor {
                 "upstream ws invalid Sec-WebSocket-Accept".into(),
             ));
         }
-        Ok(br)
+        // RFC 6455 §4.1: if upstream selected a subprotocol, validate it was requested by client.
+        if let Some(ref sel) = selected_proto {
+            let requested: Vec<String> = headers
+                .get_all("sec-websocket-protocol")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if requested.is_empty() || !requested.iter().any(|r| r == sel) {
+                return Err(UpstreamError::Http(format!(
+                    "upstream ws returned unrequested Sec-WebSocket-Protocol: {sel}"
+                )));
+            }
+        }
+        Ok((br, selected_proto))
     }
 }
 

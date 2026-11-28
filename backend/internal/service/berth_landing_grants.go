@@ -215,13 +215,13 @@ func (s *BerthLandingGrantService) ListActiveNodeGrantLimits(ctx context.Context
 		if g.NodeID != nodeID || g.Status != GrantStatusActive {
 			continue
 		}
-		if g.MaxConcurrency > 0 || g.MaxRPM > 0 {
-			out = append(out, LandingGrantRuntimeLimit{
-				GrantID:        g.ID,
-				MaxConcurrency: g.MaxConcurrency,
-				MaxRPM:         g.MaxRPM,
-			})
-		}
+		// Include ALL active grants (even when MaxConcurrency/MaxRPM == 0) so Landing nodes
+		// can distinguish an explicit unlimited policy from an uninitialized policy cache.
+		out = append(out, LandingGrantRuntimeLimit{
+			GrantID:        g.ID,
+			MaxConcurrency: g.MaxConcurrency,
+			MaxRPM:         g.MaxRPM,
+		})
 	}
 	return out, nil
 }

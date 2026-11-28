@@ -239,7 +239,33 @@ async fn main() -> Result<()> {
         let cc = Arc::clone(c);
         let refresher: SnapshotRefresher = Arc::new(move || {
             let cc = Arc::clone(&cc);
-            async move { cc.heartbeat_snapshot().await }.boxed()
+            async move {
+                let report = HeartbeatReport {
+                    status: String::new(),
+                    agent_version: String::new(),
+                    agent_arch: String::new(),
+                    agent_sha256: String::new(),
+                    measured_links: None,
+                    live_reverse_tunnels: None,
+                };
+                let res = cc.heartbeat_full(&report).await?;
+                let limits = res.grant_limits.map(|raw_limits| {
+                    raw_limits
+                        .into_iter()
+                        .map(|gl| {
+                            (
+                                gl.grant_id,
+                                berth_edge::admission::GrantLimits {
+                                    max_concurrency: gl.max_concurrency,
+                                    max_rpm: gl.max_rpm,
+                                },
+                            )
+                        })
+                        .collect()
+                });
+                Ok((res.revocation_snapshot, limits))
+            }
+            .boxed()
         });
         gate.set_snapshot_refresher(refresher);
     }
@@ -310,7 +336,24 @@ async fn main() -> Result<()> {
                         };
                         match cc.heartbeat_full(&report).await {
                             Ok(res) => {
-                                if let Err(e) = srv_c.gate().update_snapshot(res.revocation_snapshot) {
+                                let limits_map = res.grant_limits.map(|raw_limits| {
+                                    raw_limits
+                                        .into_iter()
+                                        .map(|gl| {
+                                            (
+                                                gl.grant_id,
+                                                berth_edge::admission::GrantLimits {
+                                                    max_concurrency: gl.max_concurrency,
+                                                    max_rpm: gl.max_rpm,
+                                                },
+                                            )
+                                        })
+                                        .collect()
+                                });
+                                if let Err(e) = srv_c
+                                    .gate()
+                                    .update_snapshot_and_grant_limits(res.revocation_snapshot, limits_map)
+                                {
                                     warn!("berth-edge[{node_name}] snapshot update warning: {e}");
                                 }
                                 if !res.probe_targets.is_empty() {
@@ -329,19 +372,6 @@ async fn main() -> Result<()> {
                                     if let Some(ref c) = client_c {
                                         c.update_peer_keys(parsed);
                                     }
-                                }
-                                if let Some(raw_limits) = res.grant_limits {
-                                    let mut map = HashMap::new();
-                                    for gl in raw_limits {
-                                        map.insert(
-                                            gl.grant_id,
-                                            berth_edge::admission::GrantLimits {
-                                                max_concurrency: gl.max_concurrency,
-                                                max_rpm: gl.max_rpm,
-                                            },
-                                        );
-                                    }
-                                    srv_c.gate().replace_grant_limits(map);
                                 }
                                 if !res.node_roles.is_empty() {
                                     let prev = srv_c.roles();

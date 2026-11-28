@@ -27,6 +27,7 @@ type BerthEdgeHandler struct {
 	accounts service.EdgeAccountLookup
 	cages    service.EdgeCageLookup
 	tokens   service.EdgeTokenRefresher
+	permits  service.EdgeAccountPermitCache
 }
 
 // NewBerthEdgeHandler constructs a BerthEdgeHandler.
@@ -63,6 +64,14 @@ func (h *BerthEdgeHandler) SetTokenRefresher(refresher service.EdgeTokenRefreshe
 	}
 }
 
+// SetAccountPermitCache attaches the shared Redis concurrency store so Landing nodes
+// atomically share account concurrency capacity with the ordinary Central gateway.
+func (h *BerthEdgeHandler) SetAccountPermitCache(permits service.EdgeAccountPermitCache) {
+	if h != nil {
+		h.permits = permits
+	}
+}
+
 // RegisterRoutes mounts all Berth v2 Track D routes cleanly onto r using the
 // provided user, admin, and edge authentication middleware hooks.
 func (h *BerthEdgeHandler) RegisterRoutes(r gin.IRouter, userAuth, adminAuth, edgeAuth gin.HandlerFunc) {
@@ -96,6 +105,9 @@ func (h *BerthEdgeHandler) RegisterRoutes(r gin.IRouter, userAuth, adminAuth, ed
 	edgeGroup.POST("/oauth-tasks/:id/complete", h.EdgeCompleteOAuthTask)
 	edgeGroup.GET("/binary/:os/:arch", h.EdgeDownloadBinary)
 	edgeGroup.POST("/account-credential", h.EdgeAccountCredential)
+	edgeGroup.POST("/account-permit/acquire", h.EdgeAcquireAccountPermit)
+	edgeGroup.POST("/account-permit/refresh", h.EdgeRefreshAccountPermit)
+	edgeGroup.POST("/account-permit/release", h.EdgeReleaseAccountPermit)
 
 	// Admin Topology & Landing Grants endpoints
 	adminGroup := r.Group("/api/v1/admin/network")
@@ -437,7 +449,11 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 			}
 		}
 	}
-	grantLimits, _ := h.grants.ListActiveNodeGrantLimits(c.Request.Context(), nodeID)
+	grantLimits, glErr := h.grants.ListActiveNodeGrantLimits(c.Request.Context(), nodeID)
+	if glErr != nil {
+		response.ErrorFrom(c, glErr)
+		return
+	}
 	payload := gin.H{
 		"node":                node,
 		"revocation_snapshot": snap,
@@ -487,6 +503,143 @@ func (h *BerthEdgeHandler) EdgeAccountCredential(c *gin.Context) {
 		return
 	}
 	response.Success(c, cred)
+}
+
+func (h *BerthEdgeHandler) EdgeAcquireAccountPermit(c *gin.Context) {
+	nodeID, ok := getAuthenticatedEdgeNodeID(c)
+	if !ok {
+		return
+	}
+	if h.accounts == nil && h.permits == nil {
+		// Topology-only mock Central without accounts/Redis: explicit 204 passthrough.
+		c.Status(http.StatusNoContent)
+		return
+	}
+	if h.accounts == nil || h.permits == nil {
+		// Fail closed if account credentials are wired without the permit coordinator!
+		response.ErrorFrom(c, service.ErrEdgePermitUnavailable)
+		return
+	}
+	var body struct {
+		LeaseID     string `json:"lease_id"`
+		AccountID   int64  `json:"account_id"`
+		OperationID string `json:"operation_id"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.BadRequest(c, "Invalid account permit acquire request")
+		return
+	}
+	res, err := service.AcquireEdgeAccountPermitForLease(
+		c.Request.Context(),
+		h.leases,
+		h.accounts,
+		h.permits,
+		nodeID,
+		body.LeaseID,
+		body.AccountID,
+		body.OperationID,
+		time.Now(),
+	)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if !res.Acquired {
+		c.Header("Retry-After", "1")
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"code":    http.StatusTooManyRequests,
+			"message": service.ErrEdgeAccountConcurrencyLimited.Message,
+			"reason":  "EDGE_ACCOUNT_CONCURRENCY_LIMITED",
+			"data":    res,
+		})
+		return
+	}
+	response.Success(c, res)
+}
+
+func (h *BerthEdgeHandler) EdgeRefreshAccountPermit(c *gin.Context) {
+	nodeID, ok := getAuthenticatedEdgeNodeID(c)
+	if !ok {
+		return
+	}
+	if h.accounts == nil && h.permits == nil {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	if h.accounts == nil || h.permits == nil {
+		response.ErrorFrom(c, service.ErrEdgePermitUnavailable)
+		return
+	}
+	var body struct {
+		LeaseID     string `json:"lease_id"`
+		AccountID   int64  `json:"account_id"`
+		OperationID string `json:"operation_id"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.BadRequest(c, "Invalid account permit refresh request")
+		return
+	}
+	owned, err := service.RefreshEdgeAccountPermitForLease(
+		c.Request.Context(),
+		h.leases,
+		h.accounts,
+		h.permits,
+		nodeID,
+		body.LeaseID,
+		body.AccountID,
+		body.OperationID,
+		time.Now(),
+	)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if !owned {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":    http.StatusConflict,
+			"message": service.ErrEdgePermitLost.Message,
+			"reason":  "EDGE_PERMIT_LOST",
+			"data":    gin.H{"owned": false},
+		})
+		return
+	}
+	response.Success(c, gin.H{
+		"owned":       true,
+		"ttl_seconds": service.EdgeAccountPermitTTLSeconds,
+	})
+}
+
+func (h *BerthEdgeHandler) EdgeReleaseAccountPermit(c *gin.Context) {
+	nodeID, ok := getAuthenticatedEdgeNodeID(c)
+	if !ok {
+		return
+	}
+	if h.permits == nil {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	var body struct {
+		AccountID       int64  `json:"account_id"`
+		ParentAccountID int64  `json:"parent_account_id"`
+		OperationID     string `json:"operation_id"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.BadRequest(c, "Invalid account permit release request")
+		return
+	}
+	if err := service.ReleaseEdgeAccountPermitForNode(
+		c.Request.Context(),
+		h.accounts,
+		h.permits,
+		nodeID,
+		body.AccountID,
+		body.ParentAccountID,
+		body.OperationID,
+	); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"released": true})
 }
 
 func (h *BerthEdgeHandler) AdminListMeasuredTopology(c *gin.Context) {

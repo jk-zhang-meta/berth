@@ -22,6 +22,33 @@ pub enum CredentialError {
     Unavailable(String),
 }
 
+#[derive(Debug, Error)]
+pub enum PermitError {
+    #[error("edge: account concurrency limit reached ({current}/{max})")]
+    Saturated { max: usize, current: usize },
+    #[error("edge: account permit forbidden (status {0}): {1}")]
+    Forbidden(u16, String),
+    #[error("edge: account permit authority unavailable: {0}")]
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountPermitDto {
+    #[serde(default)]
+    pub acquired: bool,
+    pub account_id: i64,
+    #[serde(default)]
+    pub parent_account_id: i64,
+    #[serde(default)]
+    pub max_concurrency: usize,
+    #[serde(default)]
+    pub current_concurrency: usize,
+    #[serde(default)]
+    pub ttl_seconds: u64,
+    #[serde(default)]
+    pub policy_version: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatReport {
     pub status: String,
@@ -137,6 +164,10 @@ pub struct UpstreamCredentialDto {
     pub base_url: String,
     #[serde(default)]
     pub expires_at_unix: i64,
+    #[serde(default)]
+    pub account_concurrency: usize,
+    #[serde(default)]
+    pub policy_version: i64,
     #[serde(default)]
     pub cage_identity: Option<CageIdentityDto>,
 }
@@ -492,5 +523,140 @@ impl CentralClient {
             .data
             .ok_or_else(|| CredentialError::Unavailable("empty upstream credential response".into()))?;
         Ok(Some(cred))
+    }
+
+    /// Atomically reserves a short-lived renewable per-account concurrency permit from Central.
+    /// Returns `Ok(None)` ONLY when a topology-only mock Central explicitly returns 204 No Content.
+    pub async fn acquire_account_permit(
+        &self,
+        lease_id: &str,
+        account_id: i64,
+        operation_id: &str,
+    ) -> std::result::Result<Option<AccountPermitDto>, PermitError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "lease_id": lease_id,
+            "account_id": account_id,
+            "operation_id": operation_id,
+        }))
+        .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+        let (code, raw) = self
+            .do_signed_json(
+                &self.http,
+                reqwest::Method::POST,
+                "/api/v1/internal/edge/account-permit/acquire",
+                body,
+            )
+            .await
+            .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+        if code == 204 {
+            return Ok(None);
+        }
+        if code == 429 {
+            #[derive(Deserialize)]
+            struct Env {
+                #[serde(default)]
+                data: Option<AccountPermitDto>,
+            }
+            let (max, current) = serde_json::from_slice::<Env>(&raw)
+                .ok()
+                .and_then(|e| e.data)
+                .map(|d| (d.max_concurrency, d.current_concurrency))
+                .unwrap_or((0, 0));
+            return Err(PermitError::Saturated { max, current });
+        }
+        if code == 401 || code == 403 {
+            let msg = String::from_utf8_lossy(&raw).into_owned();
+            return Err(PermitError::Forbidden(code, msg));
+        }
+        if code != 200 {
+            return Err(PermitError::Unavailable(format!("status {code}")));
+        }
+        #[derive(Deserialize)]
+        struct Env {
+            data: Option<AccountPermitDto>,
+        }
+        let env: Env = serde_json::from_slice(&raw)
+            .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+        let dto = env
+            .data
+            .ok_or_else(|| PermitError::Unavailable("empty account permit response".into()))?;
+        if !dto.acquired {
+            return Err(PermitError::Saturated {
+                max: dto.max_concurrency,
+                current: dto.current_concurrency,
+            });
+        }
+        Ok(Some(dto))
+    }
+
+    /// Renews an already-owned per-account permit. Returns `Ok(false)` if ownership was lost.
+    pub async fn refresh_account_permit(
+        &self,
+        lease_id: &str,
+        account_id: i64,
+        operation_id: &str,
+    ) -> std::result::Result<bool, PermitError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "lease_id": lease_id,
+            "account_id": account_id,
+            "operation_id": operation_id,
+        }))
+        .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+        let (code, raw) = self
+            .do_signed_json(
+                &self.http,
+                reqwest::Method::POST,
+                "/api/v1/internal/edge/account-permit/refresh",
+                body,
+            )
+            .await
+            .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+        if code == 204 {
+            return Ok(true);
+        }
+        if code == 409 || code == 401 || code == 403 {
+            return Ok(false);
+        }
+        if code != 200 {
+            return Err(PermitError::Unavailable(format!("refresh status {code}")));
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(default)]
+            owned: bool,
+        }
+        #[derive(Deserialize)]
+        struct Env {
+            data: Option<Data>,
+        }
+        let env: Env = serde_json::from_slice(&raw)
+            .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+        Ok(env.data.is_some_and(|d| d.owned))
+    }
+
+    /// Idempotently releases a node-owned per-account concurrency permit.
+    pub async fn release_account_permit(
+        &self,
+        account_id: i64,
+        parent_account_id: i64,
+        operation_id: &str,
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "account_id": account_id,
+            "parent_account_id": parent_account_id,
+            "operation_id": operation_id,
+        }))?;
+        let (code, _) = self
+            .do_signed_json(
+                &self.http,
+                reqwest::Method::POST,
+                "/api/v1/internal/edge/account-permit/release",
+                body,
+            )
+            .await?;
+        if code != 200 && code != 204 {
+            bail!("release account permit status {code}");
+        }
+        Ok(())
     }
 }

@@ -1,0 +1,927 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use berth_edge::admission::AdmissionGate;
+use berth_edge::cage::LandingCageExecutor;
+use berth_edge::central::CentralClient;
+use berth_edge::config::{Config, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT};
+use berth_edge::mgmt_entry::MgmtEntryProxy;
+use berth_edge::proto::{
+    NonceGuard, RevocationSnapshot, RouteHop, SessionLeaseClaims, now_unix, read_and_verify_bhe1,
+    sign_lease, sign_revocation_snapshot,
+};
+use berth_edge::reverse_tunnel::{ReverseTunnelClient, ReverseTunnelHub};
+use berth_edge::server::EdgeServer;
+use berth_edge::ssrf::CompatSsrfGuard;
+use berth_edge::wal::{GrantWal, OutboxWal};
+
+#[tokio::test]
+async fn e2e_ingress_transit_reverse_tunnel_landing_and_oauth_longpoll() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Mock upstream AI provider on loopback (explicitly test-allowlisted).
+    let upstream_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_ln.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let resp_body = format!(
+                        r#"{{"ok":true,"path":"{}","echo_len":{}}}"#,
+                        path,
+                        body.len()
+                    );
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from(resp_body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Keys for Central, Transit (node 7), Landing (node 15).
+    let central_sk = SigningKey::from_bytes(&[1u8; 32]);
+    let central_vk = central_sk.verifying_key();
+    let transit_sk = SigningKey::from_bytes(&[7u8; 32]);
+    let transit_vk = transit_sk.verifying_key();
+    let landing_sk = SigningKey::from_bytes(&[15u8; 32]);
+    let landing_vk = landing_sk.verifying_key();
+
+    // 3. Mock Central server for OAuth long-poll + completion verification.
+    let completed_task: Arc<Mutex<Option<(u16, String, String)>>> = Arc::new(Mutex::new(None));
+    let completed_c = Arc::clone(&completed_task);
+    let task_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_dispatched_c = Arc::clone(&task_dispatched);
+    let oauth_target = format!("http://{upstream_addr}/v1/oauth/token");
+    let central_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let central_addr = central_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = central_ln.accept().await {
+            let completed_c = Arc::clone(&completed_c);
+            let task_dispatched_c = Arc::clone(&task_dispatched_c);
+            let oauth_target = oauth_target.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let completed_c = Arc::clone(&completed_c);
+                    let task_dispatched_c = Arc::clone(&task_dispatched_c);
+                    let oauth_target = oauth_target.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        if path == "/api/v1/internal/edge/oauth-tasks" {
+                            let tasks = if !task_dispatched_c
+                                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                serde_json::json!([{
+                                    "task_id": "oauth-task-1",
+                                    "node_id": 15,
+                                    "kind": "oauth_exchange",
+                                    "target_url": oauth_target,
+                                    "method": "POST",
+                                    "headers": {"Content-Type": "application/json"},
+                                    "body_base64": "eyJncmFudF90eXBlIjoiYXV0aG9yaXphdGlvbl9jb2RlIn0="
+                                }])
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                serde_json::json!([])
+                            };
+                            let raw = serde_json::json!({"data": {"tasks": tasks}}).to_string();
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(raw)))
+                                    .unwrap(),
+                            );
+                        }
+                        if path == "/api/v1/internal/edge/oauth-tasks/oauth-task-1/complete" {
+                            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let decoded_body = if let Some(b64) = v["resp_body_base64"].as_str() {
+                                if !b64.is_empty() {
+                                    use base64::Engine as _;
+                                    let raw = base64::engine::general_purpose::STANDARD
+                                        .decode(b64)
+                                        .unwrap();
+                                    String::from_utf8_lossy(&raw).into_owned()
+                                } else {
+                                    v["resp_body"].as_str().unwrap_or("").to_string()
+                                }
+                            } else {
+                                v["resp_body"].as_str().unwrap_or("").to_string()
+                            };
+                            *completed_c.lock().unwrap() = Some((
+                                v["status_code"].as_u64().unwrap_or(0) as u16,
+                                decoded_body,
+                                v["error"].as_str().unwrap_or("").to_string(),
+                            ));
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"data":{"status":"completed"}}"#)))
+                                .unwrap());
+                        }
+                        if path == "/api/v1/internal/edge/account-credential" {
+                            return Ok(Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        if path.starts_with("/api/v1/internal/edge/account-permit/") {
+                            return Ok(Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(404)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 4. Start Transit+Ingress node (id=7) with BRT2 Encrypted ReverseTunnelHub.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut hub_peer_keys = HashMap::new();
+    hub_peer_keys.insert(15, landing_vk);
+    let rev_hub = ReverseTunnelHub::new(7, transit_sk.clone(), hub_peer_keys);
+
+    let hub_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_ln.local_addr().unwrap();
+    drop(hub_ln);
+    {
+        let h = Arc::clone(&rev_hub);
+        let rx = shutdown_rx.clone();
+        let addr_s = hub_addr.to_string();
+        tokio::spawn(async move {
+            let _ = h.listen_and_serve(&addr_s, rx).await;
+        });
+    }
+
+    let mut snap = RevocationSnapshot {
+        seq: 1,
+        issued_at: now_unix() - 5,
+        valid_until: now_unix() + 120,
+        revoked_lease_ids: vec![],
+        revoked_grant_ids: vec![],
+        revoked_api_key_ids: vec![],
+        cage_min_epochs: BTreeMap::new(),
+        kid: String::new(),
+        sig: String::new(),
+    };
+    sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+
+    let transit_gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
+    transit_gate.update_snapshot(snap.clone()).unwrap();
+    let mut transit_cfg = Config {
+        node_id: 7,
+        node_name: "hyonix-sg".into(),
+        roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_TRANSIT.into()],
+        ..Config::default()
+    };
+    transit_cfg.apply_defaults();
+    let transit_ssrf = Arc::new(CompatSsrfGuard::new(&[], &[upstream_addr.to_string()]));
+    let transit_srv = EdgeServer::new(
+        transit_cfg,
+        None,
+        transit_gate,
+        None,
+        Some(Arc::clone(&rev_hub)),
+        LandingCageExecutor::new(Arc::clone(&transit_ssrf)),
+        transit_ssrf,
+    );
+    let ingress_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ingress_addr = ingress_ln.local_addr().unwrap();
+    drop(ingress_ln);
+    {
+        let s = Arc::clone(&transit_srv);
+        let rx = shutdown_rx.clone();
+        let addr_s = ingress_addr.to_string();
+        tokio::spawn(async move {
+            let _ = s.listen_and_serve(&addr_s, rx).await;
+        });
+    }
+
+    // 5. Start NAT Landing node (id=15) dialing ReverseTunnelHub + running OAuth long-poll loop!
+    let grant_wal = Arc::new(GrantWal::open(tmp.path().join("grant_wal.jsonl")).unwrap());
+    grant_wal.add_slice("slice-1", 55, 1024 * 1024, now_unix() + 3600).unwrap();
+    let outbox_wal = Arc::new(OutboxWal::open(tmp.path().join("outbox_wal.jsonl")).unwrap());
+    let landing_gate = AdmissionGate::new(
+        Some(central_vk),
+        Some(Arc::clone(&grant_wal)),
+        None,
+        0,
+        0,
+    );
+    landing_gate.update_snapshot(snap).unwrap();
+
+    let mut landing_cfg = Config {
+        node_id: 15,
+        node_name: "legend-sg".into(),
+        roles: vec![ROLE_LANDING.into()],
+        central_url: format!("http://{central_addr}"),
+        test_allow_loopback_hosts: vec![upstream_addr.to_string()],
+        ..Config::default()
+    };
+    landing_cfg.apply_defaults();
+    let central_client = Arc::new(
+        CentralClient::new(&landing_cfg.central_url, 15, landing_sk.clone()).unwrap(),
+    );
+    let landing_ssrf = Arc::new(CompatSsrfGuard::new(&[], &[upstream_addr.to_string()]));
+    let landing_srv = EdgeServer::new(
+        landing_cfg,
+        Some(central_client),
+        landing_gate,
+        Some(Arc::clone(&outbox_wal)),
+        None,
+        LandingCageExecutor::new(Arc::clone(&landing_ssrf)),
+        landing_ssrf,
+    );
+    {
+        let mut client_peer_keys = HashMap::new();
+        client_peer_keys.insert(7, transit_vk);
+        let rev_client = ReverseTunnelClient::new(
+            15,
+            landing_sk.clone(),
+            hub_addr.to_string(),
+            client_peer_keys,
+        );
+        let svc = landing_srv.service();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            rev_client.run(svc, rx).await;
+        });
+    }
+    {
+        let s = Arc::clone(&landing_srv);
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            s.run_oauth_task_loop(rx).await;
+        });
+    }
+
+    // Wait for reverse tunnel to connect and OAuth task to complete.
+    for _ in 0..50 {
+        if rev_hub.connected_node_ids() == vec![15] && completed_task.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rev_hub.connected_node_ids(), vec![15]);
+
+    // Verify OAuth task executed end-to-end through Landing node!
+    let oauth_res = completed_task.lock().unwrap().clone().expect("oauth task completed");
+    assert_eq!(oauth_res.0, 200);
+    assert!(oauth_res.1.contains("/v1/oauth/token"));
+    assert!(oauth_res.2.is_empty());
+
+    // 6. Send signed Ingress HTTP request -> Transit(7) -> ReverseTunnel H2 -> Landing(15) -> Upstream!
+    let lease_claims = SessionLeaseClaims {
+        lease_id: "lease-e2e-1".into(),
+        jti: "jti-e2e-1".into(),
+        user_id: 1,
+        api_key_id: 26,
+        work_session_id: 1,
+        platform: "anthropic".into(),
+        account_id: 22,
+        cage_id: 1,
+        cage_epoch: 1,
+        grant_id: 55,
+        ingress_node_id: 7,
+        landing_node_id: 15,
+        route_chain: vec![
+            RouteHop {
+                node_id: 7,
+                node_name: "hyonix-sg".into(),
+                role: "ingress_relay".into(),
+                addr: ingress_addr.to_string(),
+                link_class: "direct".into(),
+            },
+            RouteHop {
+                node_id: 15,
+                node_name: "legend-sg".into(),
+                role: "landing".into(),
+                addr: String::new(),
+                link_class: "reverse_tunnel".into(),
+            },
+        ],
+        cohort_timezone: "Asia/Singapore".into(),
+        cohort_country_code: "SG".into(),
+        cohort_locale: "en_SG.UTF-8".into(),
+        rev_seq: 1,
+        lease_epoch: 1,
+        iat: now_unix() - 5,
+        exp: now_unix() + 300,
+    };
+    let lease_tok = sign_lease(&central_sk, "k1", &lease_claims).unwrap();
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{ingress_addr}/v1/messages"))
+        .header("X-Berth-Lease", &lease_tok)
+        .header("X-Berth-Upstream-URL", format!("http://{upstream_addr}/v1/messages"))
+        .body(r#"{"model":"claude-sonnet-4-6"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-berth-landing-node").unwrap(),
+        "legend-sg"
+    );
+    let body_text = resp.text().await.unwrap();
+    assert!(body_text.contains(r#""ok":true"#));
+    assert!(body_text.contains(r#""path":"/v1/messages""#));
+
+    // Verify durable OutboxWAL captured the receipt and GrantWAL debited bytes!
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(outbox_wal.pending_count(), 1);
+    assert!(grant_wal.remaining(55) < 1024 * 1024);
+
+    // 7. Verify BHE1 MgmtEntryProxy attests peer IP cleanly.
+    let central_mgmt_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let central_mgmt_addr = central_mgmt_ln.local_addr().unwrap();
+    let entry_sk = SigningKey::from_bytes(&[9u8; 32]);
+    let entry_vk = entry_sk.verifying_key();
+    let mgmt_proxy = MgmtEntryProxy::new(1, entry_sk, central_mgmt_addr.to_string());
+    let mgmt_listen_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mgmt_listen_addr = mgmt_listen_ln.local_addr().unwrap();
+    drop(mgmt_listen_ln);
+    {
+        let mp = Arc::clone(&mgmt_proxy);
+        let rx = shutdown_rx.clone();
+        let addr_s = mgmt_listen_addr.to_string();
+        tokio::spawn(async move {
+            let _ = mp.listen_and_serve(&addr_s, rx).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let server_check = tokio::spawn(async move {
+        let (mut sock, _) = central_mgmt_ln.accept().await.unwrap();
+        let guard = NonceGuard::default_guard();
+        let att = read_and_verify_bhe1(
+            &mut sock,
+            |id| (id == 1).then_some(entry_vk),
+            Some(&guard),
+            now_unix(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(att.client_ip.to_string(), "127.0.0.1");
+        let mut msg = [0u8; 5];
+        sock.read_exact(&mut msg).await.unwrap();
+        assert_eq!(&msg, b"hello");
+        sock.write_all(b"world").await.unwrap();
+    });
+
+    let mut c = TcpStream::connect(mgmt_listen_addr).await.unwrap();
+    c.write_all(b"hello").await.unwrap();
+    let mut reply = [0u8; 5];
+    c.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"world");
+    server_check.await.unwrap();
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn security_regressions_transit_auth_ssrf_schemes_and_wal_recovery() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. SSRF scheme separation: HTTP validator rejects wss:// (prevents plaintext credential leak!)
+    let guard = CompatSsrfGuard::new(&[], &[]);
+    assert!(guard.validate_http_url("https://api.openai.com/v1/responses").is_ok());
+    assert!(guard.validate_http_url("wss://api.openai.com/v1/responses").is_err());
+    assert!(guard.validate_ws_url("wss://api.openai.com/v1/realtime").is_ok());
+    assert!(guard.validate_ws_url("https://api.openai.com/v1/realtime").is_err());
+
+    // 2. Transit /edge/v1/execute MUST reject unauthenticated requests (no lease) before dialing!
+    let central_sk = SigningKey::from_bytes(&[31u8; 32]);
+    let central_vk = central_sk.verifying_key();
+    let gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
+    let mut cfg = Config {
+        node_id: 7,
+        node_name: "hyonix-sg".into(),
+        roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_TRANSIT.into()],
+        ..Config::default()
+    };
+    cfg.apply_defaults();
+    let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+    let srv = EdgeServer::new(
+        cfg,
+        None,
+        gate,
+        None,
+        None,
+        LandingCageExecutor::new(Arc::clone(&ssrf)),
+        ssrf,
+    );
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    drop(ln);
+    let (_tx, rx) = watch::channel(false);
+    let srv_c = Arc::clone(&srv);
+    let addr_s = addr.to_string();
+    tokio::spawn(async move {
+        let _ = srv_c.listen_and_serve(&addr_s, rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let forged_route = berth_edge::proto::encode_route_header(&[
+        RouteHop {
+            node_id: 7,
+            node_name: "hyonix-sg".into(),
+            role: "transit".into(),
+            addr: addr.to_string(),
+            link_class: "direct".into(),
+        },
+        RouteHop {
+            node_id: 15,
+            node_name: "legend-sg".into(),
+            role: "landing".into(),
+            addr: "127.0.0.1:9".into(),
+            link_class: "direct".into(),
+        },
+    ])
+    .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/edge/v1/execute"))
+        .header("X-Berth-Route", &forged_route)
+        .header("X-Berth-Hop-Index", "0")
+        .header("X-Berth-Upstream-URL", "https://api.openai.com/v1/responses")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    // 3. WAL torn-tail repair vs interior corruption fail-closed!
+    let wal_path = tmp.path().join("torn.jsonl");
+    {
+        let w = GrantWal::open(&wal_path).unwrap();
+        w.add_slice("s1", 10, 5000, now_unix() + 3600).unwrap();
+        w.pre_debit(10, 1200, now_unix()).unwrap();
+    }
+    // Append an unterminated torn tail (simulated mid-write crash at EOF).
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        use std::io::Write as _;
+        f.write_all(br#"{"op":"pre_debit","grant_id":10,"bytes":999"#).unwrap();
+    }
+    {
+        let w2 = GrantWal::open(&wal_path).unwrap();
+        assert_eq!(w2.remaining(10), 3800);
+        // Subsequent append must survive restart cleanly (not concatenated onto torn tail!).
+        w2.pre_debit(10, 800, now_unix()).unwrap();
+    }
+    {
+        let w3 = GrantWal::open(&wal_path).unwrap();
+        assert_eq!(w3.remaining(10), 3000);
+    }
+
+    // Interior corrupt newline-terminated record MUST fail closed!
+    let bad_path = tmp.path().join("corrupt.jsonl");
+    std::fs::write(&bad_path, "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{CORRUPT\n{\"op\":\"pre_debit\",\"grant_id\":1,\"bytes\":10}\n").unwrap();
+    assert!(GrantWal::open(&bad_path).is_err());
+}
+
+#[tokio::test]
+async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use berth_edge::proto::{compute_websocket_accept, read_rfc6455_frame, write_rfc6455_frame};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let central_sk = SigningKey::from_bytes(&[11u8; 32]);
+    let central_vk = central_sk.verifying_key();
+    let landing_sk = SigningKey::from_bytes(&[12u8; 32]);
+
+    // 1. Instrumented Mock Upstream tracking exact peak concurrent dispatches + WS responses!
+    let upstream_inflight = Arc::new(AtomicUsize::new(0));
+    let upstream_peak = Arc::new(AtomicUsize::new(0));
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_ln.local_addr().unwrap();
+    {
+        let inflight = Arc::clone(&upstream_inflight);
+        let peak = Arc::clone(&upstream_peak);
+        let hits = Arc::clone(&upstream_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = up_ln.accept().await else { break };
+                let inflight = Arc::clone(&inflight);
+                let peak = Arc::clone(&peak);
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut br = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if br.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let mut ws_key = String::new();
+                    let mut ws_proto = String::new();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                                ws_key = v.trim().to_string();
+                            } else if k.trim().eq_ignore_ascii_case("sec-websocket-protocol") {
+                                ws_proto = v.trim().to_string();
+                            } else if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if !ws_key.is_empty() {
+                        let accept = compute_websocket_accept(&ws_key);
+                        let mut hdr = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+                        );
+                        if !ws_proto.is_empty() {
+                            let first = ws_proto.split(',').next().unwrap_or("").trim();
+                            if !first.is_empty() {
+                                hdr.push_str(&format!("Sec-WebSocket-Protocol: {first}\r\n"));
+                            }
+                        }
+                        hdr.push_str("\r\n");
+                        let _ = br.get_mut().write_all(hdr.as_bytes()).await;
+                        let _ = br.get_mut().flush().await;
+                        while let Ok((op, payload)) = read_rfc6455_frame(&mut br, 1024 * 1024).await {
+                            if (op & 0x0F) == 8 {
+                                break;
+                            }
+                            if (op & 0x0F) == 1 {
+                                let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(cur, Ordering::SeqCst);
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                let resp_evt = format!(r#"{{"type":"response.completed","echo_len":{}}}"#, payload.len());
+                                let _ = write_rfc6455_frame(br.get_mut(), 0x80 | 1, resp_evt.as_bytes(), false).await;
+                                inflight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        return;
+                    }
+                    if content_len > 0 {
+                        let mut sink = vec![0u8; content_len];
+                        let _ = tokio::io::AsyncReadExt::read_exact(&mut br, &mut sink).await;
+                    }
+                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let hold_ms = if path.contains("slow") { 350 } else { 80 };
+                    tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = br.get_mut().write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    // 2. Mock Central with authoritative cap=1 permit coordinator + toggleable outage flag.
+    let active_permits: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let permit_cap = Arc::new(AtomicUsize::new(1));
+    let central_outage = Arc::new(AtomicBool::new(false));
+    let central_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let central_addr = central_ln.local_addr().unwrap();
+    {
+        let active_permits = Arc::clone(&active_permits);
+        let permit_cap = Arc::clone(&permit_cap);
+        let central_outage = Arc::clone(&central_outage);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = central_ln.accept().await else { break };
+                let active_permits = Arc::clone(&active_permits);
+                let permit_cap = Arc::clone(&permit_cap);
+                let central_outage = Arc::clone(&central_outage);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let active_permits = Arc::clone(&active_permits);
+                        let permit_cap = Arc::clone(&permit_cap);
+                        let central_outage = Arc::clone(&central_outage);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            if path == "/api/v1/internal/edge/account-credential" {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder().status(204).body(Full::new(Bytes::new())).unwrap(),
+                                );
+                            }
+                            if central_outage.load(Ordering::SeqCst) {
+                                return Ok(Response::builder().status(503).body(Full::new(Bytes::new())).unwrap());
+                            }
+                            if path == "/api/v1/internal/edge/account-permit/acquire" {
+                                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                                let op = v["operation_id"].as_str().unwrap_or("").to_string();
+                                let cap = permit_cap.load(Ordering::SeqCst);
+                                let mut set = active_permits.lock().unwrap();
+                                if set.contains(&op) || set.len() < cap {
+                                    set.insert(op);
+                                    let cur = set.len();
+                                    let payload = serde_json::json!({
+                                        "data": {
+                                            "acquired": true,
+                                            "account_id": 24,
+                                            "max_concurrency": cap,
+                                            "current_concurrency": cur,
+                                            "ttl_seconds": 60,
+                                            "policy_version": 1,
+                                        }
+                                    })
+                                    .to_string();
+                                    return Ok(Response::builder().status(200).body(Full::new(Bytes::from(payload))).unwrap());
+                                }
+                                let cur = set.len();
+                                let payload = serde_json::json!({
+                                    "data": {
+                                        "acquired": false,
+                                        "account_id": 24,
+                                        "max_concurrency": cap,
+                                        "current_concurrency": cur,
+                                        "ttl_seconds": 60,
+                                    }
+                                })
+                                .to_string();
+                                return Ok(Response::builder().status(429).body(Full::new(Bytes::from(payload))).unwrap());
+                            }
+                            if path == "/api/v1/internal/edge/account-permit/refresh" {
+                                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                                let op = v["operation_id"].as_str().unwrap_or("");
+                                let owned = active_permits.lock().unwrap().contains(op);
+                                let sc = if owned { 200 } else { 409 };
+                                let payload = serde_json::json!({ "data": { "owned": owned, "ttl_seconds": 60 } }).to_string();
+                                return Ok(Response::builder().status(sc).body(Full::new(Bytes::from(payload))).unwrap());
+                            }
+                            if path == "/api/v1/internal/edge/account-permit/release" {
+                                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                                let op = v["operation_id"].as_str().unwrap_or("");
+                                active_permits.lock().unwrap().remove(op);
+                                return Ok(Response::builder().status(200).body(Full::new(Bytes::from(r#"{"data":{"released":true}}"#))).unwrap());
+                            }
+                            Ok(Response::builder().status(404).body(Full::new(Bytes::new())).unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+    }
+
+    // 3. Start Single-Hop Direct Landing Edge node (id=20).
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut snap = RevocationSnapshot {
+        seq: 1,
+        issued_at: now_unix() - 5,
+        valid_until: now_unix() + 120,
+        revoked_lease_ids: vec![],
+        revoked_grant_ids: vec![],
+        revoked_api_key_ids: vec![],
+        cage_min_epochs: BTreeMap::new(),
+        kid: String::new(),
+        sig: String::new(),
+    };
+    sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+
+    let grant_wal = Arc::new(GrantWal::open(tmp.path().join("grant_wal_c.jsonl")).unwrap());
+    grant_wal.add_slice("slice-c", 62, 1024 * 1024, now_unix() + 3600).unwrap();
+    let gate = AdmissionGate::new(Some(central_vk), Some(grant_wal), None, 0, 0);
+    gate.update_snapshot_and_grant_limits(snap, Some(HashMap::new())).unwrap();
+    let mut cfg = Config {
+        node_id: 20,
+        node_name: "land-conc".into(),
+        roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()],
+        central_url: format!("http://{central_addr}"),
+        test_allow_loopback_hosts: vec![up_addr.to_string()],
+        ..Config::default()
+    };
+    cfg.apply_defaults();
+    let central_client = Arc::new(CentralClient::new(&cfg.central_url, 20, landing_sk).unwrap());
+    let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[up_addr.to_string()]));
+    let srv = EdgeServer::new(
+        cfg,
+        Some(central_client),
+        gate,
+        None,
+        None,
+        LandingCageExecutor::new(Arc::clone(&ssrf)),
+        ssrf,
+    );
+    let edge_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_ln.local_addr().unwrap();
+    drop(edge_ln);
+    {
+        let s = Arc::clone(&srv);
+        let rx = shutdown_rx.clone();
+        let addr_s = edge_addr.to_string();
+        tokio::spawn(async move {
+            let _ = s.listen_and_serve(&addr_s, rx).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let lease_claims = SessionLeaseClaims {
+        lease_id: "lease-conc-1".into(),
+        jti: "jti-conc-1".into(),
+        user_id: 1,
+        api_key_id: 27,
+        work_session_id: 1,
+        platform: "openai".into(),
+        account_id: 24,
+        cage_id: 1,
+        cage_epoch: 1,
+        grant_id: 62,
+        ingress_node_id: 20,
+        landing_node_id: 20,
+        route_chain: vec![RouteHop {
+            node_id: 20,
+            node_name: "land-conc".into(),
+            role: "landing".into(),
+            addr: edge_addr.to_string(),
+            link_class: "direct".into(),
+        }],
+        cohort_timezone: "America/Chicago".into(),
+        cohort_country_code: "US".into(),
+        cohort_locale: "en_US.UTF-8".into(),
+        rev_seq: 1,
+        lease_epoch: 1,
+        iat: now_unix() - 5,
+        exp: now_unix() + 300,
+    };
+    let lease_tok = sign_lease(&central_sk, "k1", &lease_claims).unwrap();
+
+    // Test A: 4 simultaneous HTTP requests under cap=1 (1 active + 2 queued + 1 immediate 429 overflow).
+    // Peak upstream concurrent dispatches MUST NEVER exceed 1!
+    let client = reqwest::Client::new();
+    let mut futs = Vec::new();
+    for _ in 0..4 {
+        let c = client.clone();
+        let tok = lease_tok.clone();
+        let u = format!("http://{edge_addr}/v1/responses");
+        let up = format!("http://{up_addr}/slow");
+        futs.push(tokio::spawn(async move {
+            let r = c
+                .post(&u)
+                .header("X-Berth-Lease", &tok)
+                .header("X-Berth-Upstream-URL", &up)
+                .body(r#"{"input":"hi"}"#)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let local_lim = r
+                .headers()
+                .get("x-berth-local-limit")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let _ = r.bytes().await;
+            (status, local_lim)
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut limited_count = 0usize;
+    for f in futs {
+        let (sc, lim) = f.await.unwrap();
+        if sc == 200 {
+            ok_count += 1;
+        } else if sc == 429 && lim.as_deref() == Some("account_concurrency") {
+            limited_count += 1;
+        } else {
+            panic!("unexpected status={sc} local_limit={lim:?}");
+        }
+    }
+    assert_eq!(upstream_peak.load(Ordering::SeqCst), 1, "upstream concurrency MUST NEVER exceed 1!");
+    assert_eq!(ok_count, 3, "1 active + 2 FIFO queued requests should succeed cleanly");
+    assert_eq!(limited_count, 1, "4th overflow request must return local 429 account_concurrency_limited");
+
+    // Wait briefly for async permit release to settle.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(active_permits.lock().unwrap().len(), 0);
+
+    // Test B: Idle WebSocket consumes ZERO account permits (HTTP succeeds while WS stays open) AND preserves Sec-WebSocket-Protocol!
+    let mut ws_tcp = tokio::net::TcpStream::connect(edge_addr).await.unwrap();
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let ws_req = format!(
+        "GET /v1/responses HTTP/1.1\r\nHost: {edge_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: realtime-v1\r\nX-Berth-Lease: {lease_tok}\r\nX-Berth-Upstream-URL: ws://{up_addr}/ws\r\n\r\n"
+    );
+    ws_tcp.write_all(ws_req.as_bytes()).await.unwrap();
+    let mut ws_br = BufReader::new(ws_tcp);
+    let mut status_line = String::new();
+    ws_br.read_line(&mut status_line).await.unwrap();
+    assert!(status_line.contains("101"), "expected 101, got {status_line}");
+    let mut negotiated_proto = String::new();
+    loop {
+        let mut l = String::new();
+        ws_br.read_line(&mut l).await.unwrap();
+        if l == "\r\n" || l == "\n" {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-protocol") {
+                negotiated_proto = v.trim().to_string();
+            }
+        }
+    }
+    assert_eq!(negotiated_proto, "realtime-v1", "Sec-WebSocket-Protocol must be returned on 101");
+    assert_eq!(active_permits.lock().unwrap().len(), 0, "idle WS must hold 0 account permits");
+
+    // HTTP turn runs cleanly while WS is idle!
+    let r_idle = client
+        .post(format!("http://{edge_addr}/v1/responses"))
+        .header("X-Berth-Lease", &lease_tok)
+        .header("X-Berth-Upstream-URL", format!("http://{up_addr}/fast"))
+        .body(r#"{"input":"while-ws-idle"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_idle.status(), 200);
+    let _ = r_idle.bytes().await;
+
+    // Now send WS `response.create` turn + competing HTTP turn simultaneously -> peak MUST stay 1!
+    write_rfc6455_frame(
+        ws_br.get_mut(),
+        0x80 | 1,
+        br#"{"type":"response.create","input":"ws-turn-1"}"#,
+        true,
+    )
+    .await
+    .unwrap();
+    let http_compete = tokio::spawn({
+        let c = client.clone();
+        let tok = lease_tok.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let r = c
+                .post(format!("http://{edge_addr}/v1/responses"))
+                .header("X-Berth-Lease", &tok)
+                .header("X-Berth-Upstream-URL", format!("http://{up_addr}/fast"))
+                .body(r#"{"input":"compete-with-ws"}"#)
+                .send()
+                .await
+                .unwrap();
+            r.status().as_u16()
+        }
+    });
+    let (op, payload) = read_rfc6455_frame(&mut ws_br, 1024 * 1024).await.unwrap();
+    assert_eq!(op & 0x0F, 1);
+    assert!(std::str::from_utf8(&payload).unwrap().contains("response.completed"));
+    assert_eq!(http_compete.await.unwrap(), 200);
+    assert_eq!(upstream_peak.load(Ordering::SeqCst), 1, "WS turn + HTTP turn MUST serialize under cap=1!");
+    drop(ws_br);
+
+    // Test C: Central coordinator outage MUST fail closed (503) BEFORE touching upstream!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let hits_before_outage = upstream_hits.load(Ordering::SeqCst);
+    central_outage.store(true, Ordering::SeqCst);
+    let r_outage = client
+        .post(format!("http://{edge_addr}/v1/responses"))
+        .header("X-Berth-Lease", &lease_tok)
+        .header("X-Berth-Upstream-URL", format!("http://{up_addr}/fast"))
+        .body(r#"{"input":"outage"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_outage.status(), 503);
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        hits_before_outage,
+        "coordinator outage MUST fail closed before dialing upstream!"
+    );
+
+    let _ = shutdown_tx.send(true);
+}

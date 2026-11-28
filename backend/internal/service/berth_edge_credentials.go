@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -62,13 +64,15 @@ type EdgeCageIdentity struct {
 // EdgeUpstreamCredential is a short-lived, RAM-only upstream auth bundle returned
 // strictly to the Ed25519-authenticated Landing node bound to an active SessionLease.
 type EdgeUpstreamCredential struct {
-	AccountID     int64             `json:"account_id"`
-	Platform      string            `json:"platform"`
-	AccountType   string            `json:"account_type"`
-	Headers       map[string]string `json:"headers"`
-	BaseURL       string            `json:"base_url,omitempty"`
-	ExpiresAtUnix int64             `json:"expires_at_unix"`
-	CageIdentity  *EdgeCageIdentity `json:"cage_identity,omitempty"`
+	AccountID          int64             `json:"account_id"`
+	Platform           string            `json:"platform"`
+	AccountType        string            `json:"account_type"`
+	Headers            map[string]string `json:"headers"`
+	BaseURL            string            `json:"base_url,omitempty"`
+	ExpiresAtUnix      int64             `json:"expires_at_unix"`
+	AccountConcurrency int               `json:"account_concurrency,omitempty"`
+	PolicyVersion      int64             `json:"policy_version,omitempty"`
+	CageIdentity       *EdgeCageIdentity `json:"cage_identity,omitempty"`
 }
 
 const (
@@ -290,20 +294,30 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 
 	var cageRow *AccountCage
 	if cages != nil {
-		if c, cErr := cages.GetActiveCageByAccountID(ctx, acc.ID); cErr == nil && c != nil {
+		c, cErr := cages.GetActiveCageByAccountID(ctx, acc.ID)
+		if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: account cage identity lookup failed: %v", ErrEdgeCredentialUnavailable, cErr)
+		}
+		if c != nil {
 			cageRow = c
 		}
 	}
 	cageIdentity := buildEdgeCageIdentity(acc, credAcc, cageRow)
+	policyVersion := acc.UpdatedAt.UnixNano()
+	if credAcc != nil && credAcc.UpdatedAt.UnixNano() > policyVersion {
+		policyVersion = credAcc.UpdatedAt.UnixNano()
+	}
 
 	return &EdgeUpstreamCredential{
-		AccountID:     acc.ID,
-		Platform:      acc.Platform,
-		AccountType:   credAcc.Type,
-		Headers:       headers,
-		BaseURL:       baseURL,
-		ExpiresAtUnix: exp.Unix(),
-		CageIdentity:  cageIdentity,
+		AccountID:          acc.ID,
+		Platform:           acc.Platform,
+		AccountType:        credAcc.Type,
+		Headers:            headers,
+		BaseURL:            baseURL,
+		ExpiresAtUnix:      exp.Unix(),
+		AccountConcurrency: acc.Concurrency,
+		PolicyVersion:      policyVersion,
+		CageIdentity:       cageIdentity,
 	}, nil
 }
 
