@@ -925,6 +925,33 @@ impl OutboxWal {
             unpersisted_order.retain(|id| unpersisted.contains_key(id));
         }
         if matched.is_empty() {
+            if unpersisted_removed
+                && self.degraded.load(Ordering::Acquire)
+                && self.recover_degraded_locked(&mut inner)
+            {
+                self.degraded.store(false, Ordering::Release);
+            }
+            return Ok(());
+        }
+        if self.degraded.load(Ordering::Acquire) || inner.file.is_none() {
+            // NEVER append durable ACK lines onto an unrepaired/torn WAL! Drop Central-ACKed IDs
+            // from in-memory pending and atomically rewrite a clean WAL via compact_locked().
+            for id in &matched {
+                if inner.pending.remove(id).is_some() {
+                    inner.acked_count += 1;
+                }
+            }
+            let OutboxInner {
+                ref mut order,
+                ref pending,
+                ..
+            } = *inner;
+            order.retain(|id| pending.contains_key(id));
+            if let Err(err) = self.compact_locked(&mut inner) {
+                self.degraded.store(true, Ordering::Release);
+                return Err(err);
+            }
+            self.degraded.store(false, Ordering::Release);
             return Ok(());
         }
         let ent = OutboxEntry {
@@ -947,9 +974,7 @@ impl OutboxWal {
             ..
         } = *inner;
         order.retain(|id| pending.contains_key(id));
-        if self.degraded.load(Ordering::Acquire) && self.recover_degraded_locked(&mut inner) {
-            self.degraded.store(false, Ordering::Release);
-        } else if inner.acked_count >= self.compact_hint || inner.pending.is_empty() {
+        if inner.acked_count >= self.compact_hint || inner.pending.is_empty() {
             self.compact_locked(&mut inner)?;
         }
         Ok(())
@@ -989,8 +1014,18 @@ impl OutboxWal {
             tmp.sync_all()?;
         }
         inner.file = None;
-        fs::rename(&tmp_path, &self.path)?;
-        inner.file = Some(open_append_0600(&self.path)?);
+        // Once the active writer handle is closed, ANY subsequent failure (rename, parent-dir
+        // fsync, or reopen) MUST mark the WAL degraded and wake periodic recovery so landing
+        // admission NEVER stays open with a closed writer and fallback receipts are NOT promoted!
+        let fail_after_close = |err: std::io::Error| -> WalError {
+            self.degraded.store(true, Ordering::Release);
+            self.notify.notify_one();
+            WalError::Io(err)
+        };
+        fs::rename(&tmp_path, &self.path).map_err(fail_after_close)?;
+        sync_parent_dir(&self.path).map_err(fail_after_close)?;
+        let f = open_append_0600(&self.path).map_err(fail_after_close)?;
+        inner.file = Some(f);
         let promoted_order = std::mem::take(&mut inner.unpersisted_order);
         for id in promoted_order {
             if let Some(r) = inner.unpersisted.remove(&id) {
@@ -1080,6 +1115,12 @@ fn append_durable<T: Serialize>(file: &mut Option<File>, rec: &T) -> Result<(), 
         return Err(WalError::Io(err));
     }
     Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let d = File::open(dir)?;
+    d.sync_all()
 }
 
 fn open_append_0600(path: &Path) -> std::io::Result<File> {
@@ -1285,9 +1326,55 @@ mod tests {
         let mut ok_rcpt = bad_ts_rcpt;
         ok_rcpt.receipt_id = "r-retained-on-io-err".into();
         ok_rcpt.created_at = 1;
-        assert!(fail_outbox.append(ok_rcpt).is_err());
+        assert!(fail_outbox.append(ok_rcpt.clone()).is_err());
         assert!(fail_outbox.is_degraded());
         assert_eq!(fail_outbox.pending_count(), 1);
         assert_eq!(fail_outbox.pending()[0].receipt_id, "r-retained-on-io-err");
+
+        // R16 P1 regressions:
+        // 1) Degraded ack with a torn tail on disk MUST atomically compact instead of appending
+        //    an ACK onto the torn line, preserving clean restart replay!
+        let torn_ack_path = dir.path().join("torn_ack.wal");
+        let torn_ack = OutboxWal::open(&torn_ack_path).unwrap();
+        let mut r1 = ok_rcpt.clone();
+        r1.receipt_id = "r-torn-1".into();
+        let mut r2 = ok_rcpt.clone();
+        r2.receipt_id = "r-torn-2".into();
+        torn_ack.append(r1).unwrap();
+        torn_ack.append(r2).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&torn_ack_path).unwrap();
+            f.write_all(br#"{"op":"put","receipt":{"receipt_id":"torn-tail"#)
+                .unwrap();
+        }
+        torn_ack.degraded.store(true, Ordering::Release);
+        torn_ack.ack(&["r-torn-1".into()]).unwrap();
+        assert!(!torn_ack.is_degraded());
+        drop(torn_ack);
+        let reopened = OutboxWal::open(&torn_ack_path).unwrap();
+        assert_eq!(reopened.pending_count(), 1);
+        assert_eq!(reopened.pending()[0].receipt_id, "r-torn-2");
+
+        // 2) Compaction failure AFTER closing inner.file MUST flip is_degraded() == true so
+        //    landing admission NEVER stays open with a closed writer!
+        let closed_comp_path = dir.path().join("closed_compact.wal");
+        let closed_comp = OutboxWal::open(&closed_comp_path).unwrap();
+        let mut r3 = ok_rcpt;
+        r3.receipt_id = "r-close-compact".into();
+        closed_comp.append(r3).unwrap();
+        fs::remove_file(&closed_comp_path).unwrap();
+        fs::create_dir(&closed_comp_path).unwrap();
+        assert!(closed_comp.ack(&["r-close-compact".into()]).is_err());
+        assert!(
+            closed_comp.is_degraded(),
+            "compaction failure after closing writer MUST flip is_degraded() == true"
+        );
+        fs::remove_dir(&closed_comp_path).unwrap();
+        let _ = fs::remove_file(format!("{}.compact.tmp", closed_comp_path.display()));
+        // Recovery compaction must reopen the writer and clear is_degraded()!
+        let mut inner = closed_comp.inner.lock().unwrap();
+        assert!(closed_comp.recover_degraded_locked(&mut inner));
+        closed_comp.degraded.store(false, Ordering::Release);
+        assert!(inner.file.is_some());
     }
 }

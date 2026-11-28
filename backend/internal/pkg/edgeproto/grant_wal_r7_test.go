@@ -1,6 +1,7 @@
 package edgeproto
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -333,4 +334,89 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	if failOut.PendingCount() != 1 || failOut.Pending()[0].ReceiptID != "r-survived-disk-err" {
 		t.Fatalf("expected valid receipt to be preserved in unpersisted pending queue after disk failure")
 	}
+
+	// R16 P1 regressions:
+	// 1) Durable ACK while degraded (with a torn tail on disk!) MUST NOT append an ACK record
+	//    onto the torn tail; instead it atomically compacts to a clean WAL and stays replayable!
+	tornAckPath := filepath.Join(dir, "outbox-torn-ack.wal")
+	tornAck, err := OpenOutboxWAL(tornAckPath)
+	if err != nil {
+		t.Fatalf("open tornAck: %v", err)
+	}
+	if err := tornAck.Append(UsageReceipt{
+		ReceiptID: "r-durable-1", NodeID: 1, LeaseID: "l1", GrantID: 1, AccountID: 1,
+		Platform: "claude", IngressBytes: 5, EgressBytes: 5, TotalBytes: 10, RequestCount: 1, StatusCode: 200,
+	}); err != nil {
+		t.Fatalf("append r-durable-1: %v", err)
+	}
+	if err := tornAck.Append(UsageReceipt{
+		ReceiptID: "r-durable-2", NodeID: 1, LeaseID: "l1", GrantID: 1, AccountID: 1,
+		Platform: "claude", IngressBytes: 5, EgressBytes: 5, TotalBytes: 10, RequestCount: 1, StatusCode: 200,
+	}); err != nil {
+		t.Fatalf("append r-durable-2: %v", err)
+	}
+	// Simulate an unrolled-back torn tail at EOF while degraded=true.
+	if f, err := os.OpenFile(tornAckPath, os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+		_, _ = f.Write([]byte(`{"op":"put","receipt":{"receipt_id":"torn-partial`))
+		_ = f.Close()
+	}
+	tornAck.degraded.Store(true)
+	if err := tornAck.Ack([]string{"r-durable-1"}); err != nil {
+		t.Fatalf("degraded Ack must repair via atomic compaction instead of appending to torn tail: %v", err)
+	}
+	if tornAck.IsDegraded() {
+		t.Fatalf("expected degraded flag cleared after clean Ack compaction")
+	}
+	_ = tornAck.Close()
+	reopenedTorn, err := OpenOutboxWAL(tornAckPath)
+	if err != nil {
+		t.Fatalf("reopening compacted WAL after degraded Ack must succeed cleanly: %v", err)
+	}
+	if reopenedTorn.PendingCount() != 1 || reopenedTorn.Pending()[0].ReceiptID != "r-durable-2" {
+		t.Fatalf("expected only r-durable-2 after degraded Ack compaction, got %+v", reopenedTorn.Pending())
+	}
+	_ = reopenedTorn.Close()
+
+	// 2) Compaction failure AFTER closing writer handle MUST set IsDegraded() == true so
+	//    admission NEVER stays open with a nil writer!
+	closedCompDir := filepath.Join(dir, "closed-compact-dir")
+	if err := os.MkdirAll(closedCompDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	closedCompPath := filepath.Join(closedCompDir, "outbox.wal")
+	closedComp, err := OpenOutboxWAL(closedCompPath)
+	if err != nil {
+		t.Fatalf("open closedComp: %v", err)
+	}
+	if err := closedComp.Append(UsageReceipt{
+		ReceiptID: "r-close-compact", NodeID: 1, LeaseID: "l1", GrantID: 1, AccountID: 1,
+		Platform: "claude", IngressBytes: 1, EgressBytes: 1, TotalBytes: 2, RequestCount: 1, StatusCode: 200,
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	// Replace destination path with a directory so os.Rename(tmpPath, o.path) fails AFTER o.file is closed!
+	if err := os.Remove(closedCompPath); err != nil {
+		t.Fatalf("remove wal file: %v", err)
+	}
+	if err := os.Mkdir(closedCompPath, 0o700); err != nil {
+		t.Fatalf("mkdir obstructing target: %v", err)
+	}
+	if err := closedComp.Ack([]string{"r-close-compact"}); err == nil {
+		t.Fatalf("expected final-ACK compaction rename into directory target to fail")
+	}
+	if !closedComp.IsDegraded() {
+		t.Fatalf("compaction failure after closing writer MUST flip IsDegraded() == true so admission fails closed")
+	}
+	_ = os.Remove(closedCompPath)
+	_ = os.Remove(closedCompPath + ".compact.tmp")
+	// Once obstruction clears, FlushOnce MUST recover and clear IsDegraded() even with PendingCount()==0!
+	if _, err := closedComp.FlushOnce(context.Background(), 10, func(context.Context, []UsageReceipt) ([]string, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("recovery FlushOnce failed: %v", err)
+	}
+	if closedComp.IsDegraded() {
+		t.Fatalf("expected IsDegraded() == false after recovery FlushOnce reopened writer")
+	}
+	_ = closedComp.Close()
 }

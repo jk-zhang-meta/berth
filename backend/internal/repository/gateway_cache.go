@@ -395,7 +395,7 @@ var claimLiveControllerScript = redis.NewScript(`
 	local target = ARGV[1]
 	local owner = ARGV[2]
 	local current = redis.call('HGET', key, 'controller')
-	if current == false or current == 'closed' then
+	if current == false or current == 'closed' or current == 'closing' then
 		return 0
 	end
 	if target == 'observer' and current ~= 'pending' then
@@ -406,6 +406,19 @@ var claimLiveControllerScript = redis.NewScript(`
 		return 0
 	end
 	redis.call('HSET', key, 'controller', target, 'controller_owner', owner)
+	return 1
+`)
+
+var markLiveCallClosingScript = redis.NewScript(`
+	local key = KEYS[1]
+	if redis.call('EXISTS', key) == 0 then
+		return 0
+	end
+	local current = redis.call('HGET', key, 'controller')
+	if current == 'closed' or current == 'closing' then
+		return 0
+	end
+	redis.call('HSET', key, 'controller', 'closing', 'controller_owner', '')
 	return 1
 `)
 
@@ -523,6 +536,11 @@ func (c *gatewayCache) GetLiveController(ctx context.Context, callHash string) (
 
 func (c *gatewayCache) ReleaseLiveController(ctx context.Context, callHash, owner string) (bool, error) {
 	result, err := releaseLiveControllerScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, owner).Int()
+	return result == 1, err
+}
+
+func (c *gatewayCache) MarkLiveCallClosing(ctx context.Context, callHash string) (bool, error) {
+	result, err := markLiveCallClosingScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}).Int()
 	return result == 1, err
 }
 

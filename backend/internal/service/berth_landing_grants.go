@@ -414,18 +414,34 @@ func (s *BerthLandingGrantService) ReserveGrantByteSlice(
 	return s.store.ReserveGrantByteSlice(ctx, grantID, nodeID, requestedBytes, now)
 }
 
+// validateUsageReceipt enforces the exact field and PostgreSQL column constraints required
+// by CommitGrantUsageReceipt (used at BOTH IngestUsageOutbox pre-telemetry boundary and
+// CommitGrantUsageReceipt so an invalid receipt can never trigger billing before rejection).
+func validateUsageReceipt(receipt edgeproto.UsageReceipt) error {
+	if strings.TrimSpace(receipt.ReceiptID) == "" || receipt.NodeID <= 0 {
+		return ErrLandingGrantInvalid
+	}
+	if receipt.GrantID < 0 || receipt.UserID < 0 || receipt.APIKeyID < 0 ||
+		receipt.AccountID < 0 || receipt.WorkSessionID < 0 ||
+		receipt.IngressBytes < 0 || receipt.EgressBytes < 0 || receipt.TotalBytes < 0 ||
+		receipt.IngressBytes > math.MaxInt64-receipt.EgressBytes ||
+		receipt.InputTokens < 0 || receipt.InputTokens > math.MaxInt32 ||
+		receipt.OutputTokens < 0 || receipt.OutputTokens > math.MaxInt32 ||
+		receipt.CacheCreationTokens < 0 || receipt.CacheCreationTokens > math.MaxInt32 ||
+		receipt.CacheReadTokens < 0 || receipt.CacheReadTokens > math.MaxInt32 ||
+		receipt.RequestCount < 0 || receipt.RequestCount > math.MaxInt32 ||
+		receipt.TTFTMs < 0 || receipt.TTFTMs > math.MaxInt32 ||
+		receipt.DurationMs < 0 || receipt.DurationMs > math.MaxInt32 ||
+		receipt.StatusCode < 0 || receipt.StatusCode > math.MaxInt32 {
+		return ErrLandingGrantInvalid
+	}
+	return nil
+}
+
 // CommitGrantUsageReceipt idempotently persists a Landing usage receipt keyed by receipt_id
 // and settles reserved/used byte counters on both the grant and edge node.
 func (s *BerthLandingGrantService) CommitGrantUsageReceipt(ctx context.Context, receipt edgeproto.UsageReceipt) (*GrantUsageCommitResult, error) {
-	if strings.TrimSpace(receipt.ReceiptID) == "" || receipt.GrantID <= 0 || receipt.NodeID <= 0 {
-		return nil, ErrLandingGrantInvalid
-	}
-	if receipt.IngressBytes < 0 || receipt.EgressBytes < 0 || receipt.TotalBytes < 0 ||
-		receipt.InputTokens < 0 || receipt.OutputTokens < 0 ||
-		receipt.CacheCreationTokens < 0 || receipt.CacheReadTokens < 0 {
-		return nil, ErrLandingGrantInvalid
-	}
-	if receipt.IngressBytes > math.MaxInt64-receipt.EgressBytes {
+	if err := validateUsageReceipt(receipt); err != nil || receipt.GrantID <= 0 {
 		return nil, ErrLandingGrantInvalid
 	}
 	if receipt.TotalBytes == 0 {
@@ -2068,6 +2084,9 @@ func (m *MemoryLandingGrantStore) CommitGrantUsageReceipt(_ context.Context, rec
 	g, ok := m.grants[receipt.GrantID]
 	if !ok {
 		return nil, ErrLandingGrantNotFound
+	}
+	if g.NodeID != receipt.NodeID {
+		return nil, ErrLandingGrantForbidden
 	}
 	if _, dup := m.seenReceipts[receipt.ReceiptID]; dup {
 		g.computeRemaining()

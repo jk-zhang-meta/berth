@@ -158,7 +158,8 @@ func (s *liveTestStore) ClaimLiveController(_ context.Context, callHash, control
 	if s.claimErr != nil {
 		return false, s.claimErr
 	}
-	if s.record == nil || s.record.CallHash != callHash || s.record.Controller == LiveControllerClosed {
+	if s.record == nil || s.record.CallHash != callHash ||
+		s.record.Controller == LiveControllerClosed || s.record.Controller == LiveControllerClosing {
 		return false, nil
 	}
 	if controller == LiveControllerObserver && s.record.Controller != LiveControllerPending {
@@ -200,6 +201,18 @@ func (s *liveTestStore) GetLiveController(_ context.Context, callHash string) (s
 		return "", ErrLiveCallNotFound
 	}
 	return s.record.Controller, nil
+}
+
+func (s *liveTestStore) MarkLiveCallClosing(_ context.Context, callHash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.record == nil || s.record.CallHash != callHash ||
+		s.record.Controller == LiveControllerClosed || s.record.Controller == LiveControllerClosing {
+		return false, nil
+	}
+	s.record.Controller = LiveControllerClosing
+	s.record.ControllerOwner = ""
+	return true, nil
 }
 
 func (s *liveTestStore) MarkLiveCallClosed(_ context.Context, callHash string, _ time.Duration) (bool, error) {

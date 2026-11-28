@@ -11,6 +11,7 @@ const (
 	LiveControllerPending  = "pending"
 	LiveControllerObserver = "observer"
 	LiveControllerProxy    = "proxy"
+	LiveControllerClosing  = "closing"
 	LiveControllerClosed   = "closed"
 )
 
@@ -85,6 +86,7 @@ type LiveCallStore interface {
 	ClaimLiveController(ctx context.Context, callHash, controller, owner string) (bool, error)
 	ReleaseLiveController(ctx context.Context, callHash, owner string) (bool, error)
 	GetLiveController(ctx context.Context, callHash string) (string, error)
+	MarkLiveCallClosing(ctx context.Context, callHash string) (bool, error)
 	MarkLiveCallClosed(ctx context.Context, callHash string, ttl time.Duration) (bool, error)
 }
 

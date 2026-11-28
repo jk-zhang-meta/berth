@@ -119,3 +119,102 @@ func TestEdgeReceiptCostCalculationAndZeroGuard(t *testing.T) {
 	require.Equal(t, 50, r.OutputTokens)
 	require.Equal(t, 25, r.CacheReadTokens)
 }
+
+type failingCommitGrantStore struct {
+	BerthLandingGrantStore
+	commitErr error
+}
+
+func (f *failingCommitGrantStore) CommitGrantUsageReceipt(ctx context.Context, receipt edgeproto.UsageReceipt) (*GrantUsageCommitResult, error) {
+	if f.commitErr != nil {
+		return nil, f.commitErr
+	}
+	return f.BerthLandingGrantStore.CommitGrantUsageReceipt(ctx, receipt)
+}
+
+func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuyer(t *testing.T) {
+	ctx := context.Background()
+	zones := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zones)
+	var revSeq int64 = 1
+	memGrantStore := NewMemoryLandingGrantStore(zones, &revSeq)
+	failStore := &failingCommitGrantStore{BerthLandingGrantStore: memGrantStore}
+	grantSvc := NewBerthLandingGrantServiceWithStore(failStore)
+
+	node1, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "edge-val-1", ZoneID: 1, Roles: []string{EdgeRoleLanding},
+		PublicAddr: "198.51.100.21:8443", ExitCountryCode: "US", ExitTimezone: "America/Los_Angeles",
+		Status: EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	node2, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "edge-val-2", ZoneID: 1, Roles: []string{EdgeRoleLanding},
+		PublicAddr: "198.51.100.22:8443", ExitCountryCode: "US", ExitTimezone: "America/Los_Angeles",
+		Status: EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	grantNode1, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{
+		NodeID: node1.ID, GranteeUserID: 1, MaxBytes: 10 * 1024 * 1024,
+	})
+	require.NoError(t, err)
+
+	// Attach a strict sqlmock DB with ZERO expected queries for invalid/spoofed cases so ANY
+	// attempt to debit a buyer or mutate telemetry before validation/ownership fails loudly!
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(NewMemoryEdgeLeaseStore(&revSeq), zoneSvc, grantSvc, nil, nil, "")
+	leaseSvc.SetEdgeUsageTelemetry(db, nil, nil)
+
+	// 1) Whitespace-only receipt ID -> ErrLandingGrantInvalid, ZERO DB queries!
+	acked, err := leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "   \t  ", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "11111111-1111-4111-8111-111111111111",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 100,
+	}})
+	require.ErrorIs(t, err, ErrLandingGrantInvalid)
+	require.Empty(t, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 2) Negative RequestCount (PostgreSQL CHECK constraint) -> ErrLandingGrantInvalid, ZERO DB queries!
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-neg-req-count", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "11111111-1111-4111-8111-111111111111",
+		StatusCode: 200, RequestCount: -1, TotalBytes: 100,
+	}})
+	require.ErrorIs(t, err, ErrLandingGrantInvalid)
+	require.Empty(t, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 3) Cross-node spoofed GrantID (node2 submitting receipt for node1's grant) -> ErrLandingGrantForbidden, ZERO DB queries!
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node2.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-cross-node-spoof", NodeID: node2.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "11111111-1111-4111-8111-111111111111",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 100,
+	}})
+	require.ErrorIs(t, err, ErrLandingGrantForbidden)
+	require.Empty(t, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 4) Settlement failure in CommitGrantUsageReceipt -> NO marketplace debit transaction executed!
+	failStore.commitErr = ErrLandingGrantForbidden
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("11111111-1111-4111-8111-111111111111").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	// Notice: NO BEGIN / UPDATE users SET balance / berth_marketplace_orders queries expected!
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-commit-rejected", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "11111111-1111-4111-8111-111111111111",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 100, TotalCost: 1.25,
+	}})
+	require.ErrorIs(t, err, ErrLandingGrantForbidden)
+	require.Empty(t, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

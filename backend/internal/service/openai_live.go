@@ -405,7 +405,13 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		default:
 		}
 		if postSaveUnsafe {
-			_, _ = store.MarkLiveCallClosed(context.Background(), record.CallHash, liveClosedRecordTTL)
+			// Mark admission closed (`closing`, NOT `closed`) so no client/observer can claim
+			// or attach to this call while confirmLiveCloseAndFinalizeWithHandoff actively retries
+			// provider teardown and finalizeLiveCall transitions `closing -> closed` (`first=true`)
+			// to release the lease and write the usage log once provider closure is confirmed!
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
+			_, _ = store.MarkLiveCallClosing(closeCtx, record.CallHash)
+			closeCancel()
 			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, false)
 			return nil, ErrLiveUnavailable
 		}
@@ -692,7 +698,7 @@ func (s *OpenAIGatewayService) GetLiveCallForIdentity(
 		record.GroupID != liveGroupID(identity.GroupID) {
 		return nil, ErrLiveIdentityMismatch
 	}
-	if record.Controller == LiveControllerClosed {
+	if record.Controller == LiveControllerClosed || record.Controller == LiveControllerClosing {
 		return nil, ErrLiveCallNotFound
 	}
 	return record, nil
@@ -882,7 +888,7 @@ func (s *OpenAIGatewayService) handoffFromProxyWithKeepAlive(
 	if !released {
 		ctrl, gErr := store.GetLiveController(context.Background(), record.CallHash)
 		if errors.Is(gErr, ErrLiveCallNotFound) ||
-			(gErr == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
+			(gErr == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
 			if stopHandoff != nil {
 				stopHandoff()
 			}
@@ -1345,17 +1351,33 @@ func (s *OpenAIGatewayService) confirmLiveCloseAndFinalizeWithHandoff(
 		}
 		s.finalizeLiveCall(record)
 	}
+	store, _ := s.liveStore()
+	hardExpiry := s.liveProviderHardExpiry(record)
+	boundedRedisCtx := func() (context.Context, context.CancelFunc) {
+		timeout := liveRedisOperationTimeout
+		if rem := time.Until(hardExpiry); rem > 0 && rem < timeout {
+			timeout = rem
+		}
+		return context.WithTimeout(context.Background(), timeout)
+	}
+	markAdmissionClosing := func() {
+		if releaseDirectlyIfUnstored || store == nil {
+			return
+		}
+		ctx, cancel := boundedRedisCtx()
+		_, _ = store.MarkLiveCallClosing(ctx, record.CallHash)
+		cancel()
+	}
+	markAdmissionClosing()
 	if s.tryConfirmLiveProviderClose(record) {
 		finishRelease()
 		return
 	}
-	hardExpiry := s.liveProviderHardExpiry(record)
 	if wait := time.Until(hardExpiry); wait > 0 {
 		hardTimer := time.NewTimer(wait)
 		defer hardTimer.Stop()
 		retryTicker := time.NewTicker(liveObserverRetryInterval)
 		defer retryTicker.Stop()
-		store, _ := s.liveStore()
 		for {
 			select {
 			case <-hardTimer.C:
@@ -1363,10 +1385,17 @@ func (s *OpenAIGatewayService) confirmLiveCloseAndFinalizeWithHandoff(
 				finishRelease()
 				return
 			case <-retryTicker.C:
-				if !releaseDirectlyIfUnstored && store != nil {
-					ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
+				if !releaseDirectlyIfUnstored && store != nil && time.Now().Before(hardExpiry) {
+					getCtx, getCancel := boundedRedisCtx()
+					ctrl, err := store.GetLiveController(getCtx, record.CallHash)
+					getCancel()
+					// Exit early ONLY when provider finalization actually completed (`closed` or gone);
+					// `closing` means admission is blocked while THIS worker continues provider close retries!
 					if errors.Is(err, ErrLiveCallNotFound) || (err == nil && ctrl == LiveControllerClosed) {
 						return
+					}
+					if err == nil && ctrl != LiveControllerClosing {
+						markAdmissionClosing()
 					}
 				}
 				if s.tryConfirmLiveProviderClose(record) {
@@ -1525,11 +1554,16 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 					anyReleased := false
 					var remaining []string
 					for i, owner := range pendingOwners {
-						if !time.Now().Before(hardExpiry) {
+						rem := time.Until(hardExpiry)
+						if rem <= 0 {
 							remaining = append(remaining, pendingOwners[i:]...)
 							break
 						}
-						relCtx, relCancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
+						opTimeout := liveRedisOperationTimeout
+						if rem < opTimeout {
+							opTimeout = rem
+						}
+						relCtx, relCancel := context.WithTimeout(context.Background(), opTimeout)
 						released, relErr := store.ReleaseLiveController(relCtx, record.CallHash, owner)
 						relCancel()
 						if relErr != nil {
@@ -1557,22 +1591,30 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 							continue
 						}
 					} else if ownersEmpty {
-						ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
-						if errors.Is(err, ErrLiveCallNotFound) ||
-							(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
-							if tryFinish() {
-								return
+						if rem := time.Until(hardExpiry); rem > 0 {
+							getTimeout := liveRedisOperationTimeout
+							if rem < getTimeout {
+								getTimeout = rem
 							}
-							continue
-						}
-						if err == nil && ctrl == LiveControllerPending {
-							if !leaseLost && time.Now().Before(record.ExpiresAt) {
+							getCtx, getCancel := context.WithTimeout(context.Background(), getTimeout)
+							ctrl, err := store.GetLiveController(getCtx, record.CallHash)
+							getCancel()
+							if errors.Is(err, ErrLiveCallNotFound) ||
+								(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
 								if tryFinish() {
-									handedOff = true
-									s.observeLiveCallWithHandoff(record, stopKeeper)
 									return
 								}
 								continue
+							}
+							if err == nil && ctrl == LiveControllerPending {
+								if !leaseLost && time.Now().Before(record.ExpiresAt) {
+									if tryFinish() {
+										handedOff = true
+										s.observeLiveCallWithHandoff(record, stopKeeper)
+										return
+									}
+									continue
+								}
 							}
 						}
 					}
@@ -1644,9 +1686,18 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 					return
 				}
 			case <-retryTicker.C:
-				if store != nil {
+				if store != nil && time.Now().Before(hardExpiry) {
+					boundedCtx := func() (context.Context, context.CancelFunc) {
+						opTimeout := liveRedisOperationTimeout
+						if rem := time.Until(hardExpiry); rem > 0 && rem < opTimeout {
+							opTimeout = rem
+						}
+						return context.WithTimeout(context.Background(), opTimeout)
+					}
 					if staleProxyOwner != "" {
-						released, relErr := store.ReleaseLiveController(context.Background(), record.CallHash, staleProxyOwner)
+						relCtx, relCancel := boundedCtx()
+						released, relErr := store.ReleaseLiveController(relCtx, record.CallHash, staleProxyOwner)
+						relCancel()
 						if relErr == nil {
 							if released {
 								if !leaseLost && time.Now().Before(record.ExpiresAt) {
@@ -1655,10 +1706,12 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 									return
 								}
 								staleProxyOwner = ""
-							} else {
-								ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
+							} else if time.Now().Before(hardExpiry) {
+								getCtx, getCancel := boundedCtx()
+								ctrl, err := store.GetLiveController(getCtx, record.CallHash)
+								getCancel()
 								if errors.Is(err, ErrLiveCallNotFound) ||
-									(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
+									(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
 									return
 								}
 								if err == nil && ctrl == LiveControllerPending {
@@ -1672,11 +1725,13 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 							}
 						}
 					} else {
-						ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
+						getCtx, getCancel := boundedCtx()
+						ctrl, err := store.GetLiveController(getCtx, record.CallHash)
+						getCancel()
 						if errors.Is(err, ErrLiveCallNotFound) {
 							return
 						}
-						if err == nil && (ctrl == LiveControllerProxy || ctrl == LiveControllerClosed) {
+						if err == nil && (ctrl == LiveControllerProxy || ctrl == LiveControllerClosed || ctrl == LiveControllerClosing) {
 							return
 						}
 					}

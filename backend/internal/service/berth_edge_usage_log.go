@@ -44,25 +44,25 @@ func edgeUsageRequestID(receiptID string) string {
 
 // prepareEdgeReceiptTelemetry computes token pricing, updates accounts.last_used_at, and
 // mirrors token-bearing API-key Edge receipts into usage_logs (setting receipt.UsageLogID so
-// account today-stats queries never double-count). All operations are best-effort and idempotent.
-func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context, r *edgeproto.UsageReceipt) {
+// account today-stats queries never double-count). Marketplace buyer billing runs separately
+// via applyEdgeMarketplaceOrderDebit strictly AFTER CommitGrantUsageReceipt succeeds.
+func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context, r *edgeproto.UsageReceipt) time.Time {
+	eventAt := time.Now()
+	if r != nil && r.CreatedAtUnix > 0 {
+		eventAt = time.Unix(r.CreatedAtUnix, 0)
+	}
 	if r == nil || r.AccountID <= 0 {
-		return
+		return eventAt
 	}
 	// Only successful upstream exchanges count toward usage telemetry / last_used_at.
 	if r.StatusCode <= 0 || r.StatusCode >= 400 {
-		return
+		return eventAt
 	}
 
 	s.mu.RLock()
 	db := s.telemetryDB
 	billing := s.billingSvc
 	s.mu.RUnlock()
-
-	eventAt := time.Now()
-	if r.CreatedAtUnix > 0 {
-		eventAt = time.Unix(r.CreatedAtUnix, 0)
-	}
 
 	accountRateMultiplier := 1.0
 	if db != nil {
@@ -103,16 +103,25 @@ func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context,
 		}
 	}
 
-	// Debit marketplace rental order usage for Berth Edge sessions bound to an
-	// active marketplace rental order (R-2), preventing free USD spend over Edge.
+	// Read-only marketplace order rate preview for ActualCost when no API-key mirror overrides it;
+	// the actual buyer debit transaction runs strictly AFTER CommitGrantUsageReceipt succeeds!
 	if db != nil && r.TotalCost > 0 && strings.TrimSpace(r.LeaseID) != "" {
-		s.debitEdgeMarketplaceOrderUsage(ctx, db, r, eventAt)
+		var orderRateMult sql.NullFloat64
+		if err := db.QueryRowContext(ctx, `
+			SELECT COALESCE(o.usage_rate_multiplier, 1.0)
+			FROM berth_work_session_leases l
+			JOIN berth_marketplace_orders o ON o.id = l.marketplace_order_id
+			WHERE l.lease_id = $1`, strings.TrimSpace(r.LeaseID)).Scan(&orderRateMult); err == nil && orderRateMult.Valid && orderRateMult.Float64 > 0 {
+			if billed := QuantizeUsageBillingAmount(r.TotalCost * orderRateMult.Float64); billed > 0 {
+				r.ActualCost = billed
+			}
+		}
 	}
 
 	// Mirror token-bearing API-key Edge requests into usage_logs so Admin Usage / Dashboard /
 	// Account Stats Modal also show complete request-level telemetry with zero double counting.
 	if db == nil || r.UserID <= 0 || r.APIKeyID <= 0 || totalTokens <= 0 {
-		return
+		return eventAt
 	}
 
 	var groupID sql.NullInt64
@@ -126,7 +135,7 @@ func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context,
 	).Scan(&groupID, &keyRateMult)
 	if err != nil {
 		// API key was hard-deleted or does not belong to user; keep stats on berth_landing_node_grant_usage only.
-		return
+		return eventAt
 	}
 
 	userRateMult := 1.0
@@ -185,7 +194,7 @@ func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context,
 	).Scan(&insertedID)
 	if err == nil && insertedID > 0 {
 		r.UsageLogID = insertedID
-		return
+		return eventAt
 	}
 	if err == sql.ErrNoRows {
 		// Duplicate replay: resolve existing usage_logs.id so grant_usage links cleanly.
@@ -193,11 +202,27 @@ func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context,
 		if qErr := db.QueryRowContext(ctx, `SELECT id FROM usage_logs WHERE request_id = $1 AND api_key_id = $2`, reqID, r.APIKeyID).Scan(&existingID); qErr == nil && existingID > 0 {
 			r.UsageLogID = existingID
 		}
-		return
+		return eventAt
 	}
 	if err != nil {
 		log.Printf("[BerthEdge] usage_logs mirror skipped for receipt %s (account=%d): %v", r.ReceiptID, r.AccountID, err)
 	}
+	return eventAt
+}
+
+// applyEdgeMarketplaceOrderDebit runs the idempotent marketplace buyer balance / quota debit
+// ONLY after receipt validation and grant settlement succeed.
+func (s *BerthEdgeLeaseService) applyEdgeMarketplaceOrderDebit(ctx context.Context, r *edgeproto.UsageReceipt, eventAt time.Time) {
+	if r == nil || r.AccountID <= 0 || r.StatusCode <= 0 || r.StatusCode >= 400 || r.TotalCost <= 0 || strings.TrimSpace(r.LeaseID) == "" {
+		return
+	}
+	s.mu.RLock()
+	db := s.telemetryDB
+	s.mu.RUnlock()
+	if db == nil {
+		return
+	}
+	s.debitEdgeMarketplaceOrderUsage(ctx, db, r, eventAt)
 }
 
 // debitEdgeMarketplaceOrderUsage idempotently charges a Berth Edge usage receipt

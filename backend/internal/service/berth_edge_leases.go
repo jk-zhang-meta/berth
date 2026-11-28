@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1378,21 +1377,33 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 		if r.NodeID != nodeID {
 			continue
 		}
-		// Validate receipt bounds BEFORE any persistent telemetry / marketplace billing work so
-		// an invalid receipt can NEVER commit a buyer debit and later fail grant settlement!
-		if r.GrantID < 0 || r.UserID < 0 || r.APIKeyID < 0 || r.AccountID < 0 || r.WorkSessionID < 0 ||
-			r.InputTokens < 0 || r.OutputTokens < 0 || r.CacheCreationTokens < 0 || r.CacheReadTokens < 0 ||
-			r.IngressBytes < 0 || r.EgressBytes < 0 || r.TotalBytes < 0 ||
-			r.IngressBytes > math.MaxInt64-r.EgressBytes {
-			return acked, ErrLandingGrantInvalid
+		// Enforce the EXACT validation parity with CommitGrantUsageReceipt (trimmed ReceiptID,
+		// RequestCount >= 0 && <= MaxInt32, int32 bounds, non-negative IDs/tokens/bytes, no byte
+		// overflow) AND grant ownership BEFORE any telemetry or billing side effects!
+		if err := validateUsageReceipt(r); err != nil {
+			return acked, err
 		}
-		s.prepareEdgeReceiptTelemetry(ctx, &r)
+		if r.GrantID > 0 && s.grants != nil {
+			grant, gErr := s.grants.GetGrant(ctx, r.GrantID)
+			if gErr != nil {
+				if errors.Is(gErr, ErrLandingGrantNotFound) {
+					// Deleted/orphaned grant is a permanent failure: ACK so the Edge OutboxWAL
+					// never head-of-line blocks subsequent valid receipts forever, with ZERO debit.
+					acked = append(acked, r.ReceiptID)
+					continue
+				}
+				return acked, gErr
+			}
+			if grant == nil || grant.NodeID != r.NodeID {
+				return acked, ErrLandingGrantForbidden
+			}
+		}
+		eventAt := s.prepareEdgeReceiptTelemetry(ctx, &r)
 		if r.GrantID > 0 && s.grants != nil {
 			res, err := s.grants.CommitGrantUsageReceipt(ctx, r)
 			if err != nil {
 				if errors.Is(err, ErrLandingGrantNotFound) {
-					// Deleted/orphaned grant is a permanent failure: ACK so the Edge OutboxWAL
-					// never head-of-line blocks subsequent valid receipts forever.
+					// Raced grant deletion before commit: ACK without wedging WAL, with ZERO debit.
 					acked = append(acked, r.ReceiptID)
 					continue
 				}
@@ -1404,6 +1415,9 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 		} else {
 			anyCommitted = true
 		}
+		// Execute marketplace buyer balance / quota debit ONLY AFTER grant settlement succeeds
+		// (idempotently keyed by receipt_id) so a settlement rejection can NEVER debit a buyer!
+		s.applyEdgeMarketplaceOrderDebit(ctx, &r, eventAt)
 		acked = append(acked, r.ReceiptID)
 	}
 	if anyCommitted || len(acked) > 0 {

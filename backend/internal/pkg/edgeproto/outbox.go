@@ -457,6 +457,26 @@ func (o *OutboxWAL) Ack(receiptIDs []string) error {
 		o.unpersistedOrder = kept
 	}
 	if len(matched) == 0 {
+		if unpersistedMatched && o.degraded.Load() && o.retryUnpersistedLocked() {
+			o.degraded.Store(false)
+		}
+		return nil
+	}
+	if o.degraded.Load() || o.file == nil {
+		// NEVER append durable ACK lines onto an unrepaired/torn WAL! Remove Central-ACKed IDs
+		// from in-memory pending and atomically rewrite a clean WAL via compactLocked() instead.
+		// If compaction fails, the old WAL stays untouched (no torn-tail line termination!) and
+		// degraded remains true until disk recovers.
+		for _, id := range matched {
+			delete(o.pending, id)
+			o.ackedCount++
+		}
+		o.rebuildOrderLocked()
+		if err := o.compactLocked(); err != nil {
+			o.degraded.Store(true)
+			return err
+		}
+		o.degraded.Store(false)
 		return nil
 	}
 	if err := o.writeDurableLocked(outboxEntry{Op: "ack", AckIDs: matched}); err != nil {
@@ -468,14 +488,26 @@ func (o *OutboxWAL) Ack(receiptIDs []string) error {
 		o.ackedCount++
 	}
 	o.rebuildOrderLocked()
-	if o.degraded.Load() && o.retryUnpersistedLocked() {
-		o.degraded.Store(false)
-	}
 
 	if o.ackedCount >= o.compactHint || len(o.pending) == 0 {
 		return o.compactLocked()
 	}
 	return nil
+}
+
+// syncDir durably flushes directory metadata (e.g., atomic rename) to stable storage so
+// crash/power-loss recovery cannot revert a compacted WAL to its pre-rename inode.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // Compact atomically rewrites the outbox WAL keeping only un-ACKed receipts.
@@ -543,12 +575,26 @@ func (o *OutboxWAL) compactLocked() error {
 		_ = o.file.Close()
 		o.file = nil
 	}
+	// Once the active writer handle is closed, ANY subsequent failure (rename, directory fsync,
+	// or reopen) MUST mark the WAL degraded and wake periodic recovery so landing admission
+	// NEVER stays open with a closed writer and unpersisted receipts are NOT prematurely promoted!
+	failAfterClose := func(opErr error) error {
+		o.degraded.Store(true)
+		select {
+		case o.notifyCh <- struct{}{}:
+		default:
+		}
+		return opErr
+	}
 	if err := os.Rename(tmpPath, o.path); err != nil {
-		return err
+		return failAfterClose(err)
+	}
+	if err := syncDir(filepath.Dir(o.path)); err != nil {
+		return failAfterClose(err)
 	}
 	f, err := os.OpenFile(o.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return failAfterClose(err)
 	}
 	o.file = f
 	for _, id := range o.unpersistedOrder {

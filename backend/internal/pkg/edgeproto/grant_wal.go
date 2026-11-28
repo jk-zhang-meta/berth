@@ -750,6 +750,9 @@ func (w *GrantWAL) Compact() error {
 	if err := os.Rename(tmpPath, w.path); err != nil {
 		return err
 	}
+	if err := syncDir(filepath.Dir(w.path)); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err

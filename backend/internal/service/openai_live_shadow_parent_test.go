@@ -561,11 +561,16 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		t.Fatal("expected confirmLiveCloseAndFinalizeWithHandoff to close provider allocation after create lease loss")
 	}
 
-	// 9) Verify CreateLiveCall ALSO refuses to return SDP (marks mapping closed & tears down
-	//    provider allocation) when definite lease loss occurs DURING SaveLiveCall!
+	// 9) Verify CreateLiveCall refuses to return SDP when lease loss occurs DURING SaveLiveCall,
+	//    marks admission `closing` (blocking GetLiveCallForIdentity & ClaimLiveController) WITHOUT
+	//    marking `closed`, keeps retrying provider teardown after a failed first close attempt,
+	//    and once provider close is confirmed transitions `closing -> closed` (`first=true`) to
+	//    explicitly release the Live lease AND write the usage log!
 	saveEvictCloseDone := make(chan struct{})
 	var saveEvictOnce sync.Once
+	var saveEvictDialAttempts atomic.Int32
 	var saveEvictDialURL atomic.Value
+	saveEvictUsageRepo := &liveTestUsageRepo{}
 	saveEvictStore := &liveTestStore{
 		GatewayCache: &schedulerTestGatewayCache{},
 		onSave: func() {
@@ -590,16 +595,24 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		cfg:                   createCfg,
 		cache:                 saveEvictStore,
 		concurrencyService:    concSvc,
+		usageLogRepo:          saveEvictUsageRepo,
 		httpUpstream:          okCreateUpstream,
 		liveAttestation:       liveAttestationStub{header: `{"v":1,"s":0,"t":"v1.test"}`},
 		liveAttestationCipher: attestationCipher,
 		accountRepo:           schedulerTestOpenAIAccountRepo{accounts: []Account{*createAccount}},
 		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, targetURL string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
 			saveEvictDialURL.Store(targetURL)
+			attempt := saveEvictDialAttempts.Add(1)
+			if attempt == 1 {
+				// First provider-close attempt fails (unconfirmed 500): worker MUST NOT treat
+				// admission-closed (`closing`) as finalized and MUST retry provider close!
+				return nil, http.StatusInternalServerError, nil, errors.New("500 transient provider error")
+			}
 			saveEvictOnce.Do(func() { close(saveEvictCloseDone) })
 			return nil, http.StatusNotFound, nil, errors.New("404 closed")
 		}),
 	}
+	releasesBeforeSaveLoss := cache.releases.Load()
 	createdSaveLost, errSaveLost := svcSaveLoss.CreateLiveCall(
 		context.Background(),
 		&LiveCallRequest{SDP: "v=0\r\n", Session: []byte(`{"model":"gpt-live"}`)},
@@ -608,15 +621,29 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 	)
 	require.Nil(t, createdSaveLost, "CreateLiveCall MUST NOT return SDP after lease loss during SaveLiveCall")
 	require.ErrorIs(t, errSaveLost, ErrLiveUnavailable)
-	savedRec, savedErr := saveEvictStore.GetLiveCall(context.Background(), hashLiveCallID("call_lost_during_save"))
-	require.True(t, errors.Is(savedErr, ErrLiveCallNotFound) || (savedErr == nil && savedRec.Controller == LiveControllerClosed),
-		"mapping saved before post-save loss check must be marked closed")
+	// Admission MUST be blocked immediately even while provider close is still retrying (`closing`).
+	_, admitErr := svcSaveLoss.GetLiveCallForIdentity(context.Background(), "call_lost_during_save", LiveCallIdentity{UserID: 1, APIKeyID: 10})
+	require.ErrorIs(t, admitErr, ErrLiveCallNotFound, "admission-closed call must not be attachable via GetLiveCallForIdentity")
+	claimedWhileClosing, claimCloseErr := saveEvictStore.ClaimLiveController(context.Background(), hashLiveCallID("call_lost_during_save"), LiveControllerProxy, "hijack-owner")
+	require.NoError(t, claimCloseErr)
+	require.False(t, claimedWhileClosing, "admission-closed call must reject ClaimLiveController")
 	select {
 	case <-saveEvictCloseDone:
 		require.Contains(t, saveEvictDialURL.Load().(string), "call_lost_during_save")
+		require.GreaterOrEqual(t, saveEvictDialAttempts.Load(), int32(2), "close worker must retry provider close after unconfirmed first attempt while controller=closing")
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected provider close dial after lease loss during SaveLiveCall")
+		t.Fatal("expected provider close retry after failed first attempt during SaveLiveCall loss")
 	}
+	require.Eventually(t, func() bool {
+		rec, err := saveEvictStore.GetLiveCall(context.Background(), hashLiveCallID("call_lost_during_save"))
+		if err != nil || rec.Controller != LiveControllerClosed {
+			return false
+		}
+		saveEvictUsageRepo.mu.Lock()
+		nLogs := len(saveEvictUsageRepo.logs)
+		saveEvictUsageRepo.mu.Unlock()
+		return cache.releases.Load() > releasesBeforeSaveLoss && nLogs == 1
+	}, 2*time.Second, 15*time.Millisecond, "confirmed close after closing state must transition to closed (first=true), explicitly release lease, and write usage log")
 
 	// 10) Verify ProxyLiveSideband renews the Live lease DURING a slow ClaimLiveController RPC
 	//     AND repeated ambiguous claim errors coalesce onto ONE bounded recovery worker per callHash!
