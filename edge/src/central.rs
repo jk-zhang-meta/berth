@@ -334,20 +334,24 @@ impl CentralClient {
         want_bytes: i64,
         operation_id: &str,
     ) -> Result<(String, i64, i64)> {
-        let op_id = if operation_id.trim().is_empty() {
-            let mut nonce = [0u8; 16];
-            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-            format!("slice-{}-{}-{}", self.node_id, grant_id, hex::encode(nonce))
-        } else {
-            operation_id.trim().to_string()
-        };
         let mut payload = serde_json::json!({
             "grant_id": grant_id,
             "requested_bytes": want_bytes,
-            "operation_id": op_id,
         });
         if want_bytes == 0 {
             payload["sync_expiry_only"] = serde_json::json!(true);
+            if !operation_id.trim().is_empty() {
+                payload["operation_id"] = serde_json::json!(operation_id.trim());
+            }
+        } else {
+            let op_id = if operation_id.trim().is_empty() {
+                let mut nonce = [0u8; 16];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+                format!("slice-{}-{}-{}", self.node_id, grant_id, hex::encode(nonce))
+            } else {
+                operation_id.trim().to_string()
+            };
+            payload["operation_id"] = serde_json::json!(op_id);
         }
         let body = serde_json::to_vec(&payload)?;
         let (code, raw) = self
@@ -373,13 +377,21 @@ impl CentralClient {
             data: Data,
         }
         let env: Env = serde_json::from_slice(&raw)?;
-        let exp_unix = env
-            .data
-            .expires_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.timestamp())
-            .unwrap_or(0);
+        if env.data.slice_id.trim().is_empty() || env.data.granted_bytes < 0 {
+            bail!("malformed grant-slice response payload");
+        }
+        let exp_unix = match env.data.expires_at.as_deref().map(str::trim) {
+            None | Some("") => 0,
+            Some(s) => {
+                let dt = DateTime::parse_from_rfc3339(s)
+                    .map_err(|e| anyhow::anyhow!("malformed expires_at `{s}` in grant-slice response: {e}"))?;
+                let ts = dt.timestamp();
+                if ts < 0 {
+                    bail!("negative expires_at `{s}` in grant-slice response");
+                }
+                ts
+            }
+        };
         Ok((env.data.slice_id, env.data.granted_bytes, exp_unix))
     }
 

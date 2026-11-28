@@ -352,24 +352,25 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 	if len(drainTimeouts) > 0 {
 		drainTimeout = drainTimeouts[0]
 	}
-	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
+	ctx, abort, finish := pkghttputil.NewUpstreamAttemptLifecycle(req.Context(), drainTimeout)
 	resp, err := servertiming.Do(client, req.WithContext(ctx))
 	if err != nil {
-		cancel()
+		finish()
 		return resp, err
 	}
 	decompressResponseBody(resp)
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: abort, afterClose: finish}
 	return resp, nil
 }
 
 type cancelOnCloseBody struct {
 	io.ReadCloser
-	cancel context.CancelFunc
-	once   sync.Once
-	err    error
-	readMu sync.Mutex
-	closed bool
+	cancel     context.CancelFunc
+	afterClose func()
+	once       sync.Once
+	err        error
+	readMu     sync.Mutex
+	closed     bool
 }
 
 func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
@@ -392,9 +393,14 @@ func (b *cancelOnCloseBody) Close() error {
 		// Wait for an active read to observe cancellation before touching the
 		// body or decompressor. Do not hold readMu while cancelling the request.
 		b.readMu.Lock()
-		defer b.readMu.Unlock()
 		b.closed = true
 		b.err = b.ReadCloser.Close()
+		b.readMu.Unlock()
+		// Release the request's UpstreamSlotFence ONLY AFTER any active Read has
+		// returned and the underlying upstream response body has finished closing!
+		if b.afterClose != nil {
+			b.afterClose()
+		}
 	})
 	return b.err
 }

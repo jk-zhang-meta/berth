@@ -300,7 +300,7 @@ func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantByte
 		return "", 0, time.Time{}, edgeproto.ErrGrantSliceExhausted
 	}
 	var env struct {
-		Data struct {
+		Data *struct {
 			SliceID      string     `json:"slice_id"`
 			GrantedBytes int64      `json:"granted_bytes"`
 			ExpiresAt    *time.Time `json:"expires_at"`
@@ -309,8 +309,14 @@ func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantByte
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return "", 0, time.Time{}, err
 	}
+	if env.Data == nil || strings.TrimSpace(env.Data.SliceID) == "" || env.Data.GrantedBytes < 0 {
+		return "", 0, time.Time{}, errors.New("edge: malformed grant-slice response payload")
+	}
 	var exp time.Time
 	if env.Data.ExpiresAt != nil {
+		if env.Data.ExpiresAt.Unix() < 0 {
+			return "", 0, time.Time{}, errors.New("edge: negative expires_at in grant-slice response")
+		}
 		exp = *env.Data.ExpiresAt
 	}
 	return env.Data.SliceID, env.Data.GrantedBytes, exp, nil

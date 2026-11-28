@@ -130,27 +130,46 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 		t.Fatalf("unknown-op recovery failure must preserve original WAL intact")
 	}
 
-	// Complete pre_debit record missing bytes (decodes to 0) MUST fail closed so spent quota
-	// can NEVER be silently restored!
-	zeroDebitPath := filepath.Join(dir, "zero-pre-debit.wal")
-	rawZero := "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"pre_debit\",\"grant_id\":1}\n"
-	if err := os.WriteFile(zeroDebitPath, []byte(rawZero), 0o600); err != nil {
-		t.Fatalf("write zero-pre-debit wal: %v", err)
-	}
-	if _, err := OpenGrantWAL(zeroDebitPath); err == nil {
-		t.Fatalf("expected missing-amount pre_debit WAL record to fail closed")
-	}
-	if afterZero, err := os.ReadFile(zeroDebitPath); err != nil || string(afterZero) != rawZero {
-		t.Fatalf("failed pre_debit recovery must preserve original WAL intact")
+	// Complete pre_debit missing bytes OR refund_unused missing debit_id MUST fail closed!
+	for name, rawBadGrant := range map[string]string{
+		"zero_pre_debit":      "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"pre_debit\",\"grant_id\":1}\n",
+		"refund_no_debit_id":  "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"refund_unused\",\"grant_id\":1,\"bytes\":50}\n",
+	} {
+		p := filepath.Join(dir, name+".wal")
+		if err := os.WriteFile(p, []byte(rawBadGrant), 0o600); err != nil {
+			t.Fatalf("write %s wal: %v", name, err)
+		}
+		if _, err := OpenGrantWAL(p); err == nil {
+			t.Fatalf("expected corrupt grant WAL (%s) to fail closed", name)
+		}
+		if after, err := os.ReadFile(p); err != nil || string(after) != rawBadGrant {
+			t.Fatalf("failed %s recovery must preserve original WAL intact", name)
+		}
 	}
 
-	// OutboxWAL MUST reject interior malformed JSON, unknown op, and put missing receipt without
-	// truncating or discarding pending settlement receipts during compaction!
+	// AddSlice MUST reject negative expiry BEFORE appending to disk!
+	negExpPath := filepath.Join(dir, "neg-exp.wal")
+	negWAL, err := OpenGrantWAL(negExpPath)
+	if err != nil {
+		t.Fatalf("open neg-exp wal: %v", err)
+	}
+	if err := negWAL.AddSlice("s-neg", 1, 100, time.Unix(-5, 0)); err == nil {
+		t.Fatalf("expected negative expiresAt in AddSlice to be rejected before append")
+	}
+	_ = negWAL.Close()
+	if _, err := OpenGrantWAL(negExpPath); err != nil {
+		t.Fatalf("rejected AddSlice must not have polluted WAL on disk: %v", err)
+	}
+
+	// OutboxWAL MUST reject interior malformed JSON, unknown op, put missing receipt,
+	// and put missing writer-emitted grant_id without truncating or discarding pending receipts!
+	validReceiptJSON := `{"receipt_id":"r1","node_id":1,"lease_id":"l1","grant_id":1,"user_id":1,"api_key_id":1,"account_id":1,"work_session_id":1,"platform":"claude","ingress_bytes":5,"egress_bytes":5,"total_bytes":10,"request_count":1,"status_code":200,"ttft_ms":1,"duration_ms":1,"created_at":1}`
 	for name, rawOutbox := range map[string]string{
-		"malformed_interior": "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"total_bytes\":10}}\n{CORRUPT\n",
-		"unknown_op":         "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"total_bytes\":10}}\n{\"op\":\"bogus\"}\n",
-		"put_missing_rcpt":   "{\"op\":\"put\"}\n",
-		"ack_empty":          "{\"op\":\"ack\"}\n",
+		"malformed_interior":   "{\"op\":\"put\",\"receipt\":" + validReceiptJSON + "}\n{CORRUPT\n",
+		"unknown_op":           "{\"op\":\"put\",\"receipt\":" + validReceiptJSON + "}\n{\"op\":\"bogus\"}\n",
+		"put_missing_rcpt":     "{\"op\":\"put\"}\n",
+		"put_missing_grant_id": "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"ingress_bytes\":5,\"egress_bytes\":5,\"total_bytes\":10,\"request_count\":1,\"status_code\":200,\"created_at\":1}}\n",
+		"ack_empty":            "{\"op\":\"ack\"}\n",
 	} {
 		outPath := filepath.Join(dir, "outbox-"+name+".wal")
 		if err := os.WriteFile(outPath, []byte(rawOutbox), 0o600); err != nil {

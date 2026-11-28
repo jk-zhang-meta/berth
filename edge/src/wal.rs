@@ -225,7 +225,7 @@ impl GrantWal {
         bytes: i64,
         expires_at_unix: i64,
     ) -> Result<(), WalError> {
-        if slice_id.is_empty() || grant_id <= 0 || bytes < 0 {
+        if slice_id.is_empty() || grant_id <= 0 || bytes < 0 || expires_at_unix < 0 {
             return Err(WalError::InvalidAmount);
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,7 +233,9 @@ impl GrantWal {
             return Err(WalError::GrantRevoked);
         }
         if inner.seen_slices.contains(slice_id) {
-            inner.pending_refill_ops.remove(&grant_id);
+            if !(bytes == 0 && slice_id.starts_with("exp-sync-")) {
+                inner.pending_refill_ops.remove(&grant_id);
+            }
             // If Central replayed an already-seen slice with a corrected grant expiry
             // (e.g., clearing a stale R6 30-minute timestamp to 0 for an unbounded grant),
             // durably persist the expiry correction with 0 extra bytes!
@@ -256,7 +258,8 @@ impl GrantWal {
                 };
                 append_durable(&mut inner.file, &rec)?;
                 inner.record_count += 1;
-                let _ = apply_grant_record(&mut inner, &rec, false);
+                apply_grant_record(&mut inner, &rec, false)
+                    .map_err(|msg| WalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)))?;
             }
             return Ok(());
         }
@@ -273,7 +276,8 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        let _ = apply_grant_record(&mut inner, &rec, false);
+        apply_grant_record(&mut inner, &rec, false)
+            .map_err(|msg| WalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)))?;
         Ok(())
     }
 
@@ -551,7 +555,13 @@ fn apply_grant_record(
                 ));
             }
             let st = inner.grants.entry(rec.grant_id).or_default();
-            inner.pending_refill_ops.remove(&rec.grant_id);
+            // Preserve durable pending_refill_ops across legacy R9 synthetic 0-byte `exp-sync-*`
+            // slice_granted records so upgrading from an R9 WAL still recovers an earlier
+            // committed-but-unacknowledged refill operation_id idempotently!
+            let is_legacy_expiry_sync = rec.bytes == 0 && rec.slice_id.starts_with("exp-sync-");
+            if !is_legacy_expiry_sync {
+                inner.pending_refill_ops.remove(&rec.grant_id);
+            }
             if !rec.slice_id.is_empty() && !inner.seen_slices.insert(rec.slice_id.clone()) {
                 // Replayed slice still updates authoritative grant expiry (including 0
                 // for unbounded grants) so a stale R6 expiry never traps the balance!
@@ -602,10 +612,12 @@ fn apply_grant_record(
             }
         }
         "refund_unused" => {
-            if rec.grant_id <= 0 || rec.bytes <= 0 {
+            if rec.grant_id <= 0 || rec.bytes <= 0 || rec.debit_id.is_empty() {
                 return Err(format!(
-                    "corrupt refund_unused record (grant_id={}, bytes={})",
-                    rec.grant_id, rec.bytes
+                    "corrupt refund_unused record (grant_id={}, bytes={}, debit_id_empty={})",
+                    rec.grant_id,
+                    rec.bytes,
+                    rec.debit_id.is_empty()
                 ));
             }
             let st = inner.grants.entry(rec.grant_id).or_default();
@@ -693,8 +705,19 @@ impl OutboxWal {
                 let Some(r) = ent.receipt else {
                     return Err("outbox WAL put missing receipt".into());
                 };
-                if r.receipt_id.is_empty() {
-                    return Err("outbox WAL put has empty receipt_id".into());
+                if r.receipt_id.is_empty()
+                    || r.grant_id < 0
+                    || r.node_id < 0
+                    || r.ingress_bytes < 0
+                    || r.egress_bytes < 0
+                    || r.total_bytes < 0
+                    || r.request_count < 0
+                    || r.status_code < 0
+                {
+                    return Err(format!(
+                        "outbox WAL put has invalid receipt (receipt_id={}, grant_id={})",
+                        r.receipt_id, r.grant_id
+                    ));
                 }
                 if !inner.pending.contains_key(&r.receipt_id) {
                     inner.order.push(r.receipt_id.clone());
@@ -729,7 +752,15 @@ impl OutboxWal {
     }
 
     pub fn append(&self, mut receipt: UsageReceipt) -> Result<(), WalError> {
-        if receipt.receipt_id.is_empty() {
+        if receipt.receipt_id.is_empty()
+            || receipt.grant_id < 0
+            || receipt.node_id < 0
+            || receipt.ingress_bytes < 0
+            || receipt.egress_bytes < 0
+            || receipt.total_bytes < 0
+            || receipt.request_count < 0
+            || receipt.status_code < 0
+        {
             return Err(WalError::InvalidAmount);
         }
         if receipt.created_at == 0 {
@@ -984,10 +1015,39 @@ mod tests {
         assert!(GrantWal::open(&zero_debit_path).is_err(), "pre_debit with missing/zero bytes must fail recovery closed");
         assert_eq!(fs::read_to_string(&zero_debit_path).unwrap(), raw_zero);
 
+        let refund_no_debit_path = dir.path().join("refund_no_debit.wal");
+        let raw_refund_no_debit = "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"refund_unused\",\"grant_id\":1,\"bytes\":50}\n";
+        fs::write(&refund_no_debit_path, raw_refund_no_debit).unwrap();
+        assert!(GrantWal::open(&refund_no_debit_path).is_err(), "refund_unused without debit_id must fail recovery closed");
+        assert_eq!(fs::read_to_string(&refund_no_debit_path).unwrap(), raw_refund_no_debit);
+
+        // Writer must reject negative expiry BEFORE appending to disk!
+        let neg_wal_path = dir.path().join("neg_exp.wal");
+        let neg_wal = GrantWal::open(&neg_wal_path).unwrap();
+        assert!(neg_wal.add_slice("s-neg", 1, 100, -5).is_err());
+        drop(neg_wal);
+        assert!(GrantWal::open(&neg_wal_path).is_ok(), "rejected add_slice must not pollute WAL");
+
+        // Legacy R9 synthetic 0-byte exp-sync slice_granted MUST preserve durable pending_refill_op!
+        let r9_wal_path = dir.path().join("r9_legacy.wal");
+        let raw_r9 = "{\"op\":\"slice_granted\",\"slice_id\":\"s-old\",\"grant_id\":91,\"bytes\":1000,\"expires_at_unix\":1000,\"ts\":1000}\n\
+{\"op\":\"refill_pending\",\"operation_id\":\"op-r9-committed\",\"grant_id\":91,\"ts\":1001}\n\
+{\"op\":\"slice_granted\",\"slice_id\":\"exp-sync-r9-91\",\"grant_id\":91,\"bytes\":0,\"expires_at_unix\":0,\"ts\":1002}\n";
+        fs::write(&r9_wal_path, raw_r9).unwrap();
+        let r9_wal = GrantWal::open(&r9_wal_path).unwrap();
+        assert_eq!(r9_wal.remaining(91), 1000);
+        assert_eq!(r9_wal.pending_refill_op(91).as_deref(), Some("op-r9-committed"));
+
         let bad_outbox_path = dir.path().join("bad_outbox.wal");
         let raw_bad_outbox = "{\"op\":\"put\"}\n";
         fs::write(&bad_outbox_path, raw_bad_outbox).unwrap();
         assert!(OutboxWal::open(&bad_outbox_path).is_err(), "outbox put missing receipt must fail recovery closed");
         assert_eq!(fs::read_to_string(&bad_outbox_path).unwrap(), raw_bad_outbox);
+
+        let no_grant_outbox_path = dir.path().join("no_grant_outbox.wal");
+        let raw_no_grant = "{\"op\":\"put\",\"receipt\":{\"receipt_id\":\"r1\",\"node_id\":1,\"lease_id\":\"l1\",\"user_id\":1,\"api_key_id\":1,\"account_id\":1,\"work_session_id\":1,\"platform\":\"claude\",\"ingress_bytes\":1,\"egress_bytes\":1,\"total_bytes\":2,\"request_count\":1,\"status_code\":200,\"ttft_ms\":1,\"duration_ms\":1,\"created_at\":1}}\n";
+        fs::write(&no_grant_outbox_path, raw_no_grant).unwrap();
+        assert!(OutboxWal::open(&no_grant_outbox_path).is_err(), "outbox put missing grant_id must fail recovery closed");
+        assert_eq!(fs::read_to_string(&no_grant_outbox_path).unwrap(), raw_no_grant);
     }
 }

@@ -166,11 +166,20 @@ func DetachUpstreamContext(ctx context.Context, timeout ...time.Duration) contex
 // request may stream for arbitrarily long, and late usage remains readable
 // throughout the drain window. release must run on error or response-body close.
 func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, _, finish := NewUpstreamAttemptLifecycle(parent, defaultTimeout)
+	return ctx, finish
+}
+
+// NewUpstreamAttemptLifecycle separates cancelling an in-flight HTTP attempt (`abort`,
+// needed before acquiring a body read lock for Go HTTP/1 connection reuse) from leaving
+// the request's UpstreamSlotFence (`finish`, called ONLY AFTER any active Read returns
+// and the underlying response body has closed so capacity is never returned early!).
+func NewUpstreamAttemptLifecycle(parent context.Context, defaultTimeout time.Duration) (context.Context, context.CancelFunc, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	fence := UpstreamSlotFenceFromContext(parent)
 	if !fence.TryEnter() {
 		cancel()
-		return ctx, cancel
+		return ctx, cancel, cancel
 	}
 	var leaveOnce sync.Once
 	leaveFence := func() {
@@ -180,7 +189,7 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 	}
 	policy, ok := parent.Value(upstreamDrainKey{}).(upstreamDrainPolicy)
 	if !ok || policy.client.Done() == nil {
-		return ctx, func() {
+		return ctx, cancel, func() {
 			cancel()
 			leaveFence()
 		}
@@ -188,7 +197,7 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 	if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) {
 		cancel()
 		leaveFence()
-		return ctx, func() {
+		return ctx, cancel, func() {
 			cancel()
 			leaveFence()
 		}
@@ -218,7 +227,7 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 		}
 	}
 	stop := context.AfterFunc(policy.client, startDrain)
-	return ctx, func() {
+	abort := func() {
 		stop()
 		mu.Lock()
 		closed = true
@@ -227,6 +236,10 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 		}
 		mu.Unlock()
 		cancel()
+	}
+	finish := func() {
+		abort()
 		leaveFence()
 	}
+	return ctx, abort, finish
 }

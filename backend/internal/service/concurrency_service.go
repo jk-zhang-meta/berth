@@ -516,7 +516,15 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		var releaseOnce sync.Once
 		var deadlineMu sync.Mutex
 		var deadlineTimer *time.Timer
-		slotCtx, cancelSlot := context.WithCancelCause(ctx)
+		// When the request carries an UpstreamSlotFence, decouple SlotCtx from raw client
+		// cancellation so Redis slot renewal CONTINUES throughout any post-disconnect
+		// upstream HTTP billing drain (up to 180s even with a 60s slot TTL) until the
+		// fence executes releaseFn() or ownership loss/watchdog fires signalLoss()!
+		slotParent := ctx
+		if pkghttputil.UpstreamSlotFenceFromContext(ctx) != nil {
+			slotParent = context.WithoutCancel(ctx)
+		}
+		slotCtx, cancelSlot := context.WithCancelCause(slotParent)
 		reqLossCancel := accountSlotLossCancelerFromContext(ctx)
 		releaseRedis := func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

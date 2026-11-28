@@ -53,6 +53,47 @@ type outboxEntry struct {
 	AckIDs  []string      `json:"ack_ids,omitempty"`
 }
 
+// outboxReplayReceipt mirrors all writer-emitted required fields of UsageReceipt as pointers
+// so Go's encoding/json CANNOT silently default a missing/truncated field (e.g. `grant_id`)
+// to 0 during WAL recovery (matching Rust's strict serde deserialization!).
+type outboxReplayReceipt struct {
+	ReceiptID     *string `json:"receipt_id"`
+	NodeID        *int64  `json:"node_id"`
+	GrantID       *int64  `json:"grant_id"`
+	IngressBytes  *int64  `json:"ingress_bytes"`
+	EgressBytes   *int64  `json:"egress_bytes"`
+	TotalBytes    *int64  `json:"total_bytes"`
+	RequestCount  *int    `json:"request_count"`
+	StatusCode    *int    `json:"status_code"`
+	CreatedAtUnix *int64  `json:"created_at"`
+}
+
+type outboxReplayEntry struct {
+	Op      string               `json:"op"`
+	Receipt *outboxReplayReceipt `json:"receipt,omitempty"`
+}
+
+func validateReplayPutJSON(trimmed []byte) error {
+	var raw outboxReplayEntry
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	r := raw.Receipt
+	if r == nil ||
+		r.ReceiptID == nil || *r.ReceiptID == "" ||
+		r.NodeID == nil || *r.NodeID < 0 ||
+		r.GrantID == nil || *r.GrantID < 0 ||
+		r.IngressBytes == nil || *r.IngressBytes < 0 ||
+		r.EgressBytes == nil || *r.EgressBytes < 0 ||
+		r.TotalBytes == nil || *r.TotalBytes < 0 ||
+		r.RequestCount == nil || *r.RequestCount < 0 ||
+		r.StatusCode == nil || *r.StatusCode < 0 ||
+		r.CreatedAtUnix == nil || *r.CreatedAtUnix < 0 {
+		return errors.New("missing or negative required writer-emitted receipt fields")
+	}
+	return nil
+}
+
 // OutboxWAL persists terminal usage receipts to an append-only JSONL WAL BEFORE
 // completing requests and flushes them idempotently to Berth Central with
 // exponential backoff + compaction after ACK (Codex Blocker #1.1).
@@ -140,9 +181,9 @@ func (o *OutboxWAL) replay() error {
 				}
 				switch ent.Op {
 				case "put":
-					if ent.Receipt == nil || ent.Receipt.ReceiptID == "" {
+					if err := validateReplayPutJSON(trimmed); err != nil || ent.Receipt == nil || ent.Receipt.ReceiptID == "" {
 						_ = f.Close()
-						return fmt.Errorf("edgeproto: outbox WAL corrupt put at byte offset %d: missing receipt or receipt_id", validOffset)
+						return fmt.Errorf("edgeproto: outbox WAL corrupt put at byte offset %d: %v", validOffset, err)
 					}
 					if _, exists := o.pending[ent.Receipt.ReceiptID]; !exists {
 						o.order = append(o.order, ent.Receipt.ReceiptID)
@@ -226,6 +267,9 @@ func (o *OutboxWAL) writeDurableLocked(ent outboxEntry) error {
 func (o *OutboxWAL) Append(r UsageReceipt) error {
 	if r.ReceiptID == "" {
 		return errors.New("edgeproto: receipt_id is required")
+	}
+	if r.GrantID < 0 || r.NodeID < 0 || r.IngressBytes < 0 || r.EgressBytes < 0 || r.TotalBytes < 0 || r.RequestCount < 0 || r.StatusCode < 0 {
+		return fmt.Errorf("edgeproto: invalid usage receipt (receipt_id=%q grant_id=%d)", r.ReceiptID, r.GrantID)
 	}
 	if r.CreatedAtUnix == 0 {
 		r.CreatedAtUnix = time.Now().Unix()

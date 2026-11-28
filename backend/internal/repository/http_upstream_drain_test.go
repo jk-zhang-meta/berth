@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,4 +65,90 @@ func TestHTTPUpstreamDrainPreservesLateTerminalUsage(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.True(t, strings.Contains(string(body), "output_tokens\":7") && strings.Contains(string(body), "message_stop"))
+}
+
+// TestCancelOnCloseBodyLeavesSlotFenceOnlyAfterUnderlyingClose verifies R11 P1 #2:
+// Even when a client disconnects first while an upstream response body is actively being read,
+// cancelOnCloseBody.Close() cancels the attempt context (for Go HTTP/1 connection reuse) and
+// waits for the active Read AND underlying ReadCloser.Close() to finish BEFORE leaving
+// UpstreamSlotFence so the account concurrency slot is NEVER released while provider I/O continues!
+func TestCancelOnCloseBodyLeavesSlotFenceOnlyAfterUnderlyingClose(t *testing.T) {
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+	fencedCtx := pkghttputil.WithUpstreamSlotFence(clientCtx)
+	fence := pkghttputil.UpstreamSlotFenceFromContext(fencedCtx)
+
+	var slotReleased atomic.Bool
+	context.AfterFunc(fencedCtx, func() {
+		fence.ReleaseOnClientCancel(func() {
+			slotReleased.Store(true)
+		})
+	})
+
+	detached := pkghttputil.DetachUpstreamContext(fencedCtx, 5*time.Second)
+	attemptCtx, abortAttempt, finishAttempt := pkghttputil.NewUpstreamAttemptLifecycle(detached, 5*time.Second)
+
+	readEntered := make(chan struct{})
+	allowCloseDone := make(chan struct{})
+	closeEntered := make(chan struct{})
+
+	rawBody := &blockingCloseTestBody{
+		ctx:            attemptCtx,
+		readEntered:    readEntered,
+		closeEntered:   closeEntered,
+		allowCloseDone: allowCloseDone,
+	}
+	wrapped := &cancelOnCloseBody{
+		ReadCloser: rawBody,
+		cancel:     abortAttempt,
+		afterClose: finishAttempt,
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, rErr := wrapped.Read(buf)
+		readDone <- rErr
+	}()
+	<-readEntered
+
+	// Client disconnects FIRST while active Read is in flight.
+	cancelClient()
+	time.Sleep(40 * time.Millisecond)
+	require.False(t, slotReleased.Load(), "slot must remain held after disconnect while body is still open")
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- wrapped.Close()
+	}()
+	<-readDone
+	<-closeEntered
+
+	// Even AFTER b.cancel() ran and active Read returned, underlying ReadCloser.Close() has not
+	// finished yet -> slot MUST STILL BE HELD!
+	time.Sleep(40 * time.Millisecond)
+	require.False(t, slotReleased.Load(), "slot must remain held until underlying ReadCloser.Close() finishes")
+
+	close(allowCloseDone)
+	require.NoError(t, <-closeDone)
+	require.Eventually(t, slotReleased.Load, time.Second, 5*time.Millisecond, "slot must release once underlying ReadCloser.Close() completes")
+}
+
+type blockingCloseTestBody struct {
+	ctx            context.Context
+	readEntered    chan struct{}
+	closeEntered   chan struct{}
+	allowCloseDone chan struct{}
+}
+
+func (b *blockingCloseTestBody) Read([]byte) (int, error) {
+	close(b.readEntered)
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingCloseTestBody) Close() error {
+	close(b.closeEntered)
+	<-b.allowCloseDone
+	return nil
 }

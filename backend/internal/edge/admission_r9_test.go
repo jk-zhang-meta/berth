@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -161,6 +162,44 @@ func TestAdmissionGate_ExpirySyncPreservesPendingOpAndAdmitsBelowWatermark(t *te
 		}
 		if rem := wal.RemainingAt(88, now); rem != 50_000 {
 			t.Fatalf("expected remaining=50000, got %d", rem)
+		}
+	})
+
+	t.Run("upgrade from R9 WAL with legacy synthetic exp-sync slice_granted still recovers committed pending refill", func(t *testing.T) {
+		dir := t.TempDir()
+		walPath := filepath.Join(dir, "grant-r9-legacy.wal")
+		// Exact R9-written WAL sequence: expired balance -> durable pending op -> legacy R9 synthetic
+		// 0-byte `slice_granted` with `slice_id: "exp-sync-..."`!
+		rawR9 := "{\"op\":\"slice_granted\",\"slice_id\":\"slice-old\",\"grant_id\":91,\"bytes\":100000,\"expires_at_unix\":1000,\"ts\":1000}\n" +
+			"{\"op\":\"refill_pending\",\"operation_id\":\"op-r9-committed\",\"grant_id\":91,\"ts\":1001}\n" +
+			"{\"op\":\"slice_granted\",\"slice_id\":\"exp-sync-r9-91\",\"grant_id\":91,\"bytes\":0,\"expires_at_unix\":0,\"ts\":1002}\n"
+		if err := os.WriteFile(walPath, []byte(rawR9), 0o600); err != nil {
+			t.Fatalf("write legacy R9 wal: %v", err)
+		}
+		wal, err := edgeproto.OpenGrantWAL(walPath)
+		if err != nil {
+			t.Fatalf("reopen legacy R9 wal: %v", err)
+		}
+		defer func() { _ = wal.Close() }()
+		if got := wal.PendingRefillOp(91); got != "op-r9-committed" {
+			t.Fatalf("R9 legacy exp-sync slice_granted must NOT erase durable pending op, got %q", got)
+		}
+		var replayed string
+		gate := NewAdmissionGate(nil, wal, func(_ context.Context, grantID, wantBytes int64, opID string) (string, int64, time.Time, error) {
+			if opID == "op-r9-committed" {
+				replayed = opID
+				return "slice-r9-recovered", 50_000, time.Time{}, nil
+			}
+			return "", 0, time.Time{}, edgeproto.ErrGrantSliceExhausted
+		}, 1024, 16384)
+		if err := gate.ensureSliceCapacity(context.Background(), 91, 4096); err != nil {
+			t.Fatalf("expected R9 upgrade recovery to succeed: %v", err)
+		}
+		if replayed != "op-r9-committed" {
+			t.Fatalf("expected op-r9-committed replay, got %q", replayed)
+		}
+		if rem := wal.RemainingAt(91, time.Now()); rem != 150_000 {
+			t.Fatalf("expected 150000 bytes after R9 upgrade recovery, got %d", rem)
 		}
 	})
 }

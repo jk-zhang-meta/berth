@@ -286,7 +286,7 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 	if g.wal == nil || grantID <= 0 {
 		return nil
 	}
-	if !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
+	if g.wal.PendingRefillOp(grantID) == "" && !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
 		return nil
 	}
 	if g.refiller == nil {
@@ -303,7 +303,7 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 		return err
 	}
 
-	if !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
+	if g.wal.PendingRefillOp(grantID) == "" && !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
 		<-refillSem
 		return nil
 	}

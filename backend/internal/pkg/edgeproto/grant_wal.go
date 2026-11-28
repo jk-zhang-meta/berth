@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -199,7 +200,13 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 			return fmt.Errorf("corrupt slice_granted record (grant_id=%d, bytes=%d, expires_at_unix=%d)", rec.GrantID, rec.Bytes, rec.ExpiresAtUnix)
 		}
 		st := w.getOrCreateLocked(rec.GrantID)
-		delete(w.pendingRefillOps, rec.GrantID)
+		// Preserve durable pendingRefillOps across legacy R9 synthetic 0-byte `exp-sync-*`
+		// slice_granted records so upgrading from an R9 WAL still recovers an earlier
+		// committed-but-unacknowledged refill operation_id idempotently!
+		isLegacyExpirySync := rec.Bytes == 0 && strings.HasPrefix(rec.SliceID, "exp-sync-")
+		if !isLegacyExpirySync {
+			delete(w.pendingRefillOps, rec.GrantID)
+		}
 		if rec.SliceID != "" {
 			if _, dup := w.seenSlices[rec.SliceID]; dup {
 				// Even for a replayed slice_id, adopt the authoritative grant expiry
@@ -243,8 +250,8 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 			w.activeDebits[rec.DebitID] = rec.Bytes
 		}
 	case walOpRefundUnused:
-		if rec.GrantID <= 0 || rec.Bytes <= 0 {
-			return fmt.Errorf("corrupt refund_unused record (grant_id=%d, bytes=%d)", rec.GrantID, rec.Bytes)
+		if rec.GrantID <= 0 || rec.Bytes <= 0 || rec.DebitID == "" {
+			return fmt.Errorf("corrupt refund_unused record (grant_id=%d, bytes=%d, empty_debit=%v)", rec.GrantID, rec.Bytes, rec.DebitID == "")
 		}
 		st := w.getOrCreateLocked(rec.GrantID)
 		st.remaining += rec.Bytes
@@ -390,13 +397,18 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 	var expUnix int64
 	if !expiresAt.IsZero() {
 		expUnix = expiresAt.Unix()
+		if expUnix < 0 {
+			return ErrGrantInvalidAmount
+		}
 	}
 	st := w.getOrCreateLocked(grantID)
 	if st.revoked {
 		return ErrGrantWALRevoked
 	}
 	if _, dup := w.seenSlices[sliceID]; dup {
-		delete(w.pendingRefillOps, grantID)
+		if !(bytes == 0 && strings.HasPrefix(sliceID, "exp-sync-")) {
+			delete(w.pendingRefillOps, grantID)
+		}
 		// If Central replayed an already-seen slice with a corrected grant expiry
 		// (e.g., clearing a stale R6 30-minute timestamp to 0 for an unbounded grant),
 		// persist the expiry update with 0 extra bytes so restart preserves recovery!
@@ -412,7 +424,9 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 			if err := w.appendDurableLocked(rec); err != nil {
 				return err
 			}
-			w.applyRecordLocked(rec, false)
+			if err := w.applyRecordLocked(rec, false); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -427,7 +441,9 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 	if err := w.appendDurableLocked(rec); err != nil {
 		return err
 	}
-	w.applyRecordLocked(rec, false)
+	if err := w.applyRecordLocked(rec, false); err != nil {
+		return err
+	}
 	return nil
 }
 

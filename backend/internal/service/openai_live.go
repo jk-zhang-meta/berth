@@ -40,13 +40,14 @@ var (
 	liveObserverStoreRetryInterval = time.Second
 	liveObserverRetryInterval      = time.Second
 	liveProviderMaxSessionDuration = defaultLiveMaxSessionDuration
+	liveCloseAckTimeout            = 2 * time.Second
 
 	// errLiveProviderClosed marks confirmed upstream media termination (either
-	// an upstream session.closed/ended/normal-close frame or a confirmed
-	// session.close WriteFrame to the sideband).
+	// an upstream session.closed/ended/normal-close frame, HTTP 404/410 sideband
+	// dial, or provider-acknowledged close after sending session.close).
 	errLiveProviderClosed = errors.New("openai live provider media closed")
 	// errLiveCloseUnconfirmed marks that termination was requested (local
-	// expiry or lease loss) but upstream sideband delivery could not be confirmed.
+	// expiry or lease loss) but upstream provider closure was NOT yet confirmed.
 	errLiveCloseUnconfirmed = errors.New("openai live close unconfirmed")
 )
 
@@ -340,11 +341,19 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			InboundEndpoint:       identity.InboundEndpoint,
 			AttestationCiphertext: attestationCiphertext,
 		}
-		mappingTTL := s.liveMaxSessionDuration() + 5*time.Minute
+		// Mapping TTL MUST cover the full provider-enforced lifetime (+5m margin) even
+		// when Gateway.Live.MaxSessionDurationSeconds is configured shorter, so a prolonged
+		// sideband outage can never expire the mapping before liveProviderHardExpiry!
+		mappingLifetime := s.liveMaxSessionDuration()
+		if liveProviderMaxSessionDuration > mappingLifetime {
+			mappingLifetime = liveProviderMaxSessionDuration
+		}
+		mappingTTL := mappingLifetime + 5*time.Minute
 		if saveErr := store.SaveLiveCall(ctx, record, mappingTTL); saveErr != nil {
-			stopCreateKeepAlive()
-			<-createKeepAliveDone
-			s.releaseLiveLease(account.ID, parentAccountID, identity.UserID, identity.APIKeyID, leaseID)
+			// Upstream media call ALREADY exists at the provider: DO NOT release capacity
+			// immediately! Hand off keepalive directly into active close-confirmation +
+			// provider-hard-expiry finalization so capacity stays accounted until confirmed closed.
+			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
 		created.Account = account
@@ -568,6 +577,9 @@ func (s *OpenAIGatewayService) dialLiveSideband(ctx context.Context, record *Liv
 	target := strings.TrimRight(chatGPTLiveSidebandBaseURL, "/") + "/" + url.PathEscape(record.CallID)
 	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, target, headers, resolveAccountProxyURL(account))
 	if err != nil {
+		if status == http.StatusNotFound || status == http.StatusGone {
+			return nil, fmt.Errorf("%w: dial live sideband (status %d): %v", ErrLiveCallNotFound, status, err)
+		}
 		return nil, fmt.Errorf("dial live sideband (status %d): %w", status, err)
 	}
 	raw, ok := conn.(liveFrameConn)
@@ -695,16 +707,17 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 				errCh <- liveSidebandReadError(readErr)
 				return
 			}
-			if writeErr := downstream.Write(proxyCtx, messageType, payload); writeErr != nil {
-				errCh <- writeErr
-				return
-			}
 			if messageType == coderws.MessageText {
 				eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 				if eventType == "session.closed" || eventType == "session.ended" {
+					_ = downstream.Write(proxyCtx, messageType, payload)
 					errCh <- ErrLiveCallNotFound
 					return
 				}
+			}
+			if writeErr := downstream.Write(proxyCtx, messageType, payload); writeErr != nil {
+				errCh <- writeErr
+				return
 			}
 		}
 	}()
@@ -733,6 +746,30 @@ func sendLiveSessionClose(upstream liveFrameConn) bool {
 	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return upstream.WriteFrame(closeCtx, coderws.MessageText, []byte(`{"type":"session.close"}`)) == nil
+}
+
+// awaitLiveProviderCloseOnConn sends {"type":"session.close"} on an exclusively owned
+// sideband connection and waits up to liveCloseAckTimeout for explicit provider
+// acknowledgment (`session.closed`, `session.ended`, or WebSocket StatusNormalClosure).
+// An outbound WriteFrame alone NEVER counts as provider confirmation!
+func awaitLiveProviderCloseOnConn(upstream liveFrameConn) bool {
+	if !sendLiveSessionClose(upstream) {
+		return false
+	}
+	ackCtx, cancel := context.WithTimeout(context.Background(), liveCloseAckTimeout)
+	defer cancel()
+	for {
+		msgType, payload, readErr := upstream.ReadFrame(ackCtx)
+		if readErr != nil {
+			return errors.Is(liveSidebandReadError(readErr), ErrLiveCallNotFound)
+		}
+		if msgType == coderws.MessageText {
+			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			if eventType == "session.closed" || eventType == "session.ended" {
+				return true
+			}
+		}
+	}
 }
 
 // liveProviderHardExpiry returns the provider-enforced maximum lifetime for a Live
@@ -777,6 +814,26 @@ func (s *OpenAIGatewayService) runLiveController(
 	defer refreshTicker.Stop()
 	maxTimer := time.NewTimer(time.Until(record.ExpiresAt))
 	defer maxTimer.Stop()
+	closeAndAwaitProviderAck := func(cause error) error {
+		if !sendLiveSessionClose(upstream) {
+			return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+		}
+		ackTimer := time.NewTimer(liveCloseAckTimeout)
+		defer ackTimer.Stop()
+		for {
+			select {
+			case err := <-errCh:
+				if errors.Is(err, ErrLiveCallNotFound) {
+					return fmt.Errorf("%w: %w", errLiveProviderClosed, cause)
+				}
+				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+			case <-ackTimer.C:
+				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+			case <-ctx.Done():
+				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+			}
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -784,18 +841,12 @@ func (s *OpenAIGatewayService) runLiveController(
 		case err := <-errCh:
 			return err
 		case <-maxTimer.C:
-			if sendLiveSessionClose(upstream) {
-				return fmt.Errorf("%w: %w", errLiveProviderClosed, context.DeadlineExceeded)
-			}
-			return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, context.DeadlineExceeded)
+			return closeAndAwaitProviderAck(context.DeadlineExceeded)
 		case <-refreshTicker.C:
 			// Only terminate on definite ownership loss; transient Redis errors MUST keep
 			// retrying instead of finalizing an active WebRTC media call prematurely!
 			if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
-				if sendLiveSessionClose(upstream) {
-					return fmt.Errorf("%w: %w", errLiveProviderClosed, ErrLiveUnavailable)
-				}
-				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, ErrLiveUnavailable)
+				return closeAndAwaitProviderAck(ErrLiveUnavailable)
 			}
 		}
 	}
@@ -962,24 +1013,27 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 }
 
 func (s *OpenAIGatewayService) runLiveObserverConnection(parentCtx context.Context, record *LiveCallRecord, upstream liveFrameConn) error {
-	ctx, cancel := context.WithCancel(parentCtx)
-	defer cancel()
+	// Decouple reader context from parentCtx so cancelling parentCtx (e.g. on lease loss
+	// or local expiry) keeps the reader alive during liveCloseAckTimeout to receive the
+	// provider's session.closed / session.ended / normal-close acknowledgment!
+	readCtx, cancelRead := context.WithCancel(context.Background())
+	defer cancelRead()
 	frameCh := make(chan []byte, 1)
 	errCh := make(chan error, 1)
 	go func() {
 		for {
-			messageType, payload, err := upstream.ReadFrame(ctx)
+			messageType, payload, err := upstream.ReadFrame(readCtx)
 			if err != nil {
 				select {
 				case errCh <- liveSidebandReadError(err):
-				case <-ctx.Done():
+				case <-readCtx.Done():
 				}
 				return
 			}
 			if messageType == coderws.MessageText {
 				select {
 				case frameCh <- payload:
-				case <-ctx.Done():
+				case <-readCtx.Done():
 					return
 				}
 			}
@@ -991,10 +1045,27 @@ func (s *OpenAIGatewayService) runLiveObserverConnection(parentCtx context.Conte
 	defer maxTimer.Stop()
 	store, _ := s.liveStore()
 	attemptClose := func(cause error) error {
-		if sendLiveSessionClose(upstream) {
-			return fmt.Errorf("%w: %w", errLiveProviderClosed, cause)
+		if !sendLiveSessionClose(upstream) {
+			return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
 		}
-		return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+		ackTimer := time.NewTimer(liveCloseAckTimeout)
+		defer ackTimer.Stop()
+		for {
+			select {
+			case payload := <-frameCh:
+				eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+				if eventType == "session.closed" || eventType == "session.ended" {
+					return fmt.Errorf("%w: %w", errLiveProviderClosed, cause)
+				}
+			case err := <-errCh:
+				if errors.Is(err, ErrLiveCallNotFound) {
+					return fmt.Errorf("%w: %w", errLiveProviderClosed, cause)
+				}
+				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+			case <-ackTimer.C:
+				return fmt.Errorf("%w: %w", errLiveCloseUnconfirmed, cause)
+			}
+		}
 	}
 	for {
 		select {
@@ -1057,11 +1128,12 @@ func (s *OpenAIGatewayService) waitForLiveObserverRetryCtx(ctx context.Context, 
 	return getErr == nil && controller == LiveControllerObserver
 }
 
-// tryConfirmLiveProviderClose dials the upstream sideband and attempts to deliver
-// {"type":"session.close"}. Returns true ONLY when the provider confirms closure
-// (ErrLiveCallNotFound on dial OR WriteFrame succeeds).
+// tryConfirmLiveProviderClose dials the upstream sideband and attempts to confirm
+// provider-side media termination. Returns true ONLY when the provider confirms closure
+// (HTTP 404/410 -> ErrLiveCallNotFound on dial OR explicit session.closed/session.ended/
+// StatusNormalClosure after sending session.close).
 func (s *OpenAIGatewayService) tryConfirmLiveProviderClose(record *LiveCallRecord) bool {
-	if s == nil || record == nil || s.openaiWSPassthroughDialer == nil || s.accountRepo == nil {
+	if s == nil || record == nil || s.accountRepo == nil || s.getOpenAIWSPassthroughDialer() == nil {
 		return false
 	}
 	dialCtx, cancel := context.WithTimeout(context.Background(), liveSidebandDialTimeout)
@@ -1070,7 +1142,7 @@ func (s *OpenAIGatewayService) tryConfirmLiveProviderClose(record *LiveCallRecor
 	if err != nil {
 		return errors.Is(err, ErrLiveCallNotFound)
 	}
-	ok := sendLiveSessionClose(upstream)
+	ok := awaitLiveProviderCloseOnConn(upstream)
 	_ = upstream.Close()
 	return ok
 }
@@ -1079,11 +1151,33 @@ func (s *OpenAIGatewayService) tryConfirmLiveProviderClose(record *LiveCallRecor
 // keeping child+parent Live lease renewal alive until EITHER upstream termination is
 // confirmed OR the provider-enforced maximum lifetime (liveProviderHardExpiry) elapses.
 func (s *OpenAIGatewayService) confirmLiveCloseAndFinalize(record *LiveCallRecord) {
+	s.confirmLiveCloseAndFinalizeWithHandoff(record, nil, false)
+}
+
+func (s *OpenAIGatewayService) confirmLiveCloseAndFinalizeWithHandoff(
+	record *LiveCallRecord,
+	onStarted func(),
+	releaseDirectlyIfUnstored bool,
+) {
+	stopHandoff := func() {
+		if onStarted != nil {
+			onStarted()
+			onStarted = nil
+		}
+	}
+	defer stopHandoff()
 	if record == nil {
 		return
 	}
-	if s.tryConfirmLiveProviderClose(record) {
+	finishRelease := func() {
+		if releaseDirectlyIfUnstored {
+			s.releaseLiveLease(record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)
+			return
+		}
 		s.finalizeLiveCall(record)
+	}
+	if s.tryConfirmLiveProviderClose(record) {
+		finishRelease()
 		return
 	}
 	hardExpiry := s.liveProviderHardExpiry(record)
@@ -1094,15 +1188,16 @@ func (s *OpenAIGatewayService) confirmLiveCloseAndFinalize(record *LiveCallRecor
 		defer refreshTicker.Stop()
 		retryTicker := time.NewTicker(liveObserverRetryInterval)
 		defer retryTicker.Stop()
+		stopHandoff()
 		store, _ := s.liveStore()
 		for {
 			select {
 			case <-hardTimer.C:
 				_ = s.tryConfirmLiveProviderClose(record)
-				s.finalizeLiveCall(record)
+				finishRelease()
 				return
 			case <-refreshTicker.C:
-				if store != nil {
+				if !releaseDirectlyIfUnstored && store != nil {
 					ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
 					if errors.Is(err, ErrLiveCallNotFound) || (err == nil && ctrl == LiveControllerClosed) {
 						return
@@ -1110,20 +1205,20 @@ func (s *OpenAIGatewayService) confirmLiveCloseAndFinalize(record *LiveCallRecor
 				}
 				_ = s.refreshLiveLeaseDetailed(record)
 			case <-retryTicker.C:
-				if store != nil {
+				if !releaseDirectlyIfUnstored && store != nil {
 					ctrl, err := store.GetLiveController(context.Background(), record.CallHash)
 					if errors.Is(err, ErrLiveCallNotFound) || (err == nil && ctrl == LiveControllerClosed) {
 						return
 					}
 				}
 				if s.tryConfirmLiveProviderClose(record) {
-					s.finalizeLiveCall(record)
+					finishRelease()
 					return
 				}
 			}
 		}
 	}
-	s.finalizeLiveCall(record)
+	finishRelease()
 }
 
 // finalizeLiveCallAfterExpiry 是 store 持续报错、observer 无法继续观察时的兜底：

@@ -327,7 +327,7 @@ impl AdmissionGate {
             return Ok(());
         }
         let threshold = self.low_watermark.max(min_needed);
-        if !wal.needs_refill(grant_id, threshold) {
+        if wal.pending_refill_op(grant_id).is_none() && !wal.needs_refill(grant_id, threshold) {
             return Ok(());
         }
         let Some(refiller) = &self.refiller else {
@@ -335,7 +335,7 @@ impl AdmissionGate {
         };
         let lock = self.grant_refill_lock(grant_id);
         let guard = lock.lock_owned().await;
-        if !wal.needs_refill(grant_id, threshold) {
+        if wal.pending_refill_op(grant_id).is_none() && !wal.needs_refill(grant_id, threshold) {
             return Ok(());
         }
         let sync_only_first = wal.has_expired_local_balance(grant_id);
