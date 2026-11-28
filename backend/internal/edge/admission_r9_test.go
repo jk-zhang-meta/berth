@@ -230,6 +230,8 @@ func TestAdmissionGate_ExpirySyncPreservesPendingOpAndAdmitsBelowWatermark(t *te
 			"null_granted_bytes":    `{"code":0,"data":{"slice_id":"s1","granted_bytes":null}}`,
 			"empty_expires_at":      `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":""}}`,
 			"whitespace_expires_at": `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"   "}}`,
+			"unix_epoch_zero":       `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"1970-01-01T00:00:00Z"}}`,
+			"unix_epoch_zero_frac":  `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"1970-01-01T00:00:00.500Z"}}`,
 			"bad_rfc3339":           `{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"not-a-time"}}`,
 		} {
 			payload = bad

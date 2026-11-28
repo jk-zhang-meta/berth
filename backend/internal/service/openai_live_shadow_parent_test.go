@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,22 @@ func newShadowLiveTestCache() *shadowLiveTestCache {
 		childLive:  make(map[int64]map[string]struct{}),
 		parentLive: make(map[int64]map[string]struct{}),
 	}
+}
+
+func (c *shadowLiveTestCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
+	return true, nil
+}
+func (c *shadowLiveTestCache) ReleaseAccountSlot(context.Context, int64, string) error {
+	return nil
+}
+func (c *shadowLiveTestCache) AcquireAccountSlotWithParent(context.Context, int64, int, int64, int, string) (bool, error) {
+	return true, nil
+}
+func (c *shadowLiveTestCache) ReleaseAccountSlotWithParent(context.Context, int64, int64, string) error {
+	return nil
+}
+func (c *shadowLiveTestCache) GetAccountsLoadBatch(context.Context, []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	return map[int64]*AccountLoadInfo{}, nil
 }
 
 func (c *shadowLiveTestCache) AcquireLiveLease(context.Context, int64, int, int64, int, int64, string, bool) (bool, error) {
@@ -430,6 +447,119 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 	require.ErrorAs(t, createBodyErr, &capturedBodyErr, "2xx body read failure with valid Location must capture CallID in *liveCreatedBodyError")
 	require.Equal(t, "call_orphan_body_err", capturedBodyErr.callID)
 	require.False(t, svcBodyErr.shouldFailoverLiveCreateError(acctBodyErr, createBodyErr), "captured 2xx allocation must NOT fail over to another account")
+
+	// 7) Verify ProxyLiveSideband with ambiguous ClaimLiveController error (Redis committed
+	//    controller=proxy then dropped the reply!) STILL keeps renewing the Live lease and
+	//    recovers/releases cleanly instead of returning early without a keeper!
+	ambigLease := "lease-ambig-claim-commit"
+	okAmbig, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, ambigLease, true)
+	require.NoError(t, err)
+	require.True(t, okAmbig)
+	ambigStore := &liveTestStore{
+		claimCommitThenErr: errors.New("redis reply lost after commit"),
+		releaseErr:         errors.New("redis still degraded"),
+	}
+	ambigRec := &LiveCallRecord{
+		CallID:                "call-ambig-claim",
+		CallHash:              hashLiveCallID("call-ambig-claim"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               ambigLease,
+		AttestationCiphertext: attCiphertext,
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(180 * time.Millisecond),
+		Controller:            LiveControllerObserver,
+		ControllerOwner:       "obs-prev",
+	}
+	require.NoError(t, ambigStore.SaveLiveCall(context.Background(), ambigRec, time.Minute))
+	svcAmbig := &OpenAIGatewayService{
+		cache:              ambigStore,
+		concurrencyService: concSvc,
+	}
+	refBeforeAmbig := cache.refreshes.Load()
+	proxyErr := svcAmbig.ProxyLiveSideband(context.Background(), ambigRec, &coderws.Conn{})
+	require.Error(t, proxyErr)
+	// Confirm Redis really DID commit proxy ownership despite returning an error!
+	ctrlCommitted, ctrlErr := ambigStore.GetLiveController(context.Background(), ambigRec.CallHash)
+	require.NoError(t, ctrlErr)
+	require.Equal(t, LiveControllerProxy, ctrlCommitted)
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return len(cache.parentLive[parentID]) == 0
+	}, 2*time.Second, 15*time.Millisecond, "ambiguous committed proxy claim must keep renewing through expiry and finalize cleanly")
+	require.GreaterOrEqual(t, cache.refreshes.Load()-refBeforeAmbig, int32(4), "ambiguous committed proxy claim must NOT leave established call without a lease keeper")
+
+	// 8) Verify CreateLiveCall refuses to return SDP (and tears down provider allocation)
+	//    when the Live lease suffers definite ownership loss during upstream creation!
+	lostCreateStore := &liveTestStore{GatewayCache: &schedulerTestGatewayCache{}}
+	var closeDialCallID atomic.Value
+	lostCreateDialDone := make(chan struct{})
+	var closeDialOnce sync.Once
+	createAccount := &Account{
+		ID:          child1ID,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{
+			"access_token":       "tok-create-loss",
+			"chatgpt_account_id": "acct-create-loss",
+		},
+	}
+	slowEvictingUpstream := &liveCustomHTTPUpstream{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			// Evict the active child+parent lease from cache mid-creation so the provisional
+			// keepalive goroutine observes definite liveLeaseRefreshLost before 200 returns!
+			cache.mu.Lock()
+			clear(cache.childLive[child1ID])
+			clear(cache.parentLive[parentID])
+			cache.mu.Unlock()
+			time.Sleep(70 * time.Millisecond)
+			return &http.Response{
+				StatusCode: http.StatusCreated,
+				Header: http.Header{
+					"Location": {"/backend-api/codex/call_lost_during_create"},
+				},
+				Body: io.NopCloser(strings.NewReader("v=0\r\n")),
+			}, nil
+		},
+	}
+	createCfg := &config.Config{}
+	createCfg.Gateway.Scheduling.LoadBatchEnabled = false
+	svcCreateLoss := &OpenAIGatewayService{
+		cfg:                   createCfg,
+		cache:                 lostCreateStore,
+		concurrencyService:    concSvc,
+		httpUpstream:          slowEvictingUpstream,
+		liveAttestation:       liveAttestationStub{header: `{"v":1,"s":0,"t":"v1.test"}`},
+		liveAttestationCipher: attestationCipher,
+		accountRepo:           schedulerTestOpenAIAccountRepo{accounts: []Account{*createAccount}},
+		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, targetURL string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+			closeDialCallID.Store(targetURL)
+			closeDialOnce.Do(func() { close(lostCreateDialDone) })
+			return nil, http.StatusNotFound, nil, errors.New("404 closed")
+		}),
+	}
+	createdLost, errLost := svcCreateLoss.CreateLiveCall(
+		context.Background(),
+		&LiveCallRequest{SDP: "v=0\r\n", Session: []byte(`{"model":"gpt-live"}`)},
+		LiveCallIdentity{UserID: 1, APIKeyID: 10},
+		5,
+	)
+	require.Nil(t, createdLost, "CreateLiveCall MUST NOT return SDP after known lease loss")
+	require.ErrorIs(t, errLost, ErrLiveUnavailable)
+	_, getLostErr := lostCreateStore.GetLiveCall(context.Background(), hashLiveCallID("call_lost_during_create"))
+	require.ErrorIs(t, getLostErr, ErrLiveCallNotFound, "CreateLiveCall MUST NOT publish active mapping after known lease loss")
+	select {
+	case <-lostCreateDialDone:
+		require.Contains(t, closeDialCallID.Load().(string), "call_lost_during_create")
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected confirmLiveCloseAndFinalizeWithHandoff to close provider allocation after create lease loss")
+	}
 
 	// Verify runLiveController does NOT terminate on transient Redis refresh errors, AND
 	// if session.close WriteFrame fails, returns errLiveCloseUnconfirmed instead of claiming closed!
@@ -855,9 +985,13 @@ func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing
 type liveCustomHTTPUpstream struct {
 	resp *http.Response
 	err  error
+	fn   func(*http.Request) (*http.Response, error)
 }
 
-func (u *liveCustomHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (u *liveCustomHTTPUpstream) Do(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if u.fn != nil {
+		return u.fn(r)
+	}
 	return u.resp, u.err
 }
 

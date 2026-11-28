@@ -112,10 +112,11 @@ type liveTestStore struct {
 	mu     sync.Mutex
 	record *LiveCallRecord
 	// 注入 store 故障（模拟 Redis 抖动），区别于 ErrLiveCallNotFound。
-	claimErr         error
-	releaseErr       error
-	getCallErr       error
-	getControllerErr error
+	claimErr           error
+	claimCommitThenErr error
+	releaseErr         error
+	getCallErr         error
+	getControllerErr   error
 }
 
 func (s *liveTestStore) SaveLiveCall(_ context.Context, record *LiveCallRecord, _ time.Duration) error {
@@ -156,6 +157,10 @@ func (s *liveTestStore) ClaimLiveController(_ context.Context, callHash, control
 	}
 	s.record.Controller = controller
 	s.record.ControllerOwner = owner
+	if s.claimCommitThenErr != nil {
+		// Simulate Redis committing controller=proxy before dropping the reply!
+		return false, s.claimCommitThenErr
+	}
 	return true, nil
 }
 

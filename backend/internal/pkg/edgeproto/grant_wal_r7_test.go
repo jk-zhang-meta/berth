@@ -1,6 +1,7 @@
 package edgeproto
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -156,6 +157,12 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	if err := negWAL.AddSlice("s-neg", 1, 100, time.Unix(-5, 0)); err == nil {
 		t.Fatalf("expected negative expiresAt in AddSlice to be rejected before append")
 	}
+	if err := negWAL.AddSlice("s-epoch0", 1, 100, time.Unix(0, 0)); err == nil {
+		t.Fatalf("expected explicit Unix epoch 0 expiresAt in AddSlice to be rejected (must never alias unbounded 0)")
+	}
+	if err := negWAL.SyncExpiry(1, time.Unix(0, 500_000_000)); err == nil {
+		t.Fatalf("expected explicit Unix second 0 expiresAt in SyncExpiry to be rejected")
+	}
 	_ = negWAL.Close()
 	if _, err := OpenGrantWAL(negExpPath); err != nil {
 		t.Fatalf("rejected AddSlice must not have polluted WAL on disk: %v", err)
@@ -214,8 +221,40 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected negative AccountID in OutboxWAL.Append to be rejected before append")
 	}
+	if err := negOut.Append(UsageReceipt{
+		ReceiptID:   "r-neg-tok",
+		NodeID:      1,
+		LeaseID:     "l1",
+		GrantID:     1,
+		AccountID:   1,
+		Platform:    "claude",
+		InputTokens: -7,
+	}); err == nil {
+		t.Fatalf("expected negative InputTokens in OutboxWAL.Append to be rejected before append")
+	}
+	if err := negOut.Append(UsageReceipt{
+		ReceiptID:    "r-overflow-bytes",
+		NodeID:       1,
+		LeaseID:      "l1",
+		GrantID:      1,
+		AccountID:    1,
+		Platform:     "claude",
+		IngressBytes: math.MaxInt64,
+		EgressBytes:  10,
+	}); err == nil {
+		t.Fatalf("expected IngressBytes+EgressBytes overflow in OutboxWAL.Append to be rejected before append")
+	}
 	_ = negOut.Close()
 	if _, err := OpenOutboxWAL(negOutPath); err != nil {
 		t.Fatalf("rejected OutboxWAL.Append must not poison WAL on disk: %v", err)
+	}
+	// Replay MUST also reject negative optional token fields!
+	negTokReplayPath := filepath.Join(dir, "outbox-neg-tok-replay.wal")
+	rawNegTok := `{"op":"put","receipt":{"receipt_id":"r1","node_id":1,"lease_id":"l1","grant_id":1,"user_id":1,"api_key_id":1,"account_id":1,"work_session_id":1,"platform":"claude","input_tokens":-1,"ingress_bytes":5,"egress_bytes":5,"total_bytes":10,"request_count":1,"status_code":200,"ttft_ms":1,"duration_ms":1,"created_at":1}}` + "\n"
+	if err := os.WriteFile(negTokReplayPath, []byte(rawNegTok), 0o600); err != nil {
+		t.Fatalf("write neg tok replay wal: %v", err)
+	}
+	if _, err := OpenOutboxWAL(negTokReplayPath); err == nil {
+		t.Fatalf("expected negative optional input_tokens in outbox replay to fail closed")
 	}
 }

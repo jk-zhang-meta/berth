@@ -279,29 +279,7 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			UserID:          identity.UserID,
 			LeaseID:         leaseID,
 		}
-		createKeepAliveStop := make(chan struct{})
-		createKeepAliveDone := make(chan struct{})
-		var stopCreateOnce sync.Once
-		stopCreateKeepAlive := func() {
-			stopCreateOnce.Do(func() {
-				close(createKeepAliveStop)
-			})
-		}
-		go func(rec *LiveCallRecord) {
-			defer close(createKeepAliveDone)
-			ticker := time.NewTicker(liveLeaseRefreshInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-createKeepAliveStop:
-					return
-				case <-ticker.C:
-					if s.refreshLiveLeaseDetailed(rec) == liveLeaseRefreshLost {
-						return
-					}
-				}
-			}
-		}(provisional)
+		stopCreateKeepAlive, createLeaseLost, createKeepAliveDone := s.startLiveLeaseKeepAlive(provisional)
 
 		created, createErr := s.createUpstreamLiveCall(ctx, account, request, attestation)
 		selection.ReleaseFunc()
@@ -372,6 +350,26 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			IPAddress:             identity.IPAddress,
 			InboundEndpoint:       identity.InboundEndpoint,
 			AttestationCiphertext: attestationCiphertext,
+		}
+		// Never expose SDP or publish an active Live mapping if our Live lease was
+		// definitely lost during upstream creation! Hand off immediately into provider
+		// close confirmation so the provider allocation is torn down without media!
+		createLost := false
+		select {
+		case <-createLeaseLost:
+			createLost = true
+		default:
+		}
+		if !createLost {
+			if _, cacheErr := s.liveConcurrencyCache(); cacheErr == nil {
+				if s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
+					createLost = true
+				}
+			}
+		}
+		if createLost {
+			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
+			return nil, ErrLiveUnavailable
 		}
 		// Mapping TTL MUST cover the full provider-enforced lifetime (+5m margin) even
 		// when Gateway.Live.MaxSessionDurationSeconds is configured shorter, so a prolonged
@@ -693,6 +691,12 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 	owner := uuid.NewString()
 	claimed, err := store.ClaimLiveController(ctx, record.CallHash, LiveControllerProxy, owner)
 	if err != nil {
+		// Ambiguous Redis reply: Redis may have committed controller=proxy with `owner`
+		// before dropping the connection, causing the observer to observe `proxy` and exit!
+		// Start an independent keepalive + owner-aware recovery worker so the Live lease
+		// continues renewing while ReleaseLiveController(owner) retries and restores observer!
+		stopClaimRecovery, _, _ := s.startLiveLeaseKeepAlive(record)
+		go s.finalizeLiveCallAfterExpiryWithOwner(record, stopClaimRecovery, owner)
 		return err
 	}
 	if !claimed {

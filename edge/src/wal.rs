@@ -712,6 +712,10 @@ impl OutboxWal {
                     || r.api_key_id < 0
                     || r.account_id < 0
                     || r.work_session_id < 0
+                    || r.input_tokens < 0
+                    || r.output_tokens < 0
+                    || r.cache_creation_tokens < 0
+                    || r.cache_read_tokens < 0
                     || r.ingress_bytes < 0
                     || r.egress_bytes < 0
                     || r.total_bytes < 0
@@ -766,6 +770,10 @@ impl OutboxWal {
             || receipt.api_key_id < 0
             || receipt.account_id < 0
             || receipt.work_session_id < 0
+            || receipt.input_tokens < 0
+            || receipt.output_tokens < 0
+            || receipt.cache_creation_tokens < 0
+            || receipt.cache_read_tokens < 0
             || receipt.ingress_bytes < 0
             || receipt.egress_bytes < 0
             || receipt.total_bytes < 0
@@ -781,7 +789,10 @@ impl OutboxWal {
             receipt.created_at = now_unix();
         }
         if receipt.total_bytes == 0 && (receipt.ingress_bytes > 0 || receipt.egress_bytes > 0) {
-            receipt.total_bytes = receipt.ingress_bytes + receipt.egress_bytes;
+            receipt.total_bytes = receipt
+                .ingress_bytes
+                .checked_add(receipt.egress_bytes)
+                .ok_or(WalError::InvalidAmount)?;
         }
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1092,7 +1103,19 @@ mod tests {
             duration_ms: 1,
             created_at: -5,
         };
-        assert!(neg_outbox.append(bad_ts_rcpt).is_err());
+        assert!(neg_outbox.append(bad_ts_rcpt.clone()).is_err());
+        let mut neg_tok_rcpt = bad_ts_rcpt.clone();
+        neg_tok_rcpt.receipt_id = "r-neg-tok".into();
+        neg_tok_rcpt.created_at = 1;
+        neg_tok_rcpt.input_tokens = -3;
+        assert!(neg_outbox.append(neg_tok_rcpt).is_err());
+        let mut overflow_rcpt = bad_ts_rcpt;
+        overflow_rcpt.receipt_id = "r-overflow".into();
+        overflow_rcpt.created_at = 1;
+        overflow_rcpt.ingress_bytes = i64::MAX;
+        overflow_rcpt.egress_bytes = 10;
+        overflow_rcpt.total_bytes = 0;
+        assert!(neg_outbox.append(overflow_rcpt).is_err());
         drop(neg_outbox);
         assert!(OutboxWal::open(&neg_outbox_path).is_ok(), "rejected append must not poison outbox WAL");
     }

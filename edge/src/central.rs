@@ -390,8 +390,8 @@ impl CentralClient {
                 let dt = DateTime::parse_from_rfc3339(s)
                     .map_err(|e| anyhow::anyhow!("malformed expires_at `{s}` in grant-slice response: {e}"))?;
                 let ts = dt.timestamp();
-                if ts < 0 {
-                    bail!("negative expires_at `{s}` in grant-slice response");
+                if ts <= 0 {
+                    bail!("non-positive expires_at `{s}` in grant-slice response");
                 }
                 ts
             }
@@ -739,6 +739,8 @@ mod tests {
             r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":null}}"#,
             r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":""}}"#,
             r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"   "}}"#,
+            r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"1970-01-01T00:00:00Z"}}"#,
+            r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"1970-01-01T00:00:00.500Z"}}"#,
             r#"{"code":0,"data":{"slice_id":"s1","granted_bytes":0,"expires_at":"1969-12-31T23:59:59Z"}}"#,
         ] {
             let (url, h) = serve_once(bad.to_string()).await;

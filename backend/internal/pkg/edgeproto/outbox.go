@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -57,23 +58,27 @@ type outboxEntry struct {
 // pointers so Go's encoding/json CANNOT silently default any missing/truncated attribution,
 // grant, lease, timing, or metering field to zero during WAL recovery (matching Rust serde!).
 type outboxReplayReceipt struct {
-	ReceiptID     *string `json:"receipt_id"`
-	NodeID        *int64  `json:"node_id"`
-	LeaseID       *string `json:"lease_id"`
-	GrantID       *int64  `json:"grant_id"`
-	UserID        *int64  `json:"user_id"`
-	APIKeyID      *int64  `json:"api_key_id"`
-	AccountID     *int64  `json:"account_id"`
-	WorkSessionID *int64  `json:"work_session_id"`
-	Platform      *string `json:"platform"`
-	IngressBytes  *int64  `json:"ingress_bytes"`
-	EgressBytes   *int64  `json:"egress_bytes"`
-	TotalBytes    *int64  `json:"total_bytes"`
-	RequestCount  *int    `json:"request_count"`
-	StatusCode    *int    `json:"status_code"`
-	TTFTMs        *int64  `json:"ttft_ms"`
-	DurationMs    *int64  `json:"duration_ms"`
-	CreatedAtUnix *int64  `json:"created_at"`
+	ReceiptID           *string `json:"receipt_id"`
+	NodeID              *int64  `json:"node_id"`
+	LeaseID             *string `json:"lease_id"`
+	GrantID             *int64  `json:"grant_id"`
+	UserID              *int64  `json:"user_id"`
+	APIKeyID            *int64  `json:"api_key_id"`
+	AccountID           *int64  `json:"account_id"`
+	WorkSessionID       *int64  `json:"work_session_id"`
+	Platform            *string `json:"platform"`
+	InputTokens         *int    `json:"input_tokens,omitempty"`
+	OutputTokens        *int    `json:"output_tokens,omitempty"`
+	CacheCreationTokens *int    `json:"cache_creation_tokens,omitempty"`
+	CacheReadTokens     *int    `json:"cache_read_tokens,omitempty"`
+	IngressBytes        *int64  `json:"ingress_bytes"`
+	EgressBytes         *int64  `json:"egress_bytes"`
+	TotalBytes          *int64  `json:"total_bytes"`
+	RequestCount        *int    `json:"request_count"`
+	StatusCode          *int    `json:"status_code"`
+	TTFTMs              *int64  `json:"ttft_ms"`
+	DurationMs          *int64  `json:"duration_ms"`
+	CreatedAtUnix       *int64  `json:"created_at"`
 }
 
 type outboxReplayEntry struct {
@@ -97,6 +102,10 @@ func validateReplayPutJSON(trimmed []byte) error {
 		r.AccountID == nil || *r.AccountID < 0 ||
 		r.WorkSessionID == nil || *r.WorkSessionID < 0 ||
 		r.Platform == nil ||
+		(r.InputTokens != nil && *r.InputTokens < 0) ||
+		(r.OutputTokens != nil && *r.OutputTokens < 0) ||
+		(r.CacheCreationTokens != nil && *r.CacheCreationTokens < 0) ||
+		(r.CacheReadTokens != nil && *r.CacheReadTokens < 0) ||
 		r.IngressBytes == nil || *r.IngressBytes < 0 ||
 		r.EgressBytes == nil || *r.EgressBytes < 0 ||
 		r.TotalBytes == nil || *r.TotalBytes < 0 ||
@@ -285,7 +294,9 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 		return errors.New("edgeproto: receipt_id is required")
 	}
 	if r.NodeID < 0 || r.GrantID < 0 || r.UserID < 0 || r.APIKeyID < 0 || r.AccountID < 0 ||
-		r.WorkSessionID < 0 || r.IngressBytes < 0 || r.EgressBytes < 0 || r.TotalBytes < 0 ||
+		r.WorkSessionID < 0 || r.InputTokens < 0 || r.OutputTokens < 0 ||
+		r.CacheCreationTokens < 0 || r.CacheReadTokens < 0 ||
+		r.IngressBytes < 0 || r.EgressBytes < 0 || r.TotalBytes < 0 ||
 		r.RequestCount < 0 || r.StatusCode < 0 || r.TTFTMs < 0 || r.DurationMs < 0 || r.CreatedAtUnix < 0 {
 		return fmt.Errorf("edgeproto: invalid usage receipt (receipt_id=%q grant_id=%d)", r.ReceiptID, r.GrantID)
 	}
@@ -293,6 +304,9 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 		r.CreatedAtUnix = time.Now().Unix()
 	}
 	if r.TotalBytes == 0 && (r.IngressBytes > 0 || r.EgressBytes > 0) {
+		if r.IngressBytes > math.MaxInt64-r.EgressBytes {
+			return fmt.Errorf("edgeproto: usage receipt total_bytes overflow (receipt_id=%q)", r.ReceiptID)
+		}
 		r.TotalBytes = r.IngressBytes + r.EgressBytes
 	}
 

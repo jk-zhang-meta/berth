@@ -332,7 +332,7 @@ func (w *GrantWAL) SyncExpiry(grantID int64, expiresAt time.Time) error {
 	var expiresAtUnix int64
 	if !expiresAt.IsZero() {
 		expiresAtUnix = expiresAt.Unix()
-		if expiresAtUnix < 0 {
+		if expiresAtUnix <= 0 {
 			return ErrGrantInvalidAmount
 		}
 	}
@@ -397,7 +397,7 @@ func (w *GrantWAL) AddSlice(sliceID string, grantID int64, bytes int64, expiresA
 	var expUnix int64
 	if !expiresAt.IsZero() {
 		expUnix = expiresAt.Unix()
-		if expUnix < 0 {
+		if expUnix <= 0 {
 			return ErrGrantInvalidAmount
 		}
 	}

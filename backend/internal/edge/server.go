@@ -326,8 +326,8 @@ func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantByte
 		if err != nil {
 			return "", 0, time.Time{}, fmt.Errorf("edge: malformed expires_at %q in grant-slice response: %w", expStr, err)
 		}
-		if parsedExp.Unix() < 0 {
-			return "", 0, time.Time{}, errors.New("edge: negative expires_at in grant-slice response")
+		if parsedExp.Unix() <= 0 {
+			return "", 0, time.Time{}, errors.New("edge: non-positive expires_at in grant-slice response")
 		}
 		exp = parsedExp
 	}
