@@ -84,7 +84,7 @@ pub struct GrantWal {
 fn replay_jsonl_verified<T, F>(path: &Path, mut on_record: F) -> Result<(), WalError>
 where
     T: serde::de::DeserializeOwned,
-    F: FnMut(T),
+    F: FnMut(T) -> Result<(), String>,
 {
     if !path.exists() {
         return Ok(());
@@ -124,7 +124,9 @@ where
                         needs_truncate = true;
                         break;
                     }
-                    on_record(rec);
+                    if let Err(msg) = on_record(rec) {
+                        return Err(WalError::Corrupted(valid_offset, msg));
+                    }
                     valid_offset += n as u64;
                 }
                 Err(e) => {
@@ -173,8 +175,9 @@ impl GrantWal {
             record_count: 0,
         };
         replay_jsonl_verified::<GrantWalRecord, _>(&path, |rec| {
-            apply_grant_record(&mut inner, &rec, true);
+            apply_grant_record(&mut inner, &rec, true)?;
             inner.record_count += 1;
+            Ok(())
         })?;
         inner.file = Some(open_append_0600(&path)?);
         Ok(Self {
@@ -211,7 +214,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, false);
+        let _ = apply_grant_record(&mut inner, &rec, false);
         Ok(op_id)
     }
 
@@ -253,7 +256,7 @@ impl GrantWal {
                 };
                 append_durable(&mut inner.file, &rec)?;
                 inner.record_count += 1;
-                apply_grant_record(&mut inner, &rec, false);
+                let _ = apply_grant_record(&mut inner, &rec, false);
             }
             return Ok(());
         }
@@ -270,7 +273,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, false);
+        let _ = apply_grant_record(&mut inner, &rec, false);
         Ok(())
     }
 
@@ -314,7 +317,7 @@ impl GrantWal {
         inner.record_count += 1;
         // Ordinary pre_debit is never refunded by callers; do NOT populate active_debits
         // so sustained traffic never causes unbounded map growth.
-        apply_grant_record(&mut inner, &rec, true);
+        let _ = apply_grant_record(&mut inner, &rec, true);
         Ok(debit_id)
     }
 
@@ -378,7 +381,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, !track_active);
+        let _ = apply_grant_record(&mut inner, &rec, !track_active);
         Ok((admit, debit_id))
     }
 
@@ -417,7 +420,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, false);
+        let _ = apply_grant_record(&mut inner, &rec, false);
         inner.active_debits.remove(debit_id);
         Ok(())
     }
@@ -448,7 +451,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        apply_grant_record(&mut inner, &rec, false);
+        let _ = apply_grant_record(&mut inner, &rec, false);
         Ok(())
     }
 
@@ -461,6 +464,17 @@ impl GrantWal {
             .filter(|st| !st.revoked && (st.expires_at_unix == 0 || now < st.expires_at_unix))
             .map(|st| st.remaining)
             .unwrap_or(0)
+    }
+
+    /// Returns true if `grant_id` holds unspent local bytes trapped behind an expired
+    /// cached timestamp (e.g., an R6 30-minute replay expiry), signaling AdmissionGate to
+    /// issue a 0-byte expiry-sync request before attempting fresh byte allocation.
+    pub fn has_expired_local_balance(&self, grant_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        inner.grants.get(&grant_id).is_some_and(|st| {
+            !st.revoked && st.remaining > 0 && st.expires_at_unix > 0 && now >= st.expires_at_unix
+        })
     }
 
     pub fn needs_refill(&self, grant_id: i64, low_watermark: i64) -> bool {
@@ -488,7 +502,11 @@ impl GrantWal {
     }
 }
 
-fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord, replaying: bool) {
+fn apply_grant_record(
+    inner: &mut GrantWalInner,
+    rec: &GrantWalRecord,
+    replaying: bool,
+) -> Result<(), String> {
     let st = inner.grants.entry(rec.grant_id).or_default();
     match rec.op.as_str() {
         "slice_granted" => {
@@ -497,7 +515,7 @@ fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord, replaying
                 // Replayed slice still updates authoritative grant expiry (including 0
                 // for unbounded grants) so a stale R6 expiry never traps the balance!
                 st.expires_at_unix = rec.expires_at_unix;
-                return;
+                return Ok(());
             }
             if rec.bytes > 0 {
                 st.remaining += rec.bytes;
@@ -545,8 +563,11 @@ fn apply_grant_record(inner: &mut GrantWalInner, rec: &GrantWalRecord, replaying
                 st.revoked = rec.revoked;
             }
         }
-        _ => {}
+        other => {
+            return Err(format!("unknown grant WAL op `{other}`"));
+        }
     }
+    Ok(())
 }
 
 // ---------- Durable OutboxWAL ----------
@@ -596,6 +617,7 @@ impl OutboxWal {
                         inner.pending.insert(r.receipt_id.clone(), r);
                     }
                 }
+                Ok(())
             }
             "ack" => {
                 for id in ent.ack_ids {
@@ -603,8 +625,9 @@ impl OutboxWal {
                         inner.acked_count += 1;
                     }
                 }
+                Ok(())
             }
-            _ => {}
+            other => Err(format!("unknown outbox WAL op `{other}`")),
         })?;
         inner.order.retain(|id| inner.pending.contains_key(id));
         inner.file = Some(open_append_0600(&path)?);
@@ -844,9 +867,19 @@ mod tests {
         // the stale expired timestamp and make the balance usable again!
         wal.add_slice("slice-exp", 99, 50_000, now - 10).unwrap();
         assert_eq!(wal.remaining(99), 0);
+        assert!(wal.has_expired_local_balance(99));
         assert!(wal.needs_refill(99, 100));
-        wal.add_slice("slice-exp", 99, 50_000, 0).unwrap();
+        // Zero-byte expiry-sync slice (when Central quota is 100% reserved) unlocks stranded balance!
+        wal.add_slice("exp-sync-1", 99, 0, 0).unwrap();
         assert_eq!(wal.remaining(99), 50_000);
+        assert!(!wal.has_expired_local_balance(99));
         assert!(!wal.needs_refill(99, 100));
+
+        // Unrecognized accounting op in a valid-JSON WAL line MUST fail open closed without truncating!
+        let unk_path = dir.path().join("unknown_op.wal");
+        let raw_unk = "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"pre_debit_corrupted\",\"grant_id\":1,\"bytes\":50}\n";
+        fs::write(&unk_path, raw_unk).unwrap();
+        assert!(GrantWal::open(&unk_path).is_err(), "unknown WAL op must fail recovery closed");
+        assert_eq!(fs::read_to_string(&unk_path).unwrap(), raw_unk, "failed WAL open must preserve file intact");
     }
 }

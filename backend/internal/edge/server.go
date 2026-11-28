@@ -286,6 +286,9 @@ func (c *CentralClient) RequestGrantSlice(ctx context.Context, grantID, wantByte
 		"grant_id":        grantID,
 		"requested_bytes": wantBytes,
 	}
+	if wantBytes == 0 {
+		payload["sync_expiry_only"] = true
+	}
 	if strings.TrimSpace(operationID) != "" {
 		payload["operation_id"] = strings.TrimSpace(operationID)
 	}
@@ -2118,6 +2121,7 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 			releasePermit()
 			admitted.Release()
 			_ = conn.Close()
+			_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			break
 		}
 		// Terminate upstream and release permit+grant FIRST, then bound downstream write and join owner!

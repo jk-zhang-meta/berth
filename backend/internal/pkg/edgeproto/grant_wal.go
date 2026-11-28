@@ -148,7 +148,10 @@ func (w *GrantWAL) replay() error {
 					needsTruncate = true
 					break
 				}
-				w.applyRecordLocked(rec, true)
+				if aErr := w.applyRecordLocked(rec, true); aErr != nil {
+					_ = f.Close()
+					return fmt.Errorf("edgeproto: grant WAL interior corruption at byte offset %d: %w", validOffset, aErr)
+				}
 				w.recordCount++
 				validOffset += int64(len(chunk))
 			}
@@ -188,7 +191,7 @@ func (w *GrantWAL) getOrCreateLocked(grantID int64) *grantState {
 	return st
 }
 
-func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
+func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) error {
 	st := w.getOrCreateLocked(rec.GrantID)
 	switch rec.Op {
 	case walOpSliceGranted:
@@ -199,7 +202,7 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 				// (including 0 for unbounded grants) so an R6 30-minute replay expiry
 				// can never keep an unbounded grant permanently expired!
 				st.expiresAtUnix = rec.ExpiresAtUnix
-				return
+				return nil
 			}
 			w.seenSlices[rec.SliceID] = struct{}{}
 		}
@@ -248,7 +251,10 @@ func (w *GrantWAL) applyRecordLocked(rec grantWALRecord, replaying bool) {
 			st.expiresAtUnix = rec.ExpiresAtUnix
 			st.revoked = rec.Revoked
 		}
+	default:
+		return fmt.Errorf("unknown grant WAL op %q", rec.Op)
 	}
+	return nil
 }
 
 func (w *GrantWAL) appendDurableLocked(rec grantWALRecord) error {
@@ -519,6 +525,18 @@ func (w *GrantWAL) RemainingAt(grantID int64, now time.Time) int64 {
 		return 0
 	}
 	return st.remaining
+}
+
+// HasExpiredLocalBalance reports whether grantID holds positive unspent local bytes
+// trapped behind an elapsed cached expiry timestamp (e.g., an R6 30-minute replay expiry).
+func (w *GrantWAL) HasExpiredLocalBalance(grantID int64, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st, ok := w.grants[grantID]
+	if !ok || st.revoked || st.remaining <= 0 || st.expiresAtUnix <= 0 {
+		return false
+	}
+	return now.Unix() >= st.expiresAtUnix
 }
 
 // TotalConsumed returns the cumulative durably charged bytes for grantID.

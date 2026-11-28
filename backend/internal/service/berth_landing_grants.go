@@ -226,6 +226,30 @@ func (s *BerthLandingGrantService) ListActiveNodeGrantLimits(ctx context.Context
 	return out, nil
 }
 
+type landingGrantExpirySyncStore interface {
+	RefreshGrantExpiry(ctx context.Context, grantID, nodeID int64, now time.Time) (*GrantSliceReservation, error)
+}
+
+// RefreshGrantExpiry returns the authoritative active grant expiry with 0 newly reserved bytes
+// so an upgraded Edge holding unused local bytes behind a stale R6 30-minute slice expiry can
+// recover its balance even when Central's grant or node byte quota is already 100% reserved.
+func (s *BerthLandingGrantService) RefreshGrantExpiry(
+	ctx context.Context,
+	grantID, nodeID int64,
+	now time.Time,
+) (*GrantSliceReservation, error) {
+	if grantID <= 0 || nodeID <= 0 {
+		return nil, ErrLandingGrantInvalid
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if syncStore, ok := s.store.(landingGrantExpirySyncStore); ok {
+		return syncStore.RefreshGrantExpiry(ctx, grantID, nodeID, now)
+	}
+	return s.store.ReserveGrantByteSlice(ctx, grantID, nodeID, DefaultGrantSliceBytes, now)
+}
+
 type landingGrantIdempotentSliceStore interface {
 	ReserveGrantByteSliceWithOp(ctx context.Context, grantID, nodeID, requestedBytes int64, operationID string, now time.Time) (*GrantSliceReservation, error)
 }
@@ -1040,6 +1064,93 @@ func (s *sqlLandingGrantStore) RevokeGrant(ctx context.Context, grantID int64, r
 	return revSeq, nil
 }
 
+func (s *sqlLandingGrantStore) RefreshGrantExpiry(
+	ctx context.Context,
+	grantID, nodeID int64,
+	now time.Time,
+) (*GrantSliceReservation, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var nodeStatus string
+	var nodeMax, nodeUsed, nodeRes int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, max_bytes_month, used_bytes_month, reserved_bytes_month
+		FROM berth_edge_nodes
+		WHERE id = $1
+		FOR UPDATE`, nodeID).Scan(&nodeStatus, &nodeMax, &nodeUsed, &nodeRes)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrEdgeZoneNotFound
+		}
+		return nil, err
+	}
+	if nodeStatus != EdgeNodeStatusActive {
+		return nil, ErrLandingGrantInactive
+	}
+
+	var gNodeID, gMax, gUsed, gRes int64
+	var gStatus string
+	var gExp sql.NullTime
+	err = tx.QueryRowContext(ctx, `
+		SELECT node_id, status, expires_at, max_bytes, used_bytes, reserved_bytes
+		FROM berth_landing_node_grants
+		WHERE id = $1
+		FOR UPDATE`, grantID).Scan(&gNodeID, &gStatus, &gExp, &gMax, &gUsed, &gRes)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrLandingGrantNotFound
+		}
+		return nil, err
+	}
+	if gNodeID != nodeID {
+		return nil, ErrLandingGrantForbidden
+	}
+	if gStatus != GrantStatusActive {
+		return nil, ErrLandingGrantInactive
+	}
+	if gExp.Valid && !now.Before(gExp.Time) {
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'expired', updated_at = NOW() WHERE id = $1`, grantID)
+		_ = tx.Commit()
+		return nil, ErrLandingGrantExpired
+	}
+	if gMax > 0 && gUsed >= gMax {
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'quota_exhausted', updated_at = NOW() WHERE id = $1`, grantID)
+		_ = tx.Commit()
+		return nil, ErrLandingGrantQuotaExhausted
+	}
+	grantRem := int64(-1)
+	if gMax > 0 {
+		grantRem = gMax - gUsed - gRes
+		if grantRem < 0 {
+			grantRem = 0
+		}
+	}
+	nodeRem := int64(-1)
+	if nodeMax > 0 {
+		nodeRem = nodeMax - nodeUsed - nodeRes
+		if nodeRem < 0 {
+			nodeRem = 0
+		}
+	}
+	res := &GrantSliceReservation{
+		SliceID:             "exp-sync-" + uuid.NewString(),
+		GrantID:             grantID,
+		NodeID:              nodeID,
+		GrantedBytes:        0,
+		GrantRemainingBytes: grantRem,
+		NodeRemainingBytes:  nodeRem,
+	}
+	if gExp.Valid {
+		t := gExp.Time
+		res.ExpiresAt = &t
+	}
+	return res, nil
+}
+
 func (s *sqlLandingGrantStore) ReserveGrantByteSlice(
 	ctx context.Context,
 	grantID, nodeID, requestedBytes int64,
@@ -1803,6 +1914,65 @@ func (m *MemoryLandingGrantStore) RevokeGrant(_ context.Context, grantID int64, 
 	}
 	*m.revSeqPtr++
 	return *m.revSeqPtr, nil
+}
+
+func (m *MemoryLandingGrantStore) RefreshGrantExpiry(_ context.Context, grantID, nodeID int64, now time.Time) (*GrantSliceReservation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.grants[grantID]
+	if !ok {
+		return nil, ErrLandingGrantNotFound
+	}
+	if g.NodeID != nodeID {
+		return nil, ErrLandingGrantForbidden
+	}
+	if g.Status != GrantStatusActive {
+		return nil, ErrLandingGrantInactive
+	}
+	if g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
+		g.Status = GrantStatusExpired
+		return nil, ErrLandingGrantExpired
+	}
+	if g.MaxBytes > 0 && g.UsedBytes >= g.MaxBytes {
+		g.Status = GrantStatusQuotaExhausted
+		return nil, ErrLandingGrantQuotaExhausted
+	}
+	m.zones.mu.Lock()
+	defer m.zones.mu.Unlock()
+	n, ok := m.zones.nodes[nodeID]
+	if !ok {
+		return nil, ErrEdgeZoneNotFound
+	}
+	if n.Status != EdgeNodeStatusActive {
+		return nil, ErrLandingGrantInactive
+	}
+	grantRem := int64(-1)
+	if g.MaxBytes > 0 {
+		grantRem = g.MaxBytes - g.UsedBytes - g.ReservedBytes
+		if grantRem < 0 {
+			grantRem = 0
+		}
+	}
+	nodeRem := int64(-1)
+	if n.MaxBytesMonth > 0 {
+		nodeRem = n.MaxBytesMonth - n.UsedBytesMonth - n.ReservedBytesMonth
+		if nodeRem < 0 {
+			nodeRem = 0
+		}
+	}
+	res := &GrantSliceReservation{
+		SliceID:             "exp-sync-" + uuid.NewString(),
+		GrantID:             grantID,
+		NodeID:              nodeID,
+		GrantedBytes:        0,
+		GrantRemainingBytes: grantRem,
+		NodeRemainingBytes:  nodeRem,
+	}
+	if g.ExpiresAt != nil {
+		t := *g.ExpiresAt
+		res.ExpiresAt = &t
+	}
+	return res, nil
 }
 
 func (m *MemoryLandingGrantStore) ReserveGrantByteSlice(_ context.Context, grantID, nodeID, requestedBytes int64, now time.Time) (*GrantSliceReservation, error) {

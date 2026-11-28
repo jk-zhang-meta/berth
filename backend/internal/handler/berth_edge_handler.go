@@ -704,9 +704,19 @@ func (h *BerthEdgeHandler) EdgeGrantSlice(c *gin.Context) {
 		GrantID        int64  `json:"grant_id"`
 		RequestedBytes int64  `json:"requested_bytes"`
 		OperationID    string `json:"operation_id"`
+		SyncExpiryOnly bool   `json:"sync_expiry_only"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		response.BadRequest(c, "Invalid grant slice request")
+		return
+	}
+	if body.SyncExpiryOnly {
+		res, err := h.grants.RefreshGrantExpiry(c.Request.Context(), body.GrantID, nodeID, time.Now())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, res)
 		return
 	}
 	res, err := h.grants.ReserveGrantByteSliceWithOp(c.Request.Context(), body.GrantID, nodeID, body.RequestedBytes, body.OperationID, time.Now())

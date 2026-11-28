@@ -341,11 +341,15 @@ impl CentralClient {
         } else {
             operation_id.trim().to_string()
         };
-        let body = serde_json::to_vec(&serde_json::json!({
+        let mut payload = serde_json::json!({
             "grant_id": grant_id,
             "requested_bytes": want_bytes,
             "operation_id": op_id,
-        }))?;
+        });
+        if want_bytes == 0 {
+            payload["sync_expiry_only"] = serde_json::json!(true);
+        }
+        let body = serde_json::to_vec(&payload)?;
         let (code, raw) = self
             .do_signed_json(
                 &self.http,

@@ -2,11 +2,17 @@ package httputil
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
 
 const DefaultUpstreamDrainTimeout = 180 * time.Second
+
+// ErrAccountSlotLost marks a gateway request whose Redis account concurrency slot
+// was lost or exceeded its unconfirmed TTL deadline. Upstream attempts MUST cancel
+// immediately rather than entering the billing drain window!
+var ErrAccountSlotLost = errors.New("account concurrency slot lost")
 
 type upstreamDrainKey struct{}
 type upstreamDrainPolicy struct {
@@ -42,6 +48,10 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 	if !ok || policy.client.Done() == nil {
 		return ctx, cancel
 	}
+	if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) {
+		cancel()
+		return ctx, cancel
+	}
 	timeout := policy.timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
@@ -56,6 +66,13 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 		mu.Lock()
 		defer mu.Unlock()
 		if !closed {
+			// Loss of account concurrency slot ownership MUST abort the live upstream HTTP
+			// attempt immediately (even while response headers are pending), bypassing any
+			// post-client-disconnect billing drain window!
+			if errors.Is(context.Cause(policy.client), ErrAccountSlotLost) {
+				cancel()
+				return
+			}
 			timer = time.AfterFunc(timeout, cancel)
 		}
 	}

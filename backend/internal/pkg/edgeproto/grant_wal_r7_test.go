@@ -114,4 +114,19 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	if err != nil || string(afterRaw) != rawBad {
 		t.Fatalf("failed recovery must preserve file intact without truncating")
 	}
+
+	// Valid-JSON record with an unrecognized accounting operation MUST fail recovery closed
+	// WITHOUT truncating the WAL file!
+	unkPath := filepath.Join(dir, "unknown-op.wal")
+	rawUnk := "{\"op\":\"slice_granted\",\"slice_id\":\"s1\",\"grant_id\":1,\"bytes\":100}\n{\"op\":\"pre_debit_corrupted\",\"grant_id\":1,\"bytes\":50}\n"
+	if err := os.WriteFile(unkPath, []byte(rawUnk), 0o600); err != nil {
+		t.Fatalf("write unknown-op wal: %v", err)
+	}
+	if _, err := OpenGrantWAL(unkPath); err == nil {
+		t.Fatalf("expected unrecognized WAL operation to fail recovery closed")
+	}
+	afterUnk, err := os.ReadFile(unkPath)
+	if err != nil || string(afterUnk) != rawUnk {
+		t.Fatalf("unknown-op recovery failure must preserve original WAL intact")
+	}
 }

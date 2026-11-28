@@ -339,6 +339,7 @@ impl AdmissionGate {
             return Ok(());
         }
         let op_id = wal.get_or_create_pending_refill_op(grant_id)?;
+        let sync_only_first = wal.has_expired_local_balance(grant_id);
         let want = self.slice_bytes.max(min_needed);
         // Move `OwnedMutexGuard` INTO the detached refill task so:
         // 1) Caller cancellation can NEVER drop Central's committed slice before WAL commit.
@@ -349,9 +350,41 @@ impl AdmissionGate {
         let (res_tx, res_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _guard = guard;
-            let out = match refiller_bg(grant_id, want, op_id).await {
+            let mut active_op_id = op_id;
+            if sync_only_first {
+                if let Ok((slice_id, granted, exp_unix)) =
+                    refiller_bg(grant_id, 0, active_op_id.clone()).await
+                {
+                    if let Err(e) = wal_bg.add_slice(&slice_id, grant_id, granted, exp_unix) {
+                        let _ = res_tx.send(Err(e));
+                        return;
+                    }
+                    if !wal_bg.needs_refill(grant_id, threshold) {
+                        let _ = res_tx.send(Ok(()));
+                        return;
+                    }
+                    match wal_bg.get_or_create_pending_refill_op(grant_id) {
+                        Ok(next_op) => active_op_id = next_op,
+                        Err(e) => {
+                            let _ = res_tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+            }
+            let out = match refiller_bg(grant_id, want, active_op_id).await {
                 Ok((slice_id, granted, exp_unix)) => {
-                    if granted <= 0 {
+                    if granted == 0 {
+                        match wal_bg.add_slice(&slice_id, grant_id, 0, exp_unix) {
+                            Ok(()) if wal_bg.remaining(grant_id) >= min_needed => Ok(()),
+                            Ok(()) => Err(WalError::GrantSliceExhausted {
+                                grant_id,
+                                need: min_needed,
+                                rem: wal_bg.remaining(grant_id),
+                            }),
+                            Err(e) => Err(e),
+                        }
+                    } else if granted < 0 {
                         Err(WalError::GrantSliceExhausted {
                             grant_id,
                             need: min_needed,

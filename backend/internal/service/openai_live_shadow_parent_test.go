@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jk-zhang-meta/berth/internal/config"
+	pkghttputil "github.com/jk-zhang-meta/berth/internal/pkg/httputil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,12 +104,15 @@ func (c *shadowLiveTestCache) ReleaseLiveLeaseWithParent(
 // 2. Surviving pre-R7 legacy shadow records lacking ParentAccountID fail closed on refresh.
 func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 	origRefresh := liveLeaseRefreshInterval
-	origRetry := liveObserverStoreRetryInterval
+	origStoreRetry := liveObserverStoreRetryInterval
+	origDialRetry := liveObserverRetryInterval
 	liveLeaseRefreshInterval = 25 * time.Millisecond
 	liveObserverStoreRetryInterval = 20 * time.Millisecond
+	liveObserverRetryInterval = 25 * time.Millisecond
 	defer func() {
 		liveLeaseRefreshInterval = origRefresh
-		liveObserverStoreRetryInterval = origRetry
+		liveObserverStoreRetryInterval = origStoreRetry
+		liveObserverRetryInterval = origDialRetry
 	}()
 
 	cache := newShadowLiveTestCache()
@@ -131,9 +137,14 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		return AccountCapSnapshot{MaxConcurrency: 1, Active: true}, nil
 	})
 
+	attestationCipher := newLiveAttestationCipher(&config.Config{
+		JWT: config.JWTConfig{Secret: "live-shadow-parent-test-secret"},
+	})
+	var dialAttempts atomic.Int32
 	svc := &OpenAIGatewayService{
-		cache:              store,
-		concurrencyService: concSvc,
+		cache:                 store,
+		concurrencyService:    concSvc,
+		liveAttestationCipher: attestationCipher,
 		accountRepo: &liveTestAccountRepo{
 			account: &Account{
 				ID:       child1ID,
@@ -145,8 +156,9 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 				},
 			},
 		},
-		// Always fail sideband dial to simulate a sideband outage while media continues!
+		// Always fail sideband dial to simulate repeated sideband outages while media continues!
 		openaiWSPassthroughDialer: liveTestDialerFunc(func(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+			dialAttempts.Add(1)
 			return nil, 503, nil, errors.New("simulated sideband outage")
 		}),
 	}
@@ -160,29 +172,75 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, siblingAcquired)
 
+	attCT, err := attestationCipher.Encrypt(`{"v":1,"s":0,"t":"v1.sideband"}`)
+	require.NoError(t, err)
 	rec := &LiveCallRecord{
-		CallID:          "call-shadow-outage",
-		CallHash:        hashLiveCallID("call-shadow-outage"),
+		CallID:                "call-shadow-outage",
+		CallHash:              hashLiveCallID("call-shadow-outage"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               "lease-1",
+		AttestationCiphertext: attCT,
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(220 * time.Millisecond),
+		Controller:            LiveControllerPending,
+	}
+	require.NoError(t, store.SaveLiveCall(context.Background(), rec, time.Minute))
+
+	// Run real observeLiveCall through MULTIPLE repeated sideband dial failures: media-scoped
+	// lease keeper MUST keep refreshing the child+parent Live lease across retries, then
+	// finalize and release BOTH child & parent cleanly at ExpiresAt!
+	svc.observeLiveCall(rec)
+
+	require.GreaterOrEqual(t, dialAttempts.Load(), int32(3), "observer must traverse multiple dial retries during outage")
+	require.GreaterOrEqual(t, cache.refreshes.Load(), int32(3), "parent+child Live lease must keep refreshing across repeated dial failures")
+	require.Equal(t, int32(1), cache.releases.Load(), "finalize must release child+parent Live lease once")
+	require.Empty(t, cache.parentLive[parentID])
+	require.Empty(t, cache.childLive[child1ID])
+
+	// Also verify finalizeLiveCallAfterExpiry (used on initial claimErr or 5 store errors)
+	// keeps renewing the child+parent lease through the store outage until ExpiresAt!
+	acquired2, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-claim-err", true)
+	require.NoError(t, err)
+	require.True(t, acquired2)
+	storeErr := &liveTestStore{claimErr: errors.New("redis transient")}
+	rec2 := &LiveCallRecord{
+		CallID:          "call-claim-err",
+		CallHash:        hashLiveCallID("call-claim-err"),
 		AccountID:       child1ID,
 		ParentAccountID: parentID,
 		UserID:          1,
 		APIKeyID:        10,
-		LeaseID:         "lease-1",
+		LeaseID:         "lease-claim-err",
 		CreatedAt:       time.Now(),
-		ExpiresAt:       time.Now().Add(180 * time.Millisecond),
+		ExpiresAt:       time.Now().Add(120 * time.Millisecond),
 		Controller:      LiveControllerPending,
 	}
-	require.NoError(t, store.SaveLiveCall(context.Background(), rec, time.Minute))
-
-	// Run real observeLiveCall through repeated sideband dial failures: media-scoped
-	// lease keeper MUST refresh the child+parent Live lease multiple times during the outage,
-	// then finalize and release BOTH child & parent cleanly at ExpiresAt!
-	svc.observeLiveCall(rec)
-
-	require.GreaterOrEqual(t, cache.refreshes.Load(), int32(2), "parent+child Live lease must keep refreshing during sideband dial outage")
-	require.Equal(t, int32(1), cache.releases.Load(), "finalize must release child+parent Live lease once")
+	require.NoError(t, storeErr.SaveLiveCall(context.Background(), rec2, time.Minute))
+	svcStoreErr := &OpenAIGatewayService{cache: storeErr, concurrencyService: concSvc}
+	refBefore := cache.refreshes.Load()
+	svcStoreErr.observeLiveCall(rec2)
+	require.GreaterOrEqual(t, cache.refreshes.Load()-refBefore, int32(2), "finalizeLiveCallAfterExpiry must continue refreshing Live lease until ExpiresAt")
 	require.Empty(t, cache.parentLive[parentID])
-	require.Empty(t, cache.childLive[child1ID])
+
+	// Verify connected sideband observer sends upstream {"type":"session.close"} on lease loss!
+	conn := newLiveTestFrameConn()
+	connCtx, cancelConn := context.WithCancelCause(context.Background())
+	cancelConn(ErrLiveUnavailable)
+	runErr := svc.runLiveObserverConnection(connCtx, &LiveCallRecord{
+		CallID:    "call-conn-loss",
+		CallHash:  hashLiveCallID("call-conn-loss"),
+		ExpiresAt: time.Now().Add(time.Minute),
+	}, conn)
+	require.ErrorIs(t, runErr, ErrLiveUnavailable)
+	select {
+	case frame := <-conn.writes:
+		require.JSONEq(t, `{"type":"session.close"}`, string(frame.payload))
+	default:
+		t.Fatal("expected connected observer to send upstream session.close on lease loss")
+	}
 
 	// Surviving pre-R7 legacy shadow record (`ParentAccountID == 0`) MUST fail closed on refresh!
 	legacyRec := &LiveCallRecord{
@@ -216,6 +274,9 @@ type renewableLossTestCache struct {
 	failNext    atomic.Bool
 	errAll      atomic.Bool
 	refreshHits atomic.Int32
+	blockCh     chan struct{}
+	enteredCh   chan struct{}
+	enteredOnce sync.Once
 }
 
 func (c *renewableLossTestCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
@@ -227,6 +288,12 @@ func (c *renewableLossTestCache) ReleaseAccountSlot(context.Context, int64, stri
 func (c *renewableLossTestCache) AccountSlotTTLSeconds() int { return c.ttlSec }
 func (c *renewableLossTestCache) RefreshAccountSlot(context.Context, int64, int64, string) (bool, error) {
 	c.refreshHits.Add(1)
+	if c.enteredCh != nil {
+		c.enteredOnce.Do(func() { close(c.enteredCh) })
+	}
+	if c.blockCh != nil {
+		<-c.blockCh
+	}
 	if c.errAll.Load() {
 		return false, errors.New("redis unavailable")
 	}
@@ -236,11 +303,20 @@ func (c *renewableLossTestCache) RefreshAccountSlot(context.Context, int64, int6
 	return true, nil
 }
 
-// Verifies R8: regular account slot renewal signals definite ownership loss AND unconfirmed
-// TTL deadline expiry via BOTH AcquireResult.SlotCtx and WithAccountSlotLossCanceler.
+// Verifies R9:
+// 1. Definite ownership loss triggers refresh and cancels BOTH SlotCtx and request canceler BEFORE safeTTL.
+// 2. An independent safeTTL watchdog fires EVEN WHILE RefreshAccountSlot is blocked indefinitely on I/O.
+// 3. ErrAccountSlotLost immediately aborts a real upstream HTTP request waiting on response headers,
+//    bypassing the 180-second billing drain window!
 func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing.T) {
-	t.Run("definite ownership loss cancels SlotCtx and request canceler", func(t *testing.T) {
-		cache := &renewableLossTestCache{ttlSec: 3}
+	origTiming := accountSlotRenewTimingOverride
+	accountSlotRenewTimingOverride = func(int) (time.Duration, time.Duration) {
+		return 35 * time.Millisecond, 180 * time.Millisecond
+	}
+	defer func() { accountSlotRenewTimingOverride = origTiming }()
+
+	t.Run("definite ownership loss cancels before safeTTL after refresh runs", func(t *testing.T) {
+		cache := &renewableLossTestCache{ttlSec: 30}
 		cache.failNext.Store(true)
 		svc := NewConcurrencyService(cache)
 
@@ -248,6 +324,7 @@ func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing
 		defer cancelReq(nil)
 		ctx := WithAccountSlotLossCanceler(reqCtx, cancelReq)
 
+		start := time.Now()
 		res, err := svc.AcquireAccountSlot(ctx, 26, 2)
 		require.NoError(t, err)
 		require.True(t, res.Acquired)
@@ -256,15 +333,24 @@ func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing
 		select {
 		case <-res.SlotCtx.Done():
 			require.ErrorIs(t, context.Cause(res.SlotCtx), ErrAccountSlotLost)
-		case <-time.After(3 * time.Second):
+		case <-time.After(time.Second):
 			t.Fatal("expected SlotCtx to cancel on definite ownership loss")
 		}
+		require.GreaterOrEqual(t, cache.refreshHits.Load(), int32(1), "cancellation must be driven by RefreshAccountSlot observing !owned")
+		require.Less(t, time.Since(start), 150*time.Millisecond, "definite loss must cancel before safeTTL")
 		require.ErrorIs(t, context.Cause(reqCtx), ErrAccountSlotLost)
 	})
 
-	t.Run("repeated Redis errors cancel SlotCtx at safeTTL deadline", func(t *testing.T) {
-		cache := &renewableLossTestCache{ttlSec: 3} // safeTTL = 1s
-		cache.errAll.Store(true)
+	t.Run("blocked RefreshAccountSlot still enforces safeTTL independently", func(t *testing.T) {
+		unblock := make(chan struct{})
+		entered := make(chan struct{})
+		defer close(unblock)
+
+		cache := &renewableLossTestCache{
+			ttlSec:    30,
+			blockCh:   unblock,
+			enteredCh: entered,
+		}
 		svc := NewConcurrencyService(cache)
 
 		reqCtx, cancelReq := context.WithCancelCause(context.Background())
@@ -276,12 +362,71 @@ func TestConcurrencyService_RegularSlotLossSignalsRequestCancellation(t *testing
 		require.True(t, res.Acquired)
 		defer res.ReleaseFunc()
 
+		// Confirm RefreshAccountSlot has entered and is currently blocked!
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("expected RefreshAccountSlot to be invoked")
+		}
+
+		// Independent watchdog MUST cancel BOTH SlotCtx and reqCtx BEFORE unblock is closed!
 		select {
 		case <-res.SlotCtx.Done():
 			require.ErrorIs(t, context.Cause(res.SlotCtx), ErrAccountSlotLost)
-		case <-time.After(3 * time.Second):
-			t.Fatal("expected SlotCtx to cancel once safeTTL elapsed under repeated Redis errors")
+		case <-time.After(time.Second):
+			t.Fatal("expected safeTTL watchdog to cancel SlotCtx while RefreshAccountSlot is blocked")
 		}
 		require.ErrorIs(t, context.Cause(reqCtx), ErrAccountSlotLost)
+		require.Equal(t, int32(1), cache.refreshHits.Load())
+	})
+
+	t.Run("ErrAccountSlotLost aborts real upstream HTTP request waiting on headers immediately", func(t *testing.T) {
+		headersHeld := make(chan struct{})
+		releaseSrv := make(chan struct{})
+		defer close(releaseSrv)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(headersHeld)
+			select {
+			case <-r.Context().Done():
+			case <-releaseSrv:
+			}
+		}))
+		defer srv.Close()
+
+		reqCtx, cancelReq := context.WithCancelCause(context.Background())
+		defer cancelReq(nil)
+		detached := pkghttputil.DetachUpstreamContext(reqCtx, 180*time.Second)
+		attemptCtx, attemptCancel := pkghttputil.NewUpstreamAttemptContext(detached, 180*time.Second)
+		defer attemptCancel()
+
+		httpReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, srv.URL, nil)
+		require.NoError(t, err)
+
+		doErrCh := make(chan error, 1)
+		go func() {
+			resp, doErr := srv.Client().Do(httpReq)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			doErrCh <- doErr
+		}()
+
+		select {
+		case <-headersHeld:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream server did not receive request")
+		}
+
+		cancelStart := time.Now()
+		cancelReq(ErrAccountSlotLost)
+
+		select {
+		case doErr := <-doErrCh:
+			require.Error(t, doErr)
+			require.Less(t, time.Since(cancelStart), 500*time.Millisecond, "slot loss must abort real upstream HTTP transport immediately rather than waiting 180s drain")
+		case <-time.After(2 * time.Second):
+			t.Fatal("real upstream HTTP transport did not abort promptly on ErrAccountSlotLost")
+		}
 	})
 }

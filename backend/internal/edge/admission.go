@@ -312,6 +312,7 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 		<-refillSem
 		return err
 	}
+	syncOnlyFirst := g.wal.HasExpiredLocalBalance(grantID, g.nowFn())
 	want := max(g.sliceBytes, minNeeded)
 	// Run the refill RPC + WAL write in a detached goroutine that OWNS refillSem until completion,
 	// decoupled from caller cancellation so Central's committed slice is ALWAYS persisted to WAL
@@ -321,12 +322,45 @@ func (g *AdmissionGate) ensureSliceCapacity(ctx context.Context, grantID int64, 
 		defer func() { <-refillSem }()
 		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
+		if syncOnlyFirst {
+			sliceID, granted, exp, sErr := g.refiller(rpcCtx, grantID, 0, opID)
+			if sErr == nil {
+				if aErr := g.wal.AddSlice(sliceID, grantID, granted, exp); aErr != nil {
+					done <- aErr
+					return
+				}
+				if !g.wal.NeedsRefillAt(grantID, max(g.lowWatermark, minNeeded), g.nowFn()) {
+					done <- nil
+					return
+				}
+				// Expiry sync unlocked (or confirmed) balance, but we still need fresh bytes;
+				// allocate a fresh pending opID for the byte reservation.
+				nextOp, oErr := g.wal.GetOrCreatePendingRefillOp(grantID)
+				if oErr != nil {
+					done <- oErr
+					return
+				}
+				opID = nextOp
+			}
+		}
 		sliceID, granted, exp, rErr := g.refiller(rpcCtx, grantID, want, opID)
 		if rErr != nil {
 			done <- rErr
 			return
 		}
-		if granted <= 0 {
+		if granted == 0 {
+			if aErr := g.wal.AddSlice(sliceID, grantID, 0, exp); aErr != nil {
+				done <- aErr
+				return
+			}
+			if g.wal.RemainingAt(grantID, g.nowFn()) >= minNeeded {
+				done <- nil
+				return
+			}
+			done <- edgeproto.ErrGrantSliceExhausted
+			return
+		}
+		if granted < 0 {
 			done <- edgeproto.ErrGrantSliceExhausted
 			return
 		}
