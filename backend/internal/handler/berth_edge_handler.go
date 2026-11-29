@@ -97,6 +97,7 @@ func (h *BerthEdgeHandler) RegisterRoutes(r gin.IRouter, userAuth, adminAuth, ed
 	userGroup.POST("/ags/leases/:id/renew", h.RenewLease)
 	userGroup.DELETE("/ags/leases/:id", h.RevokeLease)
 	userGroup.GET("/user/landing-nodes", h.ListAvailableLandingNodes)
+	userGroup.POST("/user/landing-nodes/probe-plan", h.UserBuildProbePlan)
 	userGroup.GET("/user/landing-grants", h.ListUserLandingGrants)
 	userGroup.POST("/user/landing-grants/apply", h.ApplyUserLandingGrant)
 	userGroup.DELETE("/user/landing-grants/:id", h.CancelUserLandingGrantApplication)
@@ -132,6 +133,7 @@ func (h *BerthEdgeHandler) RegisterRoutes(r gin.IRouter, userAuth, adminAuth, ed
 	adminGroup.POST("/links", h.AdminCreateLink)
 	adminGroup.DELETE("/links/:id", h.AdminDeleteLink)
 	adminGroup.GET("/topology", h.AdminListMeasuredTopology)
+	adminGroup.POST("/probe-plan", h.AdminBuildProbePlan)
 	adminGroup.GET("/edge-releases", h.AdminListEdgeReleases)
 	adminGroup.GET("/grants", h.AdminListGrants)
 	adminGroup.POST("/grants", h.AdminCreateGrant)
@@ -369,6 +371,65 @@ func (h *BerthEdgeHandler) ListAvailableLandingNodes(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"items": items})
+}
+
+func (h *BerthEdgeHandler) UserBuildProbePlan(c *gin.Context) {
+	userID, _, isAdmin, ok := edgeCallerIdentity(c)
+	if !ok {
+		return
+	}
+	if h.leases == nil {
+		response.ErrorFrom(c, service.ErrEdgePermitUnavailable)
+		return
+	}
+	var body struct {
+		LandingNodeID int64 `json:"landing_node_id"`
+	}
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		_ = c.ShouldBindJSON(&body)
+	}
+	plans, err := h.leases.BuildUserProbePlans(c.Request.Context(), userID, isAdmin, body.LandingNodeID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"targets": plans})
+}
+
+func (h *BerthEdgeHandler) AdminBuildProbePlan(c *gin.Context) {
+	userID, _, _, ok := edgeCallerIdentity(c)
+	if !ok {
+		return
+	}
+	if h.leases == nil {
+		response.ErrorFrom(c, service.ErrEdgePermitUnavailable)
+		return
+	}
+	var body struct {
+		ProxyID       int64 `json:"proxy_id"`
+		LandingNodeID int64 `json:"landing_node_id"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.BadRequest(c, "Invalid probe plan request")
+		return
+	}
+	var (
+		plan *service.EdgeProbeTargetPlan
+		err  error
+	)
+	if body.LandingNodeID > 0 {
+		plan, err = h.leases.BuildProbePlanForLandingNode(c.Request.Context(), userID, body.ProxyID, body.LandingNodeID)
+	} else if body.ProxyID > 0 {
+		plan, err = h.leases.BuildProbePlanForProxy(c.Request.Context(), userID, body.ProxyID)
+	} else {
+		response.BadRequest(c, "proxy_id or landing_node_id is required")
+		return
+	}
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, plan)
 }
 
 func (h *BerthEdgeHandler) ListUserLandingGrants(c *gin.Context) {

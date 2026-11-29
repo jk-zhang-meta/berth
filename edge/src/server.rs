@@ -38,11 +38,13 @@ use crate::identity::{
 };
 use crate::proto::{
     DEFAULT_MAX_WS_FRAME_BYTES, HEADER_ACCOUNT_ID, HEADER_CAGE_COHORT,
-    HEADER_CONNECT_TARGET, HEADER_HOP_INDEX, HEADER_LANDING_NODE, HEADER_LEASE, HEADER_ROUTE,
-    HEADER_UPSTREAM_METHOD, HEADER_UPSTREAM_URL, RouteHop, SessionLeaseClaims, TUNNEL_CONNECT_PATH,
-    TUNNEL_EXECUTE_PATH, TUNNEL_WS_BRIDGE_PATH, UsageReceipt, WS_CLOSE_CAGE_REBIND, WS_OP_CLOSE,
-    compute_websocket_accept, decode_route_header, encode_route_header, encode_ws_h2_frame,
-    now_unix, read_rfc6455_frame, verify_lease, write_rfc6455_close, write_rfc6455_frame,
+    HEADER_CONNECT_TARGET, HEADER_HOP_INDEX, HEADER_LANDING_NODE, HEADER_LEASE,
+    HEADER_PROBE_TOKEN, HEADER_ROUTE, HEADER_UPSTREAM_METHOD, HEADER_UPSTREAM_URL,
+    PROBE_TARGET_GSTATIC_204, RouteHop, SessionLeaseClaims, TUNNEL_CONNECT_PATH,
+    TUNNEL_EXECUTE_PATH, TUNNEL_PROBE_204_PATH, TUNNEL_PROBE_PING_PATH, TUNNEL_WS_BRIDGE_PATH,
+    UsageReceipt, WS_CLOSE_CAGE_REBIND, WS_OP_CLOSE, compute_websocket_accept,
+    decode_route_header, encode_route_header, encode_ws_h2_frame, now_unix, read_rfc6455_frame,
+    verify_lease, verify_probe_token, write_rfc6455_close, write_rfc6455_frame,
 };
 use crate::reverse_tunnel::{EdgeBody, ReverseTunnelHub};
 use crate::ssrf::CompatSsrfGuard;
@@ -426,6 +428,9 @@ pub struct EdgeServer {
     conn_sem: Arc<Semaphore>,
     oauth_sem: Arc<Semaphore>,
     oauth_inflight: Mutex<HashSet<String>>,
+    probe_sem: Arc<Semaphore>,
+    probe_jti_uses: Mutex<HashMap<String, (u8, Instant)>>,
+    probe_http: reqwest::Client,
     outbox_write_failures: AtomicI64,
 }
 
@@ -451,6 +456,13 @@ impl EdgeServer {
             .build(connector);
         let initial_roles = cfg.roles.clone();
         let conn_limit = (cfg.max_concurrent_streams as usize).saturating_mul(4).max(256);
+        let probe_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Arc::new(Self {
             cfg,
             central,
@@ -466,6 +478,9 @@ impl EdgeServer {
             conn_sem: Arc::new(Semaphore::new(conn_limit)),
             oauth_sem: Arc::new(Semaphore::new(8)),
             oauth_inflight: Mutex::new(HashSet::new()),
+            probe_sem: Arc::new(Semaphore::new(16)),
+            probe_jti_uses: Mutex::new(HashMap::new()),
+            probe_http,
             outbox_write_failures: AtomicI64::new(0),
         })
     }
@@ -578,6 +593,8 @@ impl EdgeServer {
         }
         match path.as_str() {
             "/healthz" => self.handle_healthz(),
+            TUNNEL_PROBE_PING_PATH => self.handle_probe_ping(req.method(), req.headers()),
+            TUNNEL_PROBE_204_PATH => self.handle_probe_204(req).await,
             TUNNEL_EXECUTE_PATH => self.handle_tunnel_execute(req).await,
             TUNNEL_WS_BRIDGE_PATH => self.handle_tunnel_ws_bridge(req).await,
             TUNNEL_CONNECT_PATH => self.handle_tunnel_connect(req).await,
@@ -597,6 +614,387 @@ impl EdgeServer {
                 "runtime": "rust",
             }),
         )
+    }
+
+    // ---------- Browser & CLI Direct Probe (/edge/v1/probe/ping & /edge/v1/probe/204) ----------
+
+    fn allowed_probe_cors_origin(&self, headers: &HeaderMap) -> Option<String> {
+        let origin = header_str(headers, "origin")?;
+        let trimmed = origin.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if matches!(
+            trimmed,
+            "https://berth.itachi.fans"
+                | "https://www.itachi.fans"
+                | "https://www.itachi.fans:844"
+        ) {
+            return Some(trimmed.to_string());
+        }
+        if let Some(port) = trimmed
+            .strip_prefix("http://localhost:")
+            .or_else(|| trimmed.strip_prefix("http://127.0.0.1:"))
+            && !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(trimmed.to_string());
+        }
+        if self
+            .cfg
+            .probe_cors_origins
+            .iter()
+            .any(|allowed| allowed.trim() == trimmed)
+        {
+            return Some(trimmed.to_string());
+        }
+        None
+    }
+
+    fn attach_probe_cors_headers(&self, mut resp: Response<EdgeBody>, origin: Option<&str>) -> Response<EdgeBody> {
+        let hdrs = resp.headers_mut();
+        hdrs.insert("cache-control", HeaderValue::from_static("no-store"));
+        hdrs.insert("vary", HeaderValue::from_static("Origin"));
+        if let Some(orig) = origin
+            && let Ok(val) = HeaderValue::from_str(orig)
+        {
+            hdrs.insert("access-control-allow-origin", val);
+            hdrs.insert(
+                "access-control-allow-methods",
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
+            hdrs.insert(
+                "access-control-allow-headers",
+                HeaderValue::from_static("X-Berth-Probe-Token, Authorization"),
+            );
+            hdrs.insert("access-control-max-age", HeaderValue::from_static("600"));
+        }
+        resp
+    }
+
+    fn handle_probe_ping(&self, method: &Method, headers: &HeaderMap) -> Response<EdgeBody> {
+        let origin = self.allowed_probe_cors_origin(headers);
+        if method != Method::GET && method != Method::HEAD && method != Method::OPTIONS {
+            return self.attach_probe_cors_headers(
+                text_response(405, "method not allowed"),
+                origin.as_deref(),
+            );
+        }
+        let resp = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        self.attach_probe_cors_headers(resp, origin.as_deref())
+    }
+
+    fn record_probe_jti_use(&self, jti: &str) -> bool {
+        const MAX_USES_PER_JTI: u8 = 6;
+        const JTI_TTL: Duration = Duration::from_secs(150);
+        let now = Instant::now();
+        let mut guard = self.probe_jti_uses.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 1024 {
+            guard.retain(|_, (_, exp)| *exp > now);
+        }
+        let entry = guard
+            .entry(jti.to_string())
+            .or_insert((0, now + JTI_TTL));
+        if entry.1 <= now {
+            *entry = (0, now + JTI_TTL);
+        }
+        if entry.0 >= MAX_USES_PER_JTI {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+
+    fn resolve_probe_204_url(&self) -> String {
+        if !self.cfg.test_allow_loopback_hosts.is_empty() {
+            if !self.cfg.test_probe_204_url.trim().is_empty() {
+                return self.cfg.test_probe_204_url.trim().to_string();
+            }
+            if let Ok(custom) = std::env::var("BERTH_EDGE_TEST_PROBE_204_URL")
+                && !custom.trim().is_empty()
+            {
+                return custom.trim().to_string();
+            }
+        }
+        "https://www.gstatic.com/generate_204".to_string()
+    }
+
+    async fn handle_probe_204(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
+        let origin = self.allowed_probe_cors_origin(req.headers());
+        if req.method() == Method::OPTIONS {
+            let resp = Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(full_body(Bytes::new()))
+                .unwrap();
+            return self.attach_probe_cors_headers(resp, origin.as_deref());
+        }
+        if req.method() != Method::GET && req.method() != Method::POST {
+            return self.attach_probe_cors_headers(
+                json_response(405, &serde_json::json!({ "ok": false, "error": "method not allowed" })),
+                origin.as_deref(),
+            );
+        }
+
+        let Ok(_permit) = Arc::clone(&self.probe_sem).try_acquire_owned() else {
+            return self.attach_probe_cors_headers(
+                json_response(429, &serde_json::json!({ "ok": false, "error": "probe concurrency limit reached" })),
+                origin.as_deref(),
+            );
+        };
+
+        let probe_token = header_str(req.headers(), HEADER_PROBE_TOKEN)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                header_str(req.headers(), "authorization")
+                    .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")).map(|v| v.trim().to_string()))
+            })
+            .unwrap_or_default();
+        if probe_token.is_empty() {
+            return self.attach_probe_cors_headers(
+                json_response(401, &serde_json::json!({ "ok": false, "error": "missing probe token" })),
+                origin.as_deref(),
+            );
+        }
+
+        let Some(pub_key) = self.gate.central_pub_key() else {
+            return self.attach_probe_cors_headers(
+                json_response(503, &serde_json::json!({ "ok": false, "error": "central verifying key not configured" })),
+                origin.as_deref(),
+            );
+        };
+
+        let claims = match verify_probe_token(pub_key, &probe_token, now_unix()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.attach_probe_cors_headers(
+                    json_response(401, &serde_json::json!({ "ok": false, "error": e.to_string() })),
+                    origin.as_deref(),
+                );
+            }
+        };
+
+        let hop_idx: usize = match header_str(req.headers(), HEADER_HOP_INDEX) {
+            Some(raw) if !raw.is_empty() => match raw.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    return self.attach_probe_cors_headers(
+                        json_response(400, &serde_json::json!({ "ok": false, "error": "invalid X-Berth-Hop-Index" })),
+                        origin.as_deref(),
+                    );
+                }
+            },
+            _ => 0,
+        };
+
+        if hop_idx >= claims.route_chain.len() || claims.route_chain[hop_idx].node_id != self.cfg.node_id {
+            return self.attach_probe_cors_headers(
+                json_response(403, &serde_json::json!({ "ok": false, "error": "probe route hop mismatch" })),
+                origin.as_deref(),
+            );
+        }
+
+        if !self.record_probe_jti_use(&claims.jti) {
+            return self.attach_probe_cors_headers(
+                json_response(429, &serde_json::json!({ "ok": false, "error": "probe token usage limit exceeded" })),
+                origin.as_deref(),
+            );
+        }
+
+        let is_landing_hop = hop_idx == claims.route_chain.len() - 1;
+        if !is_landing_hop {
+            if !self.has_role(ROLE_INGRESS_RELAY) && !self.has_role(ROLE_TRANSIT) {
+                return self.attach_probe_cors_headers(
+                    json_response(403, &serde_json::json!({ "ok": false, "error": "transit/ingress role not enabled" })),
+                    origin.as_deref(),
+                );
+            }
+            let next_idx = hop_idx + 1;
+            let next_hop = &claims.route_chain[next_idx];
+            let req_uri_str = if next_hop.link_class == "reverse_tunnel" {
+                format!("http://node-{}.edge.internal{TUNNEL_PROBE_204_PATH}", next_hop.node_id)
+            } else {
+                format!("http://{}{TUNNEL_PROBE_204_PATH}", next_hop.addr)
+            };
+            let uri: Uri = match req_uri_str.parse() {
+                Ok(u) => u,
+                Err(e) => {
+                    return self.attach_probe_cors_headers(
+                        json_response(502, &serde_json::json!({ "ok": false, "error": format!("invalid next hop uri: {e}") })),
+                        origin.as_deref(),
+                    );
+                }
+            };
+            let fwd_req = match Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(HEADER_PROBE_TOKEN, &probe_token)
+                .header(HEADER_HOP_INDEX, next_idx.to_string())
+                .body(full_body(Bytes::new()))
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return self.attach_probe_cors_headers(
+                        json_response(500, &serde_json::json!({ "ok": false, "error": format!("build forward probe request: {e}") })),
+                        origin.as_deref(),
+                    );
+                }
+            };
+
+            let t_start = Instant::now();
+            let fwd_res = tokio::time::timeout(Duration::from_secs(10), async {
+                if next_hop.link_class == "reverse_tunnel" {
+                    let hub = self
+                        .rev_hub
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("reverse tunnel hub unavailable"))?;
+                    hub.round_trip(next_hop.node_id, fwd_req)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                } else {
+                    self.h2c_client
+                        .request(fwd_req)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("next hop probe request failed: {e}"))
+                }
+            })
+            .await;
+
+            let resp = match fwd_res {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return self.attach_probe_cors_headers(
+                        json_response(502, &serde_json::json!({ "ok": false, "error": format!("probe tunnel hop failed: {e}") })),
+                        origin.as_deref(),
+                    );
+                }
+                Err(_) => {
+                    return self.attach_probe_cors_headers(
+                        json_response(504, &serde_json::json!({ "ok": false, "error": "probe tunnel hop timed out" })),
+                        origin.as_deref(),
+                    );
+                }
+            };
+            let status = resp.status();
+            let body = match collect_capped(resp.into_body(), 64 * 1024).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return self.attach_probe_cors_headers(
+                        json_response(502, &serde_json::json!({ "ok": false, "error": format!("read probe downstream body: {e}") })),
+                        origin.as_deref(),
+                    );
+                }
+            };
+            let edge_total_ms = (t_start.elapsed().as_millis() as i64).max(1);
+            if hop_idx > 0 {
+                // Transit hop passes downstream JSON straight back to Ingress so Ingress computes tunnel_ms cleanly.
+                let pass = Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(full_body(body))
+                    .unwrap();
+                return self.attach_probe_cors_headers(pass, origin.as_deref());
+            }
+
+            let downstream: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "invalid downstream probe payload" }));
+            let upstream_ms = downstream.get("upstream_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+            let upstream_status = downstream.get("upstream_status").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ok = status.is_success() && downstream.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let tunnel_ms = edge_total_ms.saturating_sub(upstream_ms).max(0);
+            let route_hops: Vec<String> = claims
+                .route_chain
+                .iter()
+                .map(|h| if h.node_name.is_empty() { format!("node-{}", h.node_id) } else { h.node_name.clone() })
+                .collect();
+            let out = serde_json::json!({
+                "ok": ok,
+                "probe_target": PROBE_TARGET_GSTATIC_204,
+                "ingress_node_id": self.cfg.node_id,
+                "ingress_node_name": self.cfg.node_name,
+                "landing_node_id": claims.landing_node_id,
+                "landing_node_name": downstream.get("landing_node_name").and_then(|v| v.as_str()).unwrap_or(""),
+                "route_hops": route_hops,
+                "upstream_status": upstream_status,
+                "tunnel_ms": tunnel_ms,
+                "upstream_ms": upstream_ms,
+                "edge_total_ms": edge_total_ms,
+                "error": downstream.get("error").and_then(|v| v.as_str()),
+            });
+            return self.attach_probe_cors_headers(
+                json_response(if ok { 200 } else { 502 }, &out),
+                origin.as_deref(),
+            );
+        }
+
+        // Landing hop: execute hardcoded `https://www.gstatic.com/generate_204` probe directly from Landing egress!
+        if !self.has_role(ROLE_LANDING) && !self.has_role(ROLE_COMPAT) {
+            return self.attach_probe_cors_headers(
+                json_response(403, &serde_json::json!({ "ok": false, "error": "landing role not enabled" })),
+                origin.as_deref(),
+            );
+        }
+
+        let probe_url = self.resolve_probe_204_url();
+        let t_up = Instant::now();
+        let up_res = self
+            .probe_http
+            .get(&probe_url)
+            .header("User-Agent", "berth-edge-probe/1.0")
+            .send()
+            .await;
+        let upstream_ms = (t_up.elapsed().as_millis() as i64).max(1);
+
+        let route_hops: Vec<String> = claims
+            .route_chain
+            .iter()
+            .map(|h| if h.node_name.is_empty() { format!("node-{}", h.node_id) } else { h.node_name.clone() })
+            .collect();
+
+        match up_res {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let ok = code == 204 || (200..300).contains(&code);
+                let out = serde_json::json!({
+                    "ok": ok,
+                    "probe_target": PROBE_TARGET_GSTATIC_204,
+                    "ingress_node_id": claims.ingress_node_id,
+                    "ingress_node_name": claims.route_chain.first().map(|h| h.node_name.as_str()).unwrap_or(""),
+                    "landing_node_id": self.cfg.node_id,
+                    "landing_node_name": self.cfg.node_name,
+                    "route_hops": route_hops,
+                    "upstream_status": code,
+                    "tunnel_ms": 0,
+                    "upstream_ms": upstream_ms,
+                    "edge_total_ms": upstream_ms,
+                    "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(format!("unexpected probe HTTP {code}")) },
+                });
+                self.attach_probe_cors_headers(
+                    json_response(if ok { 200 } else { 502 }, &out),
+                    origin.as_deref(),
+                )
+            }
+            Err(e) => {
+                let out = serde_json::json!({
+                    "ok": false,
+                    "probe_target": PROBE_TARGET_GSTATIC_204,
+                    "ingress_node_id": claims.ingress_node_id,
+                    "ingress_node_name": claims.route_chain.first().map(|h| h.node_name.as_str()).unwrap_or(""),
+                    "landing_node_id": self.cfg.node_id,
+                    "landing_node_name": self.cfg.node_name,
+                    "route_hops": route_hops,
+                    "upstream_status": 0,
+                    "tunnel_ms": 0,
+                    "upstream_ms": upstream_ms,
+                    "edge_total_ms": upstream_ms,
+                    "error": format!("gstatic generate_204 probe failed: {e}"),
+                });
+                self.attach_probe_cors_headers(json_response(502, &out), origin.as_deref())
+            }
+        }
     }
 
     // ---------- Ingress Client Entry ----------

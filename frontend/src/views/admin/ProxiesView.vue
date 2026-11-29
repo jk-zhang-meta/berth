@@ -1075,6 +1075,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
+import { runBrowserDirectEdgeProbe } from '@/utils/edgeDirectProbe'
 import type { Proxy, ProxyAccountSummary, ProxyProtocol, ProxyQualityCheckResult } from '@/types'
 import type { Column } from '@/components/common/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -1685,17 +1686,17 @@ const applyLatencyResult = (
   if (result.success) {
     target.latency_status = 'success'
     target.latency_ms = result.latency_ms
-    target.ip_address = result.ip_address
-    target.country = result.country
-    target.country_code = result.country_code
-    target.region = result.region
-    target.city = result.city
-    target.timezone = result.timezone
-    target.utc_offset_seconds = result.utc_offset_seconds
-    target.asn = result.asn
-    target.isp = result.isp
-    target.exit_checked_at = result.exit_checked_at
-    target.exit_verified = Boolean(result.ip_address && result.timezone && result.exit_checked_at)
+    if (result.ip_address !== undefined) target.ip_address = result.ip_address
+    if (result.country !== undefined) target.country = result.country
+    if (result.country_code !== undefined) target.country_code = result.country_code
+    if (result.region !== undefined) target.region = result.region
+    if (result.city !== undefined) target.city = result.city
+    if (result.timezone !== undefined) target.timezone = result.timezone
+    if (result.utc_offset_seconds !== undefined) target.utc_offset_seconds = result.utc_offset_seconds
+    if (result.asn !== undefined) target.asn = result.asn
+    if (result.isp !== undefined) target.isp = result.isp
+    if (result.exit_checked_at !== undefined) target.exit_checked_at = result.exit_checked_at
+    target.exit_verified = Boolean(target.ip_address && target.timezone && target.exit_checked_at)
   } else {
     target.latency_status = 'failed'
     target.latency_ms = undefined
@@ -1766,6 +1767,21 @@ const stopQualityCheckingProxy = (proxyId: number) => {
 const runProxyTest = async (proxyId: number, notify: boolean) => {
   startTestingProxy(proxyId)
   try {
+    // Route A: for Edge Landing proxies, run real browser-origin `gstatic/generate_204`
+    // probing through the lowest-RTT HTTPS Ingress node from the user's current network.
+    const direct = await runBrowserDirectEdgeProbe(proxyId)
+    if (direct) {
+      applyLatencyResult(proxyId, direct)
+      if (notify) {
+        if (direct.success) {
+          appStore.showSuccess(direct.message)
+        } else {
+          appStore.showError(direct.message || t('admin.proxies.proxyTestFailed'))
+        }
+      }
+      return direct
+    }
+
     const result = await adminAPI.proxies.testProxy(proxyId)
     applyLatencyResult(proxyId, result)
     if (notify) {

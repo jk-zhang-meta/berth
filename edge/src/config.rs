@@ -66,6 +66,10 @@ pub struct Config {
     pub default_upstream_base_url: String,
     #[serde(default)]
     pub peer_public_keys: BTreeMap<i64, String>,
+    #[serde(default)]
+    pub probe_cors_origins: Vec<String>,
+    #[serde(default)]
+    pub test_probe_204_url: String,
 }
 
 impl Config {

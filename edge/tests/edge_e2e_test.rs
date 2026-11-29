@@ -986,3 +986,241 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn e2e_browser_probe_ping_cors_and_multihop_reverse_tunnel_gstatic_204() {
+    use berth_edge::proto::{
+        HEADER_PROBE_TOKEN, PROBE_TARGET_GSTATIC_204, ProbeTokenClaims, TUNNEL_PROBE_204_PATH,
+        TUNNEL_PROBE_PING_PATH, sign_probe_token,
+    };
+
+    let central_sk = SigningKey::from_bytes(&[71u8; 32]);
+    let central_vk = central_sk.verifying_key();
+    let ingress_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let ingress_vk = ingress_sk.verifying_key();
+    let landing_sk = SigningKey::from_bytes(&[72u8; 32]);
+    let landing_vk = landing_sk.verifying_key();
+
+    // 1. Mock gstatic /generate_204 responder on loopback (returns HTTP 204 after 15ms).
+    let gstatic_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gstatic_addr = gstatic_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = gstatic_ln.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::NO_CONTENT)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // 2. Start ReverseTunnelHub on Ingress (node 5).
+    let rev_hub = ReverseTunnelHub::new(
+        5,
+        ingress_sk,
+        HashMap::from([(10, landing_vk)]),
+    );
+    let hub_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_ln.local_addr().unwrap();
+    drop(hub_ln);
+    {
+        let h = Arc::clone(&rev_hub);
+        let rx = shutdown_rx.clone();
+        let addr_s = hub_addr.to_string();
+        tokio::spawn(async move {
+            let _ = h.listen_and_serve(&addr_s, rx).await;
+        });
+    }
+
+    // 3. Start Ingress EdgeServer (node 5).
+    let mut ingress_cfg = Config::default();
+    ingress_cfg.node_id = 5;
+    ingress_cfg.node_name = "hyonix-hk".into();
+    ingress_cfg.roles = vec![ROLE_INGRESS_RELAY.into(), ROLE_TRANSIT.into()];
+    ingress_cfg.apply_defaults();
+    let ingress_gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
+    let ingress_ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+    let ingress_srv = EdgeServer::new(
+        ingress_cfg,
+        None,
+        ingress_gate,
+        None,
+        Some(Arc::clone(&rev_hub)),
+        LandingCageExecutor::new(Arc::clone(&ingress_ssrf)),
+        ingress_ssrf,
+    );
+    let ingress_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ingress_addr = ingress_ln.local_addr().unwrap();
+    drop(ingress_ln);
+    {
+        let s = Arc::clone(&ingress_srv);
+        let rx = shutdown_rx.clone();
+        let addr_s = ingress_addr.to_string();
+        tokio::spawn(async move {
+            let _ = s.listen_and_serve(&addr_s, rx).await;
+        });
+    }
+
+    // 4. Start Landing EdgeServer (node 10) connected via ReverseTunnelClient to node 5.
+    let mut landing_cfg = Config::default();
+    landing_cfg.node_id = 10;
+    landing_cfg.node_name = "houston(zongze)".into();
+    landing_cfg.roles = vec![ROLE_LANDING.into()];
+    landing_cfg.test_allow_loopback_hosts = vec!["127.0.0.1".into()];
+    landing_cfg.test_probe_204_url = format!("http://{gstatic_addr}/generate_204");
+    landing_cfg.apply_defaults();
+    let landing_gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
+    let landing_ssrf = Arc::new(CompatSsrfGuard::new(&[], &["127.0.0.1".into()]));
+    let landing_srv = EdgeServer::new(
+        landing_cfg,
+        None,
+        landing_gate,
+        None,
+        None,
+        LandingCageExecutor::new(Arc::clone(&landing_ssrf)),
+        landing_ssrf,
+    );
+    let rev_client = ReverseTunnelClient::new(
+        10,
+        landing_sk,
+        hub_addr.to_string(),
+        HashMap::from([(5, ingress_vk)]),
+    );
+    {
+        let svc = landing_srv.service();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move { rev_client.run(svc, rx).await });
+    }
+
+    // Wait for reverse tunnel registration.
+    for _ in 0..50 {
+        if rev_hub.connected_node_ids().contains(&10) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rev_hub.connected_node_ids().contains(&10),
+        "landing node 10 reverse tunnel must connect"
+    );
+
+    let client = reqwest::Client::new();
+
+    // A. /edge/v1/probe/ping returns 204 with exact allowed CORS Origin and strips untrusted Origin.
+    let ping_ok = client
+        .get(format!("http://{ingress_addr}{TUNNEL_PROBE_PING_PATH}"))
+        .header("Origin", "https://berth.itachi.fans")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ping_ok.status(), 204);
+    assert_eq!(
+        ping_ok.headers().get("access-control-allow-origin").unwrap(),
+        "https://berth.itachi.fans"
+    );
+    let ping_evil = client
+        .get(format!("http://{ingress_addr}{TUNNEL_PROBE_PING_PATH}"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ping_evil.status(), 204);
+    assert!(ping_evil.headers().get("access-control-allow-origin").is_none());
+
+    // B. Missing probe token returns 401 with CORS headers.
+    let unauth = client
+        .get(format!("http://{ingress_addr}{TUNNEL_PROBE_204_PATH}"))
+        .header("Origin", "https://berth.itachi.fans")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    assert_eq!(
+        unauth.headers().get("access-control-allow-origin").unwrap(),
+        "https://berth.itachi.fans"
+    );
+
+    // C. Valid Central-signed probe token traverses Ingress(5) -> ReverseTunnel -> Landing(10) -> gstatic 204!
+    let now = now_unix();
+    let claims = ProbeTokenClaims {
+        jti: "e2e-probe-jti-1".into(),
+        user_id: 1,
+        proxy_id: 53,
+        ingress_node_id: 5,
+        landing_node_id: 10,
+        route_chain: vec![
+            RouteHop {
+                node_id: 5,
+                node_name: "hyonix-hk".into(),
+                role: ROLE_INGRESS_RELAY.into(),
+                addr: ingress_addr.to_string(),
+                link_class: "direct".into(),
+            },
+            RouteHop {
+                node_id: 10,
+                node_name: "houston(zongze)".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "reverse_tunnel".into(),
+            },
+        ],
+        probe_target: PROBE_TARGET_GSTATIC_204.into(),
+        iat: now,
+        exp: now + 60,
+    };
+    let token = sign_probe_token(&central_sk, "k1", &claims).unwrap();
+
+    let res = client
+        .get(format!("http://{ingress_addr}{TUNNEL_PROBE_204_PATH}"))
+        .header("Origin", "https://berth.itachi.fans")
+        .header(HEADER_PROBE_TOKEN, &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers().get("access-control-allow-origin").unwrap(),
+        "https://berth.itachi.fans"
+    );
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["upstream_status"], 204);
+    assert_eq!(body["ingress_node_id"], 5);
+    assert_eq!(body["landing_node_id"], 10);
+    assert!(body["upstream_ms"].as_i64().unwrap() >= 10);
+    assert_eq!(
+        body["route_hops"],
+        serde_json::json!(["hyonix-hk", "houston(zongze)"])
+    );
+
+    // D. Replay beyond max JTI uses (6) MUST return 429!
+    for _ in 0..5 {
+        let r = client
+            .get(format!("http://{ingress_addr}{TUNNEL_PROBE_204_PATH}"))
+            .header(HEADER_PROBE_TOKEN, &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let throttled = client
+        .get(format!("http://{ingress_addr}{TUNNEL_PROBE_204_PATH}"))
+        .header(HEADER_PROBE_TOKEN, &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+
+    let _ = shutdown_tx.send(true);
+}

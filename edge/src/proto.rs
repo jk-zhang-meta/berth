@@ -15,11 +15,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const LEASE_CLOCK_SKEW_SECONDS: i64 = 30;
 pub const LEASE_TYPE_HEADER: &str = "berth-lease+jwt";
+pub const PROBE_TYPE_HEADER: &str = "berth-probe+jwt";
 pub const LEASE_ALG_HEADER: &str = "EdDSA";
+pub const PROBE_TARGET_GSTATIC_204: &str = "gstatic_204";
+pub const PROBE_MAX_TTL_SECONDS: i64 = 120;
 
 pub const HEADER_ROUTE: &str = "X-Berth-Route";
 pub const HEADER_HOP_INDEX: &str = "X-Berth-Hop-Index";
 pub const HEADER_LEASE: &str = "X-Berth-Lease";
+pub const HEADER_PROBE_TOKEN: &str = "X-Berth-Probe-Token";
 pub const HEADER_REQUEST_ID: &str = "X-Berth-Request-ID";
 pub const HEADER_OPERATION_ID: &str = "X-Berth-Operation-ID";
 pub const HEADER_UPSTREAM_METHOD: &str = "X-Berth-Upstream-Method";
@@ -37,6 +41,8 @@ pub const HEADER_NODE_SIGNATURE: &str = "X-Berth-Signature";
 pub const TUNNEL_EXECUTE_PATH: &str = "/edge/v1/execute";
 pub const TUNNEL_WS_BRIDGE_PATH: &str = "/edge/v1/ws-bridge";
 pub const TUNNEL_CONNECT_PATH: &str = "/edge/v1/connect";
+pub const TUNNEL_PROBE_PING_PATH: &str = "/edge/v1/probe/ping";
+pub const TUNNEL_PROBE_204_PATH: &str = "/edge/v1/probe/204";
 
 pub const BHE1_MAGIC: &[u8; 4] = b"BHE1";
 pub const BHE1_VERSION: u8 = 1;
@@ -263,6 +269,134 @@ pub fn verify_lease(
         .map_err(|e| ProtoError::LeaseInvalid(format!("invalid payload json: {e}")))?;
     claims.validate_bound_claims()?;
 
+    if now_unix_secs >= claims.exp {
+        return Err(ProtoError::LeaseExpired);
+    }
+    if now_unix_secs + LEASE_CLOCK_SKEW_SECONDS < claims.iat {
+        return Err(ProtoError::LeaseNotYetValid);
+    }
+    Ok(claims)
+}
+
+/// Short-lived Central-signed ticket authorizing ONLY a fixed `gstatic_204`
+/// latency probe along a signed `route_chain` (`typ = "berth-probe+jwt"`).
+/// Cannot be replayed against `/edge/v1/execute`, `/connect`, or `/ws-bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeTokenClaims {
+    pub jti: String,
+    #[serde(default)]
+    pub user_id: i64,
+    #[serde(default)]
+    pub proxy_id: i64,
+    pub ingress_node_id: i64,
+    pub landing_node_id: i64,
+    pub route_chain: Vec<RouteHop>,
+    pub probe_target: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+impl ProbeTokenClaims {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.jti.trim().is_empty() {
+            return Err(ProtoError::LeaseInvalid("missing probe jti".into()));
+        }
+        if self.ingress_node_id <= 0 || self.landing_node_id <= 0 {
+            return Err(ProtoError::LeaseInvalid(
+                "missing probe ingress_node_id or landing_node_id".into(),
+            ));
+        }
+        if self.route_chain.is_empty() || self.route_chain.len() > 8 {
+            return Err(ProtoError::LeaseInvalid(
+                "invalid probe route_chain length".into(),
+            ));
+        }
+        if self.route_chain[0].node_id != self.ingress_node_id
+            || self.route_chain[self.route_chain.len() - 1].node_id != self.landing_node_id
+        {
+            return Err(ProtoError::LeaseInvalid(
+                "probe route_chain endpoints disagree with ingress/landing ids".into(),
+            ));
+        }
+        if self.probe_target != PROBE_TARGET_GSTATIC_204 {
+            return Err(ProtoError::LeaseInvalid(format!(
+                "unsupported probe_target {:?}",
+                self.probe_target
+            )));
+        }
+        if self.iat <= 0 || self.exp <= self.iat || self.exp - self.iat > PROBE_MAX_TTL_SECONDS {
+            return Err(ProtoError::LeaseInvalid(
+                "invalid probe iat/exp window".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn sign_probe_token(
+    priv_key: &SigningKey,
+    kid: &str,
+    claims: &ProbeTokenClaims,
+) -> Result<String, ProtoError> {
+    claims.validate()?;
+    let kid = if kid.is_empty() {
+        key_id_from_public_key(&priv_key.verifying_key())
+    } else {
+        kid.to_string()
+    };
+    let hdr = LeaseJwsHeader {
+        alg: LEASE_ALG_HEADER.to_string(),
+        typ: PROBE_TYPE_HEADER.to_string(),
+        kid,
+    };
+    let hdr_bytes =
+        serde_json::to_vec(&hdr).map_err(|e| ProtoError::LeaseInvalid(e.to_string()))?;
+    let payload_bytes =
+        serde_json::to_vec(claims).map_err(|e| ProtoError::LeaseInvalid(e.to_string()))?;
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(&hdr_bytes),
+        URL_SAFE_NO_PAD.encode(&payload_bytes)
+    );
+    let sig = priv_key.sign(signing_input.as_bytes());
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    ))
+}
+
+pub fn verify_probe_token(
+    pub_key: &VerifyingKey,
+    token: &str,
+    now_unix_secs: i64,
+) -> Result<ProbeTokenClaims, ProtoError> {
+    let parts: Vec<&str> = token.trim().split('.').collect();
+    if parts.len() != 3 {
+        return Err(ProtoError::LeaseInvalid("expected 3 JWS segments".into()));
+    }
+    let hdr_bytes = URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|_| ProtoError::LeaseInvalid("invalid header base64url".into()))?;
+    let hdr: LeaseJwsHeader = serde_json::from_slice(&hdr_bytes)
+        .map_err(|_| ProtoError::LeaseInvalid("invalid header json".into()))?;
+    if hdr.alg != LEASE_ALG_HEADER || hdr.typ != PROBE_TYPE_HEADER {
+        return Err(ProtoError::LeaseInvalid("unexpected probe alg/typ".into()));
+    }
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| ProtoError::LeaseSignatureInvalid)?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| ProtoError::LeaseSignatureInvalid)?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    pub_key
+        .verify(signing_input.as_bytes(), &sig)
+        .map_err(|_| ProtoError::LeaseSignatureInvalid)?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| ProtoError::LeaseInvalid("invalid payload base64url".into()))?;
+    let claims: ProbeTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| ProtoError::LeaseInvalid(format!("invalid probe payload json: {e}")))?;
+    claims.validate()?;
     if now_unix_secs >= claims.exp {
         return Err(ProtoError::LeaseExpired);
     }
@@ -990,5 +1124,56 @@ mod tests {
         let reg = read_and_verify_brt1(&mut c3, |id| (id == 15).then_some(vk), Some(&guard), now).await.unwrap();
         assert_eq!(reg.node_id, 15);
         assert_eq!(reg.generation, 42);
+    }
+
+    #[test]
+    fn probe_token_isolated_from_session_lease_and_validates_bounds() {
+        let sk = test_key();
+        let vk = sk.verifying_key();
+        let now = 1_700_000_000;
+        let claims = ProbeTokenClaims {
+            jti: "probe-1".into(),
+            user_id: 1,
+            proxy_id: 53,
+            ingress_node_id: 5,
+            landing_node_id: 10,
+            route_chain: vec![
+                RouteHop {
+                    node_id: 5,
+                    node_name: "hyonix-hk".into(),
+                    role: "ingress_relay".into(),
+                    addr: "103.131.130.148:19443".into(),
+                    link_class: "direct".into(),
+                },
+                RouteHop {
+                    node_id: 10,
+                    node_name: "houston(zongze)".into(),
+                    role: "landing".into(),
+                    addr: String::new(),
+                    link_class: "reverse_tunnel".into(),
+                },
+            ],
+            probe_target: PROBE_TARGET_GSTATIC_204.into(),
+            iat: now,
+            exp: now + 60,
+        };
+        let tok = sign_probe_token(&sk, "k1", &claims).unwrap();
+        let verified = verify_probe_token(&vk, &tok, now + 10).unwrap();
+        assert_eq!(verified.landing_node_id, 10);
+        // Probe token MUST NEVER pass SessionLease verification!
+        assert!(verify_lease(&vk, &tok, now + 10).is_err());
+        // Expired probe token must fail.
+        assert!(matches!(
+            verify_probe_token(&vk, &tok, now + 120),
+            Err(ProtoError::LeaseExpired)
+        ));
+        // Arbitrary probe target must fail.
+        let mut bad_target = claims.clone();
+        bad_target.probe_target = "http://169.254.169.254/latest".into();
+        assert!(sign_probe_token(&sk, "k1", &bad_target).is_err());
+        // Oversized TTL (>120s) must fail.
+        let mut long_ttl = claims;
+        long_ttl.exp = now + 3600;
+        assert!(sign_probe_token(&sk, "k1", &long_ttl).is_err());
     }
 }
