@@ -1142,51 +1142,15 @@ fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
     } else {
         std::env::current_dir()?.join(dir)
     };
-    let mut missing: Vec<PathBuf> = Vec::new();
-    let mut cur = abs.as_path();
+    fs::create_dir_all(&abs)?;
+    let real_dir = fs::canonicalize(&abs)?;
+    // Always sync every real directory along the resolved ancestor chain up to the
+    // filesystem root, failing closed on ANY open or fsync error (including permission
+    // errors on a parent) so neither first startup nor a restart after a failed startup
+    // can acknowledge a WAL whose directory entry was never durably synced in its parent.
+    let mut p: &Path = real_dir.as_path();
     loop {
-        match fs::metadata(cur) {
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("{} exists and is not a directory", cur.display()),
-                    ));
-                }
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                missing.push(cur.to_path_buf());
-                match cur.parent() {
-                    Some(p) if p != cur => cur = p,
-                    _ => break,
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let existing_root = cur.to_path_buf();
-    if !missing.is_empty() {
-        fs::create_dir_all(&abs)?;
-    }
-    // Always sync every directory along the ancestor chain up to the filesystem root so a
-    // restart after an interrupted first-startup MkdirAll finishes syncing every parent!
-    let mut required: HashSet<PathBuf> = HashSet::with_capacity(missing.len() + 2);
-    required.insert(abs.clone());
-    required.insert(existing_root);
-    for m in missing {
-        required.insert(m);
-    }
-    let mut p: &Path = abs.as_path();
-    loop {
-        match File::open(p).and_then(|d| d.sync_all()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !required.contains(p) => {
-                // Higher already-existing system ancestor is mode 0111/inaccessible to this UID.
-                break;
-            }
-            Err(e) => return Err(e),
-        }
+        File::open(p)?.sync_all()?;
         match p.parent() {
             Some(parent) if parent != p => p = parent,
             _ => break,
