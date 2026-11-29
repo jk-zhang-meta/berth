@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -252,12 +253,12 @@ func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuy
 	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
 		WithArgs("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").
 		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
-	mock.ExpectQuery(`SELECT marketplace_order_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+	mock.ExpectQuery(`SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
 		WithArgs("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").
-		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id"}).AddRow(nil))
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(nil, grantNode1.ID, node1.ID, int64(24), nil))
 	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
 		ReceiptID: "rcpt-immutable-settled", NodeID: node1.ID, GrantID: grantNode1.ID,
-		AccountID: 24, LeaseID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		AccountID: 24, LeaseID: " aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa ",
 		StatusCode: 200, RequestCount: 1, TotalBytes: 50, TotalCost: 2.00,
 	}})
 	require.NoError(t, err)
@@ -265,7 +266,7 @@ func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuy
 	require.NoError(t, mock.ExpectationsWereMet())
 
 	// Replay the SAME receipt_id with a CONFLICTING LeaseID (bbbb...) -> billing query MUST
-	// look up the IMMUTABLE original lease (aaaa...), AND when that DB query fails, receipt MUST NOT be ACKed!
+	// look up the IMMUTABLE original canonical lease (aaaa...), AND when that DB query fails, receipt MUST NOT be ACKed!
 	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
 		WithArgs(int64(24)).
 		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
@@ -276,7 +277,7 @@ func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuy
 		WithArgs("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").
 		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
 	// Must query ORIGINAL settled lease aaaa... (NOT conflicting bbbb...!), and propagate DB error!
-	mock.ExpectQuery(`SELECT marketplace_order_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+	mock.ExpectQuery(`SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
 		WithArgs("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").
 		WillReturnError(ErrLandingGrantInvalid)
 	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
@@ -286,5 +287,79 @@ func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuy
 	}})
 	require.ErrorIs(t, err, ErrLandingGrantInvalid)
 	require.Empty(t, acked, "failed marketplace debit must NOT ACK receipt")
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 7) Lease attribution mismatch (lease belongs to a DIFFERENT grant_id) MUST NOT debit unrelated order!
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("cccccccc-cccc-4ccc-8ccc-cccccccccccc").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	// Lease belongs to grant 99999 != grantNode1.ID -> ZERO marketplace BEGIN/debit queries!
+	mock.ExpectQuery(`SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+		WithArgs("cccccccc-cccc-4ccc-8ccc-cccccccccccc").
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(int64(88), int64(99999), node1.ID, int64(24), int64(33)))
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-lease-mismatch", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 50, TotalCost: 1.50,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rcpt-lease-mismatch"}, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 8) Keyless JWT marketplace rental (lease.api_key_id IS NULL, r.APIKeyID == 0) MUST insert
+	//    SQL NULL (sql.NullInt64{Valid: false}) rather than 0 into BOTH quota and duration ledgers!
+	jwtEventUnix := int64(1790000000)
+	jwtEventAt := time.Unix(jwtEventUnix, 0).UTC()
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), jwtEventAt).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("dddddddd-dddd-4ddd-8ddd-dddddddddddd").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	mock.ExpectQuery(`SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+		WithArgs("dddddddd-dddd-4ddd-8ddd-dddddddddddd").
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(int64(78), grantNode1.ID, node1.ID, int64(24), nil))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT status, rental_mode, buyer_id, seller_id, group_id`).WithArgs(int64(78)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"status", "rental_mode", "buyer_id", "seller_id", "group_id",
+			"price_cents", "rent_commission_bps", "usage_rate_multiplier",
+			"quota_used_usd", "quota_limit_usd",
+		}).AddRow("active", "duration", int64(2), int64(1), int64(90), int64(0), 0, 1.0, "0.00000000", nil))
+	mock.ExpectQuery(`SELECT id,status,deleted_at FROM users WHERE id IN`).WithArgs(int64(2), int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "deleted_at"}).
+			AddRow(int64(1), "active", nil).
+			AddRow(int64(2), "active", nil))
+	mock.ExpectQuery(`SELECT usage_commission_bps FROM berth_marketplace_settings WHERE id = 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"usage_commission_bps"}).AddRow(1000))
+	mock.ExpectQuery(`SELECT id FROM berth_marketplace_usage_revenue WHERE request_id = \$1`).
+		WithArgs("edge:rcpt-jwt-duration").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`UPDATE users SET balance = balance - \$1::numeric`).
+		WithArgs(1.25, int64(2)).
+		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(98.75))
+	mock.ExpectQuery(`INSERT INTO berth_marketplace_usage_revenue`).
+		WithArgs("edge:rcpt-jwt-duration", sql.NullInt64{Valid: false}, int64(2), int64(1), int64(24), int64(90), 1000, 1.25, jwtEventAt, 1.25).
+		WillReturnRows(sqlmock.NewRows([]string{"seller_paid_amount"}).AddRow("1.12500000"))
+	mock.ExpectExec(`UPDATE users SET balance = balance \+ \$2::numeric`).
+		WithArgs(int64(1), "1.12500000").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-jwt-duration", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, APIKeyID: 0, LeaseID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 50, TotalCost: 1.25, CreatedAtUnix: jwtEventUnix,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rcpt-jwt-duration"}, acked)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

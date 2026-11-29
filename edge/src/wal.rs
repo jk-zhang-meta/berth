@@ -165,7 +165,7 @@ impl GrantWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            create_dir_all_durable(parent)?;
         }
         let mut inner = GrantWalInner {
             file: None,
@@ -711,7 +711,7 @@ impl OutboxWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            create_dir_all_durable(parent)?;
         }
         let mut inner = OutboxInner {
             file: None,
@@ -845,8 +845,8 @@ impl OutboxWal {
                     inner
                         .unpersisted
                         .insert(receipt.receipt_id.clone(), receipt);
-                    drop(inner);
-                    self.notify.notify_one();
+                    // Do not wake flusher when already degraded so sustained disk faults
+                    // respect exponential backoff instead of busy-looping.
                     return Err(WalError::Io(std::io::Error::other(
                         "outbox WAL degraded; retained receipt in memory fallback",
                     )));
@@ -1134,6 +1134,49 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     d.sync_all()
 }
 
+fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("{} exists and is not a directory", cur.display()),
+                    ));
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&abs)?;
+    File::open(cur)?.sync_all()?;
+    for created in missing.iter().rev() {
+        File::open(created)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn open_append_0600(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -1370,7 +1413,7 @@ mod tests {
         //    landing admission NEVER stays open with a closed writer!
         let closed_comp_path = dir.path().join("closed_compact.wal");
         let closed_comp = OutboxWal::open(&closed_comp_path).unwrap();
-        let mut r3 = ok_rcpt;
+        let mut r3 = ok_rcpt.clone();
         r3.receipt_id = "r-close-compact".into();
         closed_comp.append(r3).unwrap();
         fs::remove_file(&closed_comp_path).unwrap();
@@ -1387,5 +1430,25 @@ mod tests {
         assert!(closed_comp.recover_degraded_locked(&mut inner));
         closed_comp.degraded.store(false, Ordering::Release);
         assert!(inner.file.is_some());
+        drop(inner);
+
+        // R18 P1 regression: first-startup creation of multi-level brand-new nested WAL
+        // directories durably fsyncs all created ancestors and replays cleanly.
+        let nested_grant_path = dir.path().join("fresh-root/sub-a/sub-b/grant.wal");
+        let nested_grant = GrantWal::open(&nested_grant_path).unwrap();
+        nested_grant.add_slice("s-nested", 19, 4096, 0).unwrap();
+        drop(nested_grant);
+        let nested_grant2 = GrantWal::open(&nested_grant_path).unwrap();
+        assert_eq!(nested_grant2.remaining(19), 4096);
+
+        let nested_outbox_path = dir.path().join("fresh-outbox/sub-1/sub-2/outbox.wal");
+        let nested_outbox = OutboxWal::open(&nested_outbox_path).unwrap();
+        let mut rn = ok_rcpt;
+        rn.receipt_id = "r-nested-rust".into();
+        nested_outbox.append(rn).unwrap();
+        drop(nested_outbox);
+        let nested_outbox2 = OutboxWal::open(&nested_outbox_path).unwrap();
+        assert_eq!(nested_outbox2.pending_count(), 1);
+        assert_eq!(nested_outbox2.pending()[0].receipt_id, "r-nested-rust");
     }
 }

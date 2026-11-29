@@ -80,7 +80,7 @@ func OpenGrantWAL(path string) (*GrantWAL, error) {
 	if path == "" {
 		return nil, errors.New("edgeproto: empty grant WAL path")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := mkdirAllDurable(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 
@@ -759,9 +759,9 @@ func (w *GrantWAL) Compact() error {
 		return err
 	}
 	if err := syncDir(filepath.Dir(w.path)); err != nil {
-		if rf, rErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o600); rErr == nil {
-			w.file = rf
-		}
+		// Rename succeeded but parent directory fsync failed: leave w.file nil so
+		// subsequent grant appends fail closed rather than claiming durable debits
+		// on a replacement inode whose directory publication is uncertain!
 		return err
 	}
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

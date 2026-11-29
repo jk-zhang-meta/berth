@@ -47,9 +47,9 @@ func edgeUsageRequestID(receiptID string) string {
 // account today-stats queries never double-count). Marketplace buyer billing runs separately
 // via applyEdgeMarketplaceOrderDebit strictly AFTER CommitGrantUsageReceipt succeeds.
 func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context, r *edgeproto.UsageReceipt) time.Time {
-	eventAt := time.Now()
+	eventAt := time.Now().UTC().Truncate(time.Second)
 	if r != nil && r.CreatedAtUnix > 0 {
-		eventAt = time.Unix(r.CreatedAtUnix, 0)
+		eventAt = time.Unix(r.CreatedAtUnix, 0).UTC()
 	}
 	if r == nil || r.AccountID <= 0 {
 		return eventAt
@@ -239,11 +239,20 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 	if db == nil || r == nil || r.TotalCost <= 0 || strings.TrimSpace(r.LeaseID) == "" {
 		return nil
 	}
-	var orderID sql.NullInt64
+	var (
+		orderID            sql.NullInt64
+		leaseGrantID       sql.NullInt64
+		leaseLandingNodeID sql.NullInt64
+		leaseAccountID     sql.NullInt64
+		leaseAPIKeyID      sql.NullInt64
+	)
+	leaseID := strings.TrimSpace(r.LeaseID)
 	if err := db.QueryRowContext(ctx, `
-		SELECT marketplace_order_id
+		SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id
 		FROM berth_work_session_leases
-		WHERE lease_id = $1`, strings.TrimSpace(r.LeaseID)).Scan(&orderID); err != nil {
+		WHERE lease_id = $1`, leaseID).Scan(
+		&orderID, &leaseGrantID, &leaseLandingNodeID, &leaseAccountID, &leaseAPIKeyID,
+	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -251,6 +260,21 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 	}
 	if !orderID.Valid || orderID.Int64 <= 0 {
 		return nil
+	}
+	// Verify the persisted lease matches the settled receipt attribution (grant, landing node,
+	// and account) so a misattributed or spoofed lease_id can never charge an unrelated order.
+	if (leaseGrantID.Valid && leaseGrantID.Int64 > 0 && r.GrantID > 0 && leaseGrantID.Int64 != r.GrantID) ||
+		(leaseLandingNodeID.Valid && leaseLandingNodeID.Int64 > 0 && r.NodeID > 0 && leaseLandingNodeID.Int64 != r.NodeID) ||
+		(leaseAccountID.Valid && leaseAccountID.Int64 > 0 && r.AccountID > 0 && leaseAccountID.Int64 != r.AccountID) {
+		log.Printf("[BerthEdge] marketplace debit skipped due to lease attribution mismatch for receipt %s (lease=%s)", r.ReceiptID, leaseID)
+		return nil
+	}
+	// Bind api_key_id strictly from the persisted lease row: API-key renters get their
+	// immutable persisted key ID across retries, while keyless JWT renters persist SQL NULL
+	// (allowed by migration 262) instead of violating api_keys(id) FK with 0!
+	var ledgerAPIKeyID sql.NullInt64
+	if leaseAPIKeyID.Valid && leaseAPIKeyID.Int64 > 0 {
+		ledgerAPIKeyID = leaseAPIKeyID
 	}
 
 	reqID := edgeUsageRequestID(r.ReceiptID)
@@ -332,7 +356,7 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 				INSERT INTO berth_marketplace_order_usage
 					(order_id, request_id, api_key_id, buyer_id, seller_id, account_id, group_id, amount_usd, quota_used_after_usd, admitted_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8::numeric, $9::numeric, $10)`,
-				orderID.Int64, reqID, r.APIKeyID, buyerID, sellerID, r.AccountID, gid, billedUSD, newQuotaUsedStr, eventAt); err != nil {
+				orderID.Int64, reqID, ledgerAPIKeyID, buyerID, sellerID, r.AccountID, gid, billedUSD, newQuotaUsedStr, eventAt); err != nil {
 				return err
 			}
 
@@ -418,7 +442,7 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 				$8::numeric-trunc($8::numeric*($7::integer)/10000,8),trunc($8::numeric*($7::integer)/10000,8),$9,$10::numeric,
 				$10::numeric-trunc($10::numeric*($7::integer)/10000,8))
 			RETURNING seller_paid_amount::text`,
-			reqID, r.APIKeyID, buyerID, sellerID, r.AccountID, groupID.Int64, usageCommBPS, billedUSD, eventAt, QuantizeUsageBillingAmount(funded)).Scan(&sellerNet); err != nil {
+			reqID, ledgerAPIKeyID, buyerID, sellerID, r.AccountID, groupID.Int64, usageCommBPS, billedUSD, eventAt, QuantizeUsageBillingAmount(funded)).Scan(&sellerNet); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE users SET balance = balance + $2::numeric, updated_at = clock_timestamp() WHERE id = $1`, sellerID, sellerNet); err != nil {

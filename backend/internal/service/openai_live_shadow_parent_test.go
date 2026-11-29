@@ -707,6 +707,90 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		return !childHeld && !parentHeld
 	}, 2*time.Second, 15*time.Millisecond, "confirmed provider close with missing Redis mapping must still explicitly release child+parent lease")
 
+	// 9c) Verify that if a CONNECTED observer hits Redis `ErrLiveCallNotFound` on
+	//     GetLiveController poll while the provider call is still running (session.close
+	//     not acknowledged on live sideband AND first recovery close returns 500), the
+	//     observer MUST NOT confuse storage ErrLiveCallNotFound with provider 404! It must
+	//     keep child+parent leases held through confirmLiveCloseAndFinalizeWithHandoff and
+	//     release ONLY after provider confirms 404!
+	okObsMissLease, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-r18-obs-miss", true)
+	require.NoError(t, err)
+	require.True(t, okObsMissLease)
+	obsMissStore := &liveTestStore{}
+	obsMissRec := &LiveCallRecord{
+		CallID:                "call-r18-obs-miss",
+		CallHash:              hashLiveCallID("call-r18-obs-miss"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               "lease-r18-obs-miss",
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(4 * time.Second),
+		Controller:            LiveControllerPending,
+		AttestationCiphertext: attCT,
+	}
+	require.NoError(t, obsMissStore.SaveLiveCall(context.Background(), obsMissRec, time.Minute))
+	var obsMissDialAttempts atomic.Int32
+	obsMissConfirmed := make(chan struct{})
+	var obsMissOnce sync.Once
+	restoreAck := liveCloseAckTimeout
+	liveCloseAckTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { liveCloseAckTimeout = restoreAck })
+	svcObsMiss := &OpenAIGatewayService{
+		cfg:                   createCfg,
+		cache:                 obsMissStore,
+		concurrencyService:    concSvc,
+		liveAttestationCipher: attestationCipher,
+		accountRepo:           schedulerTestOpenAIAccountRepo{accounts: []Account{*createAccount}},
+		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+			attempt := obsMissDialAttempts.Add(1)
+			if attempt == 1 {
+				// First dial: connected observer sideband. Evict Redis mapping right away,
+				// then ignore session.close (never sending session.closed) so close is UNCONFIRMED!
+				obsMissStore.mu.Lock()
+				obsMissStore.record = nil
+				obsMissStore.mu.Unlock()
+				return newLiveTestFrameConn(), http.StatusSwitchingProtocols, nil, nil
+			}
+			if attempt == 2 {
+				// First provider-close recovery dial: return 500 AND verify BOTH child+parent
+				// leases are STILL held (storage ErrLiveCallNotFound did NOT drop them)!
+				cache.mu.Lock()
+				_, childHeld := cache.childLive[child1ID]["lease-r18-obs-miss"]
+				_, parentHeld := cache.parentLive[parentID]["lease-r18-obs-miss"]
+				cache.mu.Unlock()
+				if !childHeld || !parentHeld {
+					return nil, http.StatusInternalServerError, nil, errors.New("observer dropped leases on Redis ErrLiveCallNotFound")
+				}
+				return nil, http.StatusInternalServerError, nil, errors.New("500 transient")
+			}
+			cache.mu.Lock()
+			_, childHeld := cache.childLive[child1ID]["lease-r18-obs-miss"]
+			_, parentHeld := cache.parentLive[parentID]["lease-r18-obs-miss"]
+			cache.mu.Unlock()
+			if !childHeld || !parentHeld {
+				return nil, http.StatusInternalServerError, nil, errors.New("leases dropped before 404 confirmation")
+			}
+			obsMissOnce.Do(func() { close(obsMissConfirmed) })
+			return nil, http.StatusNotFound, nil, errors.New("404 confirmed")
+		}),
+	}
+	go svcObsMiss.observeLiveCall(obsMissRec)
+	select {
+	case <-obsMissConfirmed:
+		require.GreaterOrEqual(t, obsMissDialAttempts.Load(), int32(3))
+	case <-time.After(3 * time.Second):
+		t.Fatal("connected observer must keep leases alive on Redis ErrLiveCallNotFound and retry provider close until confirmed")
+	}
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		_, childHeld := cache.childLive[child1ID]["lease-r18-obs-miss"]
+		_, parentHeld := cache.parentLive[parentID]["lease-r18-obs-miss"]
+		return !childHeld && !parentHeld
+	}, 2*time.Second, 15*time.Millisecond, "observer recovery must release child+parent leases once provider confirms 404")
+
 	// 10) Verify ProxyLiveSideband renews the Live lease DURING a slow ClaimLiveController RPC
 	//     AND repeated ambiguous claim errors coalesce onto ONE bounded recovery worker per callHash!
 	okClaimLease, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-r14-claim", true)

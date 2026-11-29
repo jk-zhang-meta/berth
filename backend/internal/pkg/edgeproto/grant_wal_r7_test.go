@@ -419,4 +419,59 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 		t.Fatalf("expected IsDegraded() == false after recovery FlushOnce reopened writer")
 	}
 	_ = closedComp.Close()
+
+	// R18 P1 regressions:
+	// 1) First-startup creation of multi-level nested WAL directories must durably create and
+	//    fsync all newly created ancestor directories and replay cleanly.
+	nestedGrantPath := filepath.Join(dir, "new-root", "nested-a", "nested-b", "grant.wal")
+	nestedGrant, err := OpenGrantWAL(nestedGrantPath)
+	if err != nil {
+		t.Fatalf("OpenGrantWAL nested dirs: %v", err)
+	}
+	if err := nestedGrant.AddSlice("s-nested", 11, 2048, time.Time{}); err != nil {
+		t.Fatalf("AddSlice nested: %v", err)
+	}
+	_ = nestedGrant.Close()
+	nestedGrant2, err := OpenGrantWAL(nestedGrantPath)
+	if err != nil || nestedGrant2.Remaining(11) != 2048 {
+		t.Fatalf("reopen nested grant WAL failed: err=%v rem=%d", err, nestedGrant2.Remaining(11))
+	}
+	_ = nestedGrant2.Close()
+
+	nestedOutboxPath := filepath.Join(dir, "new-outbox-root", "sub1", "sub2", "outbox.wal")
+	nestedOutbox, err := OpenOutboxWAL(nestedOutboxPath)
+	if err != nil {
+		t.Fatalf("OpenOutboxWAL nested dirs: %v", err)
+	}
+	if err := nestedOutbox.Append(UsageReceipt{
+		ReceiptID: "r-nested", NodeID: 1, LeaseID: "l1", GrantID: 11, AccountID: 1,
+		Platform: "claude", IngressBytes: 1, EgressBytes: 1, TotalBytes: 2, RequestCount: 1, StatusCode: 200,
+	}); err != nil {
+		t.Fatalf("append nested outbox: %v", err)
+	}
+	// Drain notifyCh, force sustained degraded state, and verify additional degraded appends
+	// do NOT re-signal notifyCh (preserving RunFlusher exponential backoff!).
+	select {
+	case <-nestedOutbox.notifyCh:
+	default:
+	}
+	nestedOutbox.degraded.Store(true)
+	if err := os.Remove(nestedOutboxPath); err != nil {
+		t.Fatalf("remove nestedOutboxPath: %v", err)
+	}
+	if err := os.Mkdir(nestedOutboxPath, 0o700); err != nil {
+		t.Fatalf("mkdir obstructing nestedOutboxPath: %v", err)
+	}
+	_ = nestedOutbox.Append(UsageReceipt{
+		ReceiptID: "r-degraded-no-wake", NodeID: 1, LeaseID: "l1", GrantID: 11, AccountID: 1,
+		Platform: "claude", IngressBytes: 1, EgressBytes: 1, TotalBytes: 2, RequestCount: 1, StatusCode: 200,
+	})
+	select {
+	case <-nestedOutbox.notifyCh:
+		t.Fatalf("degraded Append while already degraded must NOT wake flusher ahead of backoff")
+	default:
+	}
+	_ = os.Remove(nestedOutboxPath)
+	_ = os.Remove(nestedOutboxPath + ".compact.tmp")
+	_ = nestedOutbox.Close()
 }

@@ -48,8 +48,12 @@ var (
 	// dial, or provider-acknowledged close after sending session.close).
 	errLiveProviderClosed = errors.New("openai live provider media closed")
 	// errLiveCloseUnconfirmed marks that termination was requested (local
-	// expiry or lease loss) but upstream provider closure was NOT yet confirmed.
+	// expiry, lease loss, or missing Redis mapping) but upstream provider closure
+	// was NOT yet confirmed.
 	errLiveCloseUnconfirmed = errors.New("openai live close unconfirmed")
+	// errLiveMappingMissing distinguishes Redis mapping eviction/absence from
+	// provider-confirmed HTTP 404/410 session termination.
+	errLiveMappingMissing = errors.New("openai live mapping missing in store")
 )
 
 type liveLeaseRefreshResult uint8
@@ -753,7 +757,9 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 		default:
 		}
 		if lostDuringWait || s.refreshLiveLeaseDetailed(record) == liveLeaseRefreshLost {
-			_, _ = store.ReleaseLiveController(context.Background(), record.CallHash, owner)
+			relCtx, relCancel := boundedHardExpiryCtx(s.liveProviderHardExpiry(record))
+			_, _ = store.ReleaseLiveController(relCtx, record.CallHash, owner)
+			relCancel()
 			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopDialKeepAlive, false)
 			return ErrLiveUnavailable
 		}
@@ -906,8 +912,13 @@ func (s *OpenAIGatewayService) handoffFromProxyWithKeepAlive(
 		getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 		ctrl, gErr := store.GetLiveController(getCtx, record.CallHash)
 		getCancel()
-		if errors.Is(gErr, ErrLiveCallNotFound) ||
-			(gErr == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
+		if errors.Is(gErr, ErrLiveCallNotFound) {
+			// Mapping disappeared in Redis: NEVER drop lease keeper without confirming
+			// provider close! Hand off to provider-close recovery with keeper running.
+			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopHandoff, false)
+			return
+		}
+		if gErr == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver) {
 			if stopHandoff != nil {
 				stopHandoff()
 			}
@@ -1061,6 +1072,14 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 		return
 	}
 	if !claimed {
+		chkCtx, chkCancel := boundedHardExpiryCtx(s.liveProviderHardExpiry(record))
+		_, gErr := store.GetLiveController(chkCtx, record.CallHash)
+		chkCancel()
+		if errors.Is(gErr, ErrLiveCallNotFound) {
+			// Mapping disappeared in Redis before observer claim: keep leases alive
+			// and confirm provider closure (or hold until hardExpiry)!
+			s.confirmLiveCloseAndFinalizeWithHandoff(record, stopHandoff, false)
+		}
 		return
 	}
 	// Run a media-session-scoped lease keeper for the ENTIRE observer lifetime — including
@@ -1097,6 +1116,10 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 	<-keeperStarted
 	stopHandoff()
 
+	stopObsKeeper := func() {
+		cancelObs(nil)
+		<-leaseKeeperDone
+	}
 	endOrConfirmClose := func(runErr error) {
 		confirmedClosed := errors.Is(runErr, ErrLiveCallNotFound) || errors.Is(runErr, errLiveProviderClosed)
 		hardExpired := !time.Now().Before(s.liveProviderHardExpiry(record))
@@ -1104,9 +1127,15 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 			s.finalizeLiveCall(record)
 			return
 		}
-		cancelObs(nil)
-		<-leaseKeeperDone
-		s.confirmLiveCloseAndFinalize(record)
+		s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
+	}
+	handoffIfMappingMissing := func() {
+		chkCtx, chkCancel := boundedHardExpiryCtx(s.liveProviderHardExpiry(record))
+		_, gErr := store.GetLiveController(chkCtx, record.CallHash)
+		chkCancel()
+		if errors.Is(gErr, ErrLiveCallNotFound) {
+			s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
+		}
 	}
 
 	storeErrStreak := 0
@@ -1119,16 +1148,18 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 		}
 		latest, getErr := store.GetLiveCall(context.Background(), record.CallHash)
 		if getErr != nil {
-			// 记录已被清理（closed TTL 到期）不是故障，直接退出。
 			if errors.Is(getErr, ErrLiveCallNotFound) {
+				// Redis mapping disappeared (eviction/restart): NEVER drop lease renewal
+				// silently while the provider media call may still be running! Hand off
+				// to provider-close recovery (404 returns immediately; live call stays
+				// reserved until confirmed closed or hardExpiry).
+				s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
 				return
 			}
 			// store 抖动不等于控制权被接管：有限次重试；仍失败则转入续租+确认关闭/硬到期兜底。
 			storeErrStreak++
 			if storeErrStreak >= liveObserverStoreRetryLimit {
-				cancelObs(nil)
-				<-leaseKeeperDone
-				s.finalizeLiveCallAfterExpiry(record)
+				s.finalizeLiveCallAfterExpiryWithHandoff(record, stopObsKeeper)
 				return
 			}
 			select {
@@ -1167,6 +1198,8 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 			if !s.waitForLiveObserverRetryCtx(obsCtx, record) {
 				if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
 					endOrConfirmClose(cause)
+				} else {
+					handoffIfMappingMissing()
 				}
 				return
 			}
@@ -1188,6 +1221,8 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 		if !s.waitForLiveObserverRetryCtx(obsCtx, record) {
 			if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
 				endOrConfirmClose(cause)
+			} else {
+				handoffIfMappingMissing()
 			}
 			return
 		}
@@ -1276,6 +1311,15 @@ func (s *OpenAIGatewayService) runLiveObserverConnection(parentCtx context.Conte
 		case <-controllerTicker.C:
 			controller, err := store.GetLiveController(context.Background(), record.CallHash)
 			if err != nil {
+				if errors.Is(err, ErrLiveCallNotFound) {
+					// Storage mapping disappeared (Redis eviction/restart): NEVER return
+					// raw ErrLiveCallNotFound where endOrConfirmClose would mistake it for
+					// provider 404 confirmation! Actively attempt provider session.close on
+					// this sideband connection, returning errLiveProviderClosed ONLY on
+					// provider ack and errLiveCloseUnconfirmed otherwise so leases remain
+					// held across confirmLiveCloseAndFinalizeWithHandoff!
+					return attemptClose(errLiveMappingMissing)
+				}
 				return err
 			}
 			if controller != LiveControllerObserver {
@@ -1604,8 +1648,15 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 							getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 							ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 							getCancel()
-							if errors.Is(err, ErrLiveCallNotFound) ||
-								(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
+							if errors.Is(err, ErrLiveCallNotFound) {
+								if tryFinish() {
+									handedOff = true
+									s.confirmLiveCloseAndFinalizeWithHandoff(record, stopKeeper, false)
+									return
+								}
+								continue
+							}
+							if err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver) {
 								if tryFinish() {
 									return
 								}
@@ -1708,8 +1759,12 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 								getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 								ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 								getCancel()
-								if errors.Is(err, ErrLiveCallNotFound) ||
-									(err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
+								if errors.Is(err, ErrLiveCallNotFound) {
+									handedOff = true
+									s.confirmLiveCloseAndFinalizeWithHandoff(record, stopKeeper, false)
+									return
+								}
+								if err == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver) {
 									return
 								}
 								if err == nil && ctrl == LiveControllerPending {
@@ -1727,6 +1782,8 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 						ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 						getCancel()
 						if errors.Is(err, ErrLiveCallNotFound) {
+							handedOff = true
+							s.confirmLiveCloseAndFinalizeWithHandoff(record, stopKeeper, false)
 							return
 						}
 						if err == nil && (ctrl == LiveControllerProxy || ctrl == LiveControllerClosed || ctrl == LiveControllerClosing) {

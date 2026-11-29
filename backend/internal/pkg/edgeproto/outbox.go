@@ -143,7 +143,7 @@ func OpenOutboxWAL(path string) (*OutboxWAL, error) {
 	if path == "" {
 		return nil, errors.New("edgeproto: empty outbox WAL path")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := mkdirAllDurable(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 
@@ -370,14 +370,11 @@ func (o *OutboxWAL) Append(r UsageReceipt) error {
 	}
 	if o.degraded.Load() {
 		// While degraded, recover via atomic full compaction BEFORE appending new lines so no
-		// prior torn write can ever merge with a subsequent record on disk!
+		// prior torn write can ever merge with a subsequent record on disk! Do NOT signal
+		// notifyCh when already degraded so sustained disk faults respect exponential backoff.
 		if !o.retryUnpersistedLocked() {
 			o.unpersisted[r.ReceiptID] = r
 			o.unpersistedOrder = append(o.unpersistedOrder, r.ReceiptID)
-			select {
-			case o.notifyCh <- struct{}{}:
-			default:
-			}
 			return errors.New("edgeproto: outbox WAL degraded; retained receipt in memory fallback")
 		}
 		o.degraded.Store(false)
@@ -514,6 +511,51 @@ func syncDir(dir string) error {
 		return syncErr
 	}
 	return closeErr
+}
+
+// mkdirAllDurable creates dir and any missing ancestor directories and fsyncs both the
+// existing ancestor holding the top-most newly created directory and every newly created
+// directory itself so first-startup WAL creation survives sudden power loss.
+func mkdirAllDurable(dir string, perm os.FileMode) error {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	cur := absDir
+	for {
+		info, statErr := os.Stat(cur)
+		if statErr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("edgeproto: %q exists and is not a directory", cur)
+			}
+			break
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(absDir, perm); err != nil {
+		return err
+	}
+	if err := syncDir(cur); err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := syncDir(missing[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Compact atomically rewrites the outbox WAL keeping only un-ACKed receipts.

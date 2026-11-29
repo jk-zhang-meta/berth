@@ -1383,6 +1383,13 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 		if err := validateUsageReceipt(r); err != nil {
 			return acked, err
 		}
+		// Normalize identity & timestamp ONCE so telemetry, settlement, and billing share
+		// the exact canonical receipt_id, trimmed lease_id, and pinned event timestamp!
+		r.ReceiptID = strings.TrimSpace(r.ReceiptID)
+		r.LeaseID = strings.TrimSpace(r.LeaseID)
+		if r.CreatedAtUnix == 0 {
+			r.CreatedAtUnix = time.Now().UTC().Unix()
+		}
 		if r.GrantID > 0 && s.grants != nil {
 			grant, gErr := s.grants.GetGrant(ctx, r.GrantID)
 			if gErr != nil {
@@ -1420,14 +1427,18 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 			anyCommitted = true
 		}
 		// Execute marketplace buyer balance / quota debit STRICTLY AFTER successful grant
-		// settlement (NEVER reachable for GrantID == 0 or s.grants == nil!). On duplicate
-		// receipt replay, bill strictly from the immutable settled receipt returned by
-		// CommitGrantUsageReceipt so a conflicting replay can NEVER charge a second order,
+		// settlement (NEVER reachable for GrantID == 0 or s.grants == nil!). BOTH fresh AND
+		// duplicate replays bill strictly from the canonical settled receipt returned by
+		// CommitGrantUsageReceipt so fresh and replay NEVER disagree on lease/cost/time,
 		// and NEVER ACK the receipt if the debit transaction fails!
 		if grantSettled {
 			billingReceipt := r
 			billingEventAt := eventAt
-			if settledRes != nil && settledRes.Duplicate {
+			if settledRes != nil {
+				billingReceipt.GrantID = settledRes.GrantID
+				if settledRes.SettledNodeID > 0 {
+					billingReceipt.NodeID = settledRes.SettledNodeID
+				}
 				billingReceipt.LeaseID = settledRes.SettledLeaseID
 				billingReceipt.AccountID = settledRes.SettledAccountID
 				billingReceipt.TotalCost = settledRes.SettledTotalCost

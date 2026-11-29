@@ -262,8 +262,8 @@ func TestWave3_R2_EdgeReceiptDebitsMarketplaceQuotaOrderAndSettlesOnExhaustion(t
 		TotalCost: 2.0,
 	}
 
-	mock.ExpectQuery("SELECT marketplace_order_id\\s+FROM berth_work_session_leases").WithArgs("lease-909").
-		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id"}).AddRow(int64(77)))
+	mock.ExpectQuery("SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\\s+FROM berth_work_session_leases").WithArgs("lease-909").
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(int64(77), nil, nil, int64(11), int64(33)))
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT status, rental_mode, buyer_id, seller_id, group_id").WithArgs(int64(77)).
 		WillReturnRows(sqlmock.NewRows([]string{
@@ -281,7 +281,7 @@ func TestWave3_R2_EdgeReceiptDebitsMarketplaceQuotaOrderAndSettlesOnExhaustion(t
 	mock.ExpectQuery("UPDATE berth_marketplace_orders\\s+SET quota_used_usd = quota_used_usd").WithArgs(3.0, int64(77)).
 		WillReturnRows(sqlmock.NewRows([]string{"quota_used_usd"}).AddRow("10.00000000"))
 	mock.ExpectExec("INSERT INTO berth_marketplace_order_usage").
-		WithArgs(int64(77), "edge:rcpt-edge-quota-1", int64(33), int64(2), int64(1), int64(11), int64(90), 3.0, "10.00000000", now).
+		WithArgs(int64(77), "edge:rcpt-edge-quota-1", sql.NullInt64{Int64: 33, Valid: true}, int64(2), int64(1), int64(11), int64(90), 3.0, "10.00000000", now).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec("UPDATE users SET balance = balance \\+ \\$1::numeric/100").WithArgs(int64(900), int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
