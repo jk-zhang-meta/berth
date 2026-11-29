@@ -736,7 +736,7 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 	var obsMissOnce sync.Once
 	restoreAck := liveCloseAckTimeout
 	liveCloseAckTimeout = 40 * time.Millisecond
-	t.Cleanup(func() { liveCloseAckTimeout = restoreAck })
+	defer func() { liveCloseAckTimeout = restoreAck }()
 	svcObsMiss := &OpenAIGatewayService{
 		cfg:                   createCfg,
 		cache:                 obsMissStore,
@@ -790,6 +790,71 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		_, parentHeld := cache.parentLive[parentID]["lease-r18-obs-miss"]
 		return !childHeld && !parentHeld
 	}, 2*time.Second, 15*time.Millisecond, "observer recovery must release child+parent leases once provider confirms 404")
+
+	// 9d) Verify: (i) waitForLiveObserverRetryOutcome returns (retry=false, needsRecovery=true)
+	//     directly on ErrLiveCallNotFound without a second Redis lookup; and (ii) a refused
+	//     observer claim followed by a Redis GetLiveController error keeps renewing via
+	//     finalizeLiveCallAfterExpiryWithHandoff (NEVER silently dropping the incoming keeper!).
+	retryMiss, needsRecMiss := (&OpenAIGatewayService{cache: &liveTestStore{}}).waitForLiveObserverRetryOutcome(context.Background(), obsMissRec)
+	require.False(t, retryMiss)
+	require.True(t, needsRecMiss, "ErrLiveCallNotFound on retry lookup must directly signal recovery without a second Redis lookup")
+
+	okRefusedLease, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-r19-refused-err", true)
+	require.NoError(t, err)
+	require.True(t, okRefusedLease)
+	refusedErrStore := &liveTestStore{
+		// record == nil -> ClaimLiveController returns (false, nil); GetLiveController returns Redis error!
+		getControllerErr: errors.New("redis: i/o timeout"),
+	}
+	refusedErrRec := &LiveCallRecord{
+		CallID:                "call-r19-refused-err",
+		CallHash:              hashLiveCallID("call-r19-refused-err"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               "lease-r19-refused-err",
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(180 * time.Millisecond),
+		Controller:            LiveControllerPending,
+		AttestationCiphertext: attCT,
+	}
+	refusedCloseDone := make(chan struct{})
+	var refusedOnce sync.Once
+	svcRefusedErr := &OpenAIGatewayService{
+		cfg:                   createCfg,
+		cache:                 refusedErrStore,
+		concurrencyService:    concSvc,
+		liveAttestationCipher: attestationCipher,
+		accountRepo:           schedulerTestOpenAIAccountRepo{accounts: []Account{*createAccount}},
+		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+			cache.mu.Lock()
+			_, childHeld := cache.childLive[child1ID]["lease-r19-refused-err"]
+			_, parentHeld := cache.parentLive[parentID]["lease-r19-refused-err"]
+			cache.mu.Unlock()
+			if !childHeld || !parentHeld {
+				return nil, http.StatusInternalServerError, nil, errors.New("lease dropped on refused claim + GetLiveController error")
+			}
+			refusedOnce.Do(func() { close(refusedCloseDone) })
+			return nil, http.StatusNotFound, nil, errors.New("404 confirmed")
+		}),
+	}
+	refusedRefreshesBefore := cache.refreshes.Load()
+	stopIncoming, _, _ := svcRefusedErr.startLiveLeaseKeepAlive(refusedErrRec)
+	go svcRefusedErr.observeLiveCallWithHandoff(refusedErrRec, stopIncoming)
+	select {
+	case <-refusedCloseDone:
+		require.Greater(t, cache.refreshes.Load(), refusedRefreshesBefore, "refused claim + Redis error must keep renewing via finalizeLiveCallAfterExpiryWithHandoff")
+	case <-time.After(3 * time.Second):
+		t.Fatal("refused observer claim followed by GetLiveController error must hand off to finalizeLiveCallAfterExpiryWithHandoff instead of exiting silently")
+	}
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		_, childHeld := cache.childLive[child1ID]["lease-r19-refused-err"]
+		_, parentHeld := cache.parentLive[parentID]["lease-r19-refused-err"]
+		return !childHeld && !parentHeld
+	}, 2*time.Second, 15*time.Millisecond)
 
 	// 10) Verify ProxyLiveSideband renews the Live lease DURING a slow ClaimLiveController RPC
 	//     AND repeated ambiguous claim errors coalesce onto ONE bounded recovery worker per callHash!

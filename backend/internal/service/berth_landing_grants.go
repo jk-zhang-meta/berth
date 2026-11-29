@@ -1435,9 +1435,9 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 		return nil, ErrLandingGrantForbidden
 	}
 
-	// Normalize receipt & lease IDs once so fresh settlement and duplicate replay
-	// ALWAYS agree on the exact persisted lease UUID and event timestamp.
-	receipt.ReceiptID = strings.TrimSpace(receipt.ReceiptID)
+	// Normalize lease ID & event timestamp once so fresh settlement and duplicate replay
+	// ALWAYS agree on the exact persisted lease UUID, NUMERIC(20,10) cost, and timestamp,
+	// while preserving exact receipt_id for OutboxWAL ACK compatibility.
 	receipt.LeaseID = strings.TrimSpace(receipt.LeaseID)
 	eventAt := time.Now().UTC().Truncate(time.Second)
 	if receipt.CreatedAtUnix > 0 {
@@ -1473,6 +1473,7 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 	}
 
 	var insertedID int64
+	var insertedTotalCost sql.NullFloat64
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO berth_landing_node_grant_usage (
 			receipt_id, grant_id, node_id, lease_id, account_id,
@@ -1481,7 +1482,7 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 			total_cost, actual_cost, account_stats_cost, usage_log_id, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 		ON CONFLICT (receipt_id) DO NOTHING
-		RETURNING id`,
+		RETURNING id, total_cost`,
 		receipt.ReceiptID, receipt.GrantID, receipt.NodeID, leaseUUID, acctID,
 		receipt.IngressBytes, receipt.EgressBytes, receipt.TotalBytes,
 		receipt.RequestCount, receipt.TTFTMs, receipt.StatusCode,
@@ -1489,7 +1490,7 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 		max(receipt.InputTokens, 0), max(receipt.OutputTokens, 0),
 		max(receipt.CacheCreationTokens, 0), max(receipt.CacheReadTokens, 0),
 		receipt.TotalCost, receipt.ActualCost, acctStatsCost, usageLogID, eventAt,
-	).Scan(&insertedID)
+	).Scan(&insertedID, &insertedTotalCost)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Duplicate receipt replay: load the IMMUTABLE settled receipt fields so downstream
 		// marketplace billing retries ONLY the originally settled grant/node/lease/cost/time
@@ -1604,7 +1605,7 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 		SettledNodeID:       receipt.NodeID,
 		SettledLeaseID:      canonicalLeaseID,
 		SettledAccountID:    receipt.AccountID,
-		SettledTotalCost:    receipt.TotalCost,
+		SettledTotalCost:    insertedTotalCost.Float64,
 		SettledStatusCode:   receipt.StatusCode,
 		SettledCreatedAt:    eventAt,
 	}, nil
@@ -2131,7 +2132,6 @@ func (m *MemoryLandingGrantStore) ReserveGrantByteSlice(_ context.Context, grant
 func (m *MemoryLandingGrantStore) CommitGrantUsageReceipt(_ context.Context, receipt edgeproto.UsageReceipt) (*GrantUsageCommitResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	receipt.ReceiptID = strings.TrimSpace(receipt.ReceiptID)
 	receipt.LeaseID = strings.TrimSpace(receipt.LeaseID)
 	if parsedUUID, err := uuid.Parse(receipt.LeaseID); err == nil {
 		receipt.LeaseID = parsedUUID.String()

@@ -1383,9 +1383,9 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 		if err := validateUsageReceipt(r); err != nil {
 			return acked, err
 		}
-		// Normalize identity & timestamp ONCE so telemetry, settlement, and billing share
-		// the exact canonical receipt_id, trimmed lease_id, and pinned event timestamp!
-		r.ReceiptID = strings.TrimSpace(r.ReceiptID)
+		// Normalize lease ID & event timestamp ONCE so telemetry, settlement, and billing
+		// share the exact canonical trimmed lease_id and pinned event timestamp, while
+		// preserving the exact ReceiptID string for OutboxWAL ACK & SQL key compatibility!
 		r.LeaseID = strings.TrimSpace(r.LeaseID)
 		if r.CreatedAtUnix == 0 {
 			r.CreatedAtUnix = time.Now().UTC().Unix()

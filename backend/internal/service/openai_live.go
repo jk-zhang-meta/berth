@@ -1073,12 +1073,18 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 	}
 	if !claimed {
 		chkCtx, chkCancel := boundedHardExpiryCtx(s.liveProviderHardExpiry(record))
-		_, gErr := store.GetLiveController(chkCtx, record.CallHash)
+		ctrl, gErr := store.GetLiveController(chkCtx, record.CallHash)
 		chkCancel()
 		if errors.Is(gErr, ErrLiveCallNotFound) {
 			// Mapping disappeared in Redis before observer claim: keep leases alive
 			// and confirm provider closure (or hold until hardExpiry)!
 			s.confirmLiveCloseAndFinalizeWithHandoff(record, stopHandoff, false)
+			return
+		}
+		if gErr != nil || (ctrl != LiveControllerProxy && ctrl != LiveControllerObserver && ctrl != LiveControllerClosed && ctrl != LiveControllerClosing) {
+			// Indeterminate controller ownership (Redis error or unexpected pending state):
+			// NEVER drop the incoming lease keeper silently!
+			s.finalizeLiveCallAfterExpiryWithHandoff(record, stopHandoff)
 		}
 		return
 	}
@@ -1128,14 +1134,6 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 			return
 		}
 		s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
-	}
-	handoffIfMappingMissing := func() {
-		chkCtx, chkCancel := boundedHardExpiryCtx(s.liveProviderHardExpiry(record))
-		_, gErr := store.GetLiveController(chkCtx, record.CallHash)
-		chkCancel()
-		if errors.Is(gErr, ErrLiveCallNotFound) {
-			s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
-		}
 	}
 
 	storeErrStreak := 0
@@ -1195,11 +1193,12 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 				}
 				return
 			}
-			if !s.waitForLiveObserverRetryCtx(obsCtx, record) {
+			retry, mappingMissing := s.waitForLiveObserverRetryOutcome(obsCtx, record)
+			if !retry {
 				if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
 					endOrConfirmClose(cause)
-				} else {
-					handoffIfMappingMissing()
+				} else if mappingMissing {
+					s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
 				}
 				return
 			}
@@ -1218,11 +1217,12 @@ func (s *OpenAIGatewayService) observeLiveCallWithHandoff(record *LiveCallRecord
 			}
 			return
 		}
-		if !s.waitForLiveObserverRetryCtx(obsCtx, record) {
+		retry, mappingMissing := s.waitForLiveObserverRetryOutcome(obsCtx, record)
+		if !retry {
 			if cause := context.Cause(obsCtx); liveSessionEnded(cause) {
 				endOrConfirmClose(cause)
-			} else {
-				handoffIfMappingMissing()
+			} else if mappingMissing {
+				s.confirmLiveCloseAndFinalizeWithHandoff(record, stopObsKeeper, false)
 			}
 			return
 		}
@@ -1336,22 +1336,39 @@ func (s *OpenAIGatewayService) waitForLiveObserverRetry(record *LiveCallRecord) 
 }
 
 func (s *OpenAIGatewayService) waitForLiveObserverRetryCtx(ctx context.Context, record *LiveCallRecord) bool {
+	retry, _ := s.waitForLiveObserverRetryOutcome(ctx, record)
+	return retry
+}
+
+// waitForLiveObserverRetryOutcome sleeps for liveObserverRetryInterval and performs a SINGLE
+// controller lookup, carrying explicit missing-mapping / missing-store state directly to the
+// caller so a subsequent Redis outage can never drop lease renewal!
+func (s *OpenAIGatewayService) waitForLiveObserverRetryOutcome(ctx context.Context, record *LiveCallRecord) (retry bool, needsRecovery bool) {
 	timer := time.NewTimer(liveObserverRetryInterval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
 	case <-timer.C:
 	}
 	store, err := s.liveStore()
 	if err != nil {
-		return false
+		return false, true
 	}
 	controller, getErr := store.GetLiveController(context.Background(), record.CallHash)
-	if getErr != nil && !errors.Is(getErr, ErrLiveCallNotFound) {
-		return true
+	if errors.Is(getErr, ErrLiveCallNotFound) {
+		return false, true
 	}
-	return getErr == nil && controller == LiveControllerObserver
+	if getErr != nil {
+		return true, false
+	}
+	if controller == LiveControllerObserver {
+		return true, false
+	}
+	if controller == LiveControllerProxy || controller == LiveControllerClosed || controller == LiveControllerClosing {
+		return false, false
+	}
+	return false, true
 }
 
 // tryConfirmLiveProviderClose dials the upstream sideband and attempts to confirm
@@ -1888,12 +1905,13 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 		return
 	}
 	if !first {
-		// If the Redis mapping disappeared (evicted or SaveLiveCall never persisted),
-		// still release the Live lease idempotently so confirmed closed capacity is freed!
+		// If the Redis mapping disappeared OR GetLiveController failed transiently
+		// (so we cannot confirm another worker already closed it), still release the
+		// Live lease idempotently by exact leaseID so confirmed closed capacity is freed!
 		chkCtx, chkCancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
 		_, gErr := store.GetLiveController(chkCtx, record.CallHash)
 		chkCancel()
-		if errors.Is(gErr, ErrLiveCallNotFound) {
+		if gErr != nil {
 			s.releaseLiveLease(record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)
 		}
 		return

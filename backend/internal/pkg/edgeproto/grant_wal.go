@@ -73,6 +73,7 @@ type GrantWAL struct {
 	pendingRefillOps map[int64]string
 	activeDebits     map[string]int64 // debitID -> remaining refundable bytes (only in-process before crash)
 	recordCount      int
+	needsDirSync     bool // true after rename succeeded until parent dir fsync succeeds
 }
 
 // OpenGrantWAL opens (or creates) and replays a durable GrantWAL at path.
@@ -752,18 +753,23 @@ func (w *GrantWAL) Compact() error {
 		w.file = nil
 	}
 	if err := os.Rename(tmpPath, w.path); err != nil {
-		// Best-effort restore writer handle on failed rename so original WAL remains usable.
-		if rf, rErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o600); rErr == nil {
-			w.file = rf
+		// Best-effort restore writer handle on failed rename ONLY when the existing WAL inode
+		// was previously durably synced (never reopen a prior unsynced replacement inode!).
+		if !w.needsDirSync {
+			if rf, rErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o600); rErr == nil {
+				w.file = rf
+			}
 		}
 		return err
 	}
+	w.needsDirSync = true
 	if err := syncDir(filepath.Dir(w.path)); err != nil {
-		// Rename succeeded but parent directory fsync failed: leave w.file nil so
-		// subsequent grant appends fail closed rather than claiming durable debits
-		// on a replacement inode whose directory publication is uncertain!
+		// Rename succeeded but parent directory fsync failed: leave w.file nil and
+		// needsDirSync=true so subsequent grant appends (or failed retries) fail closed
+		// rather than claiming durable debits on an unsynced replacement inode!
 		return err
 	}
+	w.needsDirSync = false
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err

@@ -362,4 +362,28 @@ func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuy
 	require.NoError(t, err)
 	require.Equal(t, []string{"rcpt-jwt-duration"}, acked)
 	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 9) Unpinned marketplace lease with NULL grant_id / NULL landing_node_id MUST NOT be
+	//    debited by a grant-backed receipt (GrantID > 0)!
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	mock.ExpectQuery(`SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+		WithArgs("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee").
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(int64(79), nil, nil, int64(24), int64(33)))
+	// Notice: ZERO marketplace BEGIN / debit queries expected when persisted grant_id is NULL!
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-null-grant-lease", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 50, TotalCost: 1.50,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rcpt-null-grant-lease"}, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

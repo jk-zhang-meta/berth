@@ -255,6 +255,8 @@ func TestWave3_R2_EdgeReceiptDebitsMarketplaceQuotaOrderAndSettlesOnExhaustion(t
 	now := time.Now().UTC()
 	r := &edgeproto.UsageReceipt{
 		ReceiptID: "rcpt-edge-quota-1",
+		NodeID:    12,
+		GrantID:   55,
 		LeaseID:   "lease-909",
 		UserID:    2,
 		APIKeyID:  33,
@@ -263,7 +265,7 @@ func TestWave3_R2_EdgeReceiptDebitsMarketplaceQuotaOrderAndSettlesOnExhaustion(t
 	}
 
 	mock.ExpectQuery("SELECT marketplace_order_id, grant_id, landing_node_id, account_id, api_key_id\\s+FROM berth_work_session_leases").WithArgs("lease-909").
-		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(int64(77), nil, nil, int64(11), int64(33)))
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id", "grant_id", "landing_node_id", "account_id", "api_key_id"}).AddRow(int64(77), int64(55), int64(12), int64(11), int64(33)))
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT status, rental_mode, buyer_id, seller_id, group_id").WithArgs(int64(77)).
 		WillReturnRows(sqlmock.NewRows([]string{

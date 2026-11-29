@@ -262,9 +262,16 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 		return nil
 	}
 	// Verify the persisted lease matches the settled receipt attribution (grant, landing node,
-	// and account) so a misattributed or spoofed lease_id can never charge an unrelated order.
-	if (leaseGrantID.Valid && leaseGrantID.Int64 > 0 && r.GrantID > 0 && leaseGrantID.Int64 != r.GrantID) ||
-		(leaseLandingNodeID.Valid && leaseLandingNodeID.Int64 > 0 && r.NodeID > 0 && leaseLandingNodeID.Int64 != r.NodeID) ||
+	// and account) so an unpinned (NULL grant_id/landing_node_id) or misattributed lease_id
+	// can NEVER charge an unrelated marketplace order on a grant-backed receipt!
+	if r.GrantID > 0 {
+		if !leaseGrantID.Valid || leaseGrantID.Int64 <= 0 || leaseGrantID.Int64 != r.GrantID ||
+			!leaseLandingNodeID.Valid || leaseLandingNodeID.Int64 <= 0 || (r.NodeID > 0 && leaseLandingNodeID.Int64 != r.NodeID) ||
+			!leaseAccountID.Valid || leaseAccountID.Int64 <= 0 || leaseAccountID.Int64 != r.AccountID {
+			log.Printf("[BerthEdge] marketplace debit skipped due to missing or mismatched lease attribution for receipt %s (lease=%s)", r.ReceiptID, leaseID)
+			return nil
+		}
+	} else if (leaseLandingNodeID.Valid && leaseLandingNodeID.Int64 > 0 && r.NodeID > 0 && leaseLandingNodeID.Int64 != r.NodeID) ||
 		(leaseAccountID.Valid && leaseAccountID.Int64 > 0 && r.AccountID > 0 && leaseAccountID.Int64 != r.AccountID) {
 		log.Printf("[BerthEdge] marketplace debit skipped due to lease attribution mismatch for receipt %s (lease=%s)", r.ReceiptID, leaseID)
 		return nil

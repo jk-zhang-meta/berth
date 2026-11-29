@@ -513,9 +513,11 @@ func syncDir(dir string) error {
 	return closeErr
 }
 
-// mkdirAllDurable creates dir and any missing ancestor directories and fsyncs both the
-// existing ancestor holding the top-most newly created directory and every newly created
-// directory itself so first-startup WAL creation survives sudden power loss.
+// mkdirAllDurable creates dir and any missing ancestor directories and fsyncs the full
+// ancestor chain up to the filesystem root on EVERY startup (even if a prior interrupted
+// startup already created the directories before its ancestor fsync completed), failing
+// closed on any non-permission I/O error or any error on newly created directories /
+// their immediate existing parent.
 func mkdirAllDurable(dir string, perm os.FileMode) error {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -541,19 +543,35 @@ func mkdirAllDurable(dir string, perm os.FileMode) error {
 		}
 		cur = parent
 	}
-	if len(missing) == 0 {
-		return nil
-	}
-	if err := os.MkdirAll(absDir, perm); err != nil {
-		return err
-	}
-	if err := syncDir(cur); err != nil {
-		return err
-	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := syncDir(missing[i]); err != nil {
+	existingRoot := cur
+	if len(missing) > 0 {
+		if err := os.MkdirAll(absDir, perm); err != nil {
 			return err
 		}
+	}
+	// Sync every directory from absDir up to filesystem root. This finishes any interrupted
+	// ancestor fsync from a prior startup even when len(missing) == 0!
+	requiredSync := make(map[string]struct{}, len(missing)+2)
+	requiredSync[absDir] = struct{}{}
+	requiredSync[existingRoot] = struct{}{}
+	for _, m := range missing {
+		requiredSync[m] = struct{}{}
+	}
+	p := absDir
+	for {
+		if err := syncDir(p); err != nil {
+			_, mustSucceed := requiredSync[p]
+			if mustSucceed || !errors.Is(err, os.ErrPermission) {
+				return err
+			}
+			// Higher already-existing system ancestor is mode 0111/inaccessible to this UID.
+			break
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			break
+		}
+		p = parent
 	}
 	return nil
 }

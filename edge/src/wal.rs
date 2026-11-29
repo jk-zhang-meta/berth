@@ -1135,10 +1135,9 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let abs = if dir.is_absolute() {
+    let abs = if dir.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else if dir.is_absolute() {
         dir.to_path_buf()
     } else {
         std::env::current_dir()?.join(dir)
@@ -1166,13 +1165,32 @@ fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    if missing.is_empty() {
-        return Ok(());
+    let existing_root = cur.to_path_buf();
+    if !missing.is_empty() {
+        fs::create_dir_all(&abs)?;
     }
-    fs::create_dir_all(&abs)?;
-    File::open(cur)?.sync_all()?;
-    for created in missing.iter().rev() {
-        File::open(created)?.sync_all()?;
+    // Always sync every directory along the ancestor chain up to the filesystem root so a
+    // restart after an interrupted first-startup MkdirAll finishes syncing every parent!
+    let mut required: HashSet<PathBuf> = HashSet::with_capacity(missing.len() + 2);
+    required.insert(abs.clone());
+    required.insert(existing_root);
+    for m in missing {
+        required.insert(m);
+    }
+    let mut p: &Path = abs.as_path();
+    loop {
+        match File::open(p).and_then(|d| d.sync_all()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !required.contains(p) => {
+                // Higher already-existing system ancestor is mode 0111/inaccessible to this UID.
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+        match p.parent() {
+            Some(parent) if parent != p => p = parent,
+            _ => break,
+        }
     }
     Ok(())
 }
