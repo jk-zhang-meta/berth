@@ -45,6 +45,9 @@ webpki-root-certs = "1"
 webpki-roots = "0.26"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 

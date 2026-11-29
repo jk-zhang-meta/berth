@@ -97,7 +97,7 @@ func OpenGrantWAL(path string) (*GrantWAL, error) {
 		return nil, err
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := openWALAppendNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func OpenGrantWAL(path string) (*GrantWAL, error) {
 }
 
 func (w *GrantWAL) replay() error {
-	f, err := os.Open(w.path)
+	f, err := openWALReadNoFollow(w.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -170,7 +170,7 @@ func (w *GrantWAL) replay() error {
 	}
 	_ = f.Close()
 	if needsTruncate {
-		wf, oErr := os.OpenFile(w.path, os.O_WRONLY, 0o600)
+		wf, oErr := openWALWriteNoFollow(w.path)
 		if oErr != nil {
 			return oErr
 		}
@@ -686,7 +686,7 @@ func (w *GrantWAL) Compact() error {
 	defer w.mu.Unlock()
 
 	tmpPath := w.path + ".compact.tmp"
-	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	tmp, err := openWALTempNoFollow(tmpPath)
 	if err != nil {
 		return err
 	}
@@ -756,7 +756,7 @@ func (w *GrantWAL) Compact() error {
 		// Best-effort restore writer handle on failed rename ONLY when the existing WAL inode
 		// was previously durably synced (never reopen a prior unsynced replacement inode!).
 		if !w.needsDirSync {
-			if rf, rErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o600); rErr == nil {
+			if rf, rErr := openWALAppendNoFollow(w.path); rErr == nil {
 				w.file = rf
 			}
 		}
@@ -770,7 +770,7 @@ func (w *GrantWAL) Compact() error {
 		return err
 	}
 	w.needsDirSync = false
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := openWALAppendNoFollow(w.path)
 	if err != nil {
 		return err
 	}

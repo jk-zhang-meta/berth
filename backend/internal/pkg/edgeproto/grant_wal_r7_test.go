@@ -474,4 +474,39 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	_ = os.Remove(nestedOutboxPath)
 	_ = os.Remove(nestedOutboxPath + ".compact.tmp")
 	_ = nestedOutbox.Close()
+
+	// R21 P1 regression: final-component symlinks (both dangling and live) MUST be rejected
+	// via O_NOFOLLOW on BOTH first open AND restart so a WAL can never be created/reopened
+	// in an unsynced target directory!
+	symTargetDir := filepath.Join(dir, "sym-target-dir")
+	if err := os.MkdirAll(symTargetDir, 0o700); err != nil {
+		t.Fatalf("mkdir symTargetDir: %v", err)
+	}
+	danglingTarget := filepath.Join(symTargetDir, "target-outbox.wal")
+	danglingLink := filepath.Join(dir, "dangling-outbox.wal")
+	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	if _, err := OpenOutboxWAL(danglingLink); err == nil {
+		t.Fatalf("OpenOutboxWAL MUST reject dangling final-component symlink on first open")
+	}
+	if _, err := os.Lstat(danglingTarget); !os.IsNotExist(err) {
+		t.Fatalf("OpenOutboxWAL MUST NOT create dangling symlink target")
+	}
+	if _, err := OpenOutboxWAL(danglingLink); err == nil {
+		t.Fatalf("OpenOutboxWAL MUST reject dangling final-component symlink on restart")
+	}
+	if _, err := OpenGrantWAL(danglingLink); err == nil {
+		t.Fatalf("OpenGrantWAL MUST reject dangling final-component symlink")
+	}
+	// Live target symlink must also be rejected!
+	if err := os.WriteFile(danglingTarget, nil, 0o600); err != nil {
+		t.Fatalf("seed live target: %v", err)
+	}
+	if _, err := OpenOutboxWAL(danglingLink); err == nil {
+		t.Fatalf("OpenOutboxWAL MUST reject live final-component symlink")
+	}
+	if _, err := OpenGrantWAL(danglingLink); err == nil {
+		t.Fatalf("OpenGrantWAL MUST reject live final-component symlink")
+	}
 }

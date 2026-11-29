@@ -87,10 +87,11 @@ where
     T: serde::de::DeserializeOwned,
     F: FnMut(T) -> Result<(), String>,
 {
-    if !path.exists() {
-        return Ok(());
-    }
-    let f = File::open(path)?;
+    let f = match open_read_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(WalError::Io(e)),
+    };
     let file_len = f.metadata()?.len();
     let mut reader = BufReader::new(f);
     let mut valid_offset: u64 = 0;
@@ -154,7 +155,7 @@ where
     drop(reader);
 
     if needs_truncate {
-        let wf = OpenOptions::new().write(true).open(path)?;
+        let wf = open_write_nofollow(path)?;
         wf.set_len(valid_offset)?;
         wf.sync_all()?;
     }
@@ -1159,13 +1160,35 @@ fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn open_write_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 fn open_append_0600(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
 }
@@ -1176,7 +1199,7 @@ fn open_trunc_0600(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
 }
@@ -1432,5 +1455,23 @@ mod tests {
         let nested_outbox2 = OutboxWal::open(&nested_outbox_path).unwrap();
         assert_eq!(nested_outbox2.pending_count(), 1);
         assert_eq!(nested_outbox2.pending()[0].receipt_id, "r-nested-rust");
+
+        // R21 P1 regression: final-component symlinks (both dangling and live) MUST be rejected
+        // via O_NOFOLLOW on first open AND restart so a WAL can never target an unsynced dir!
+        #[cfg(unix)]
+        {
+            let sym_target_dir = dir.path().join("sym-target");
+            fs::create_dir_all(&sym_target_dir).unwrap();
+            let dangling_target = sym_target_dir.join("target.wal");
+            let dangling_link = dir.path().join("dangling.wal");
+            std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+            assert!(OutboxWal::open(&dangling_link).is_err());
+            assert!(!dangling_target.exists());
+            assert!(OutboxWal::open(&dangling_link).is_err());
+            assert!(GrantWal::open(&dangling_link).is_err());
+            fs::write(&dangling_target, b"").unwrap();
+            assert!(OutboxWal::open(&dangling_link).is_err());
+            assert!(GrantWal::open(&dangling_link).is_err());
+        }
     }
 }

@@ -159,7 +159,7 @@ func OpenOutboxWAL(path string) (*OutboxWAL, error) {
 		return nil, err
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := openWALAppendNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +174,7 @@ func OpenOutboxWAL(path string) (*OutboxWAL, error) {
 }
 
 func (o *OutboxWAL) replay() error {
-	f, err := os.Open(o.path)
+	f, err := openWALReadNoFollow(o.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -254,7 +254,7 @@ func (o *OutboxWAL) replay() error {
 	}
 	_ = f.Close()
 	if needsTruncate {
-		wf, oErr := os.OpenFile(o.path, os.O_WRONLY, 0o600)
+		wf, oErr := openWALWriteNoFollow(o.path)
 		if oErr != nil {
 			return oErr
 		}
@@ -552,7 +552,7 @@ func (o *OutboxWAL) Compact() error {
 
 func (o *OutboxWAL) compactLocked() error {
 	tmpPath := o.path + ".compact.tmp"
-	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	tmp, err := openWALTempNoFollow(tmpPath)
 	if err != nil {
 		return err
 	}
@@ -630,7 +630,7 @@ func (o *OutboxWAL) compactLocked() error {
 	if err := syncDir(filepath.Dir(o.path)); err != nil {
 		return failAfterClose(err)
 	}
-	f, err := os.OpenFile(o.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := openWALAppendNoFollow(o.path)
 	if err != nil {
 		return failAfterClose(err)
 	}
