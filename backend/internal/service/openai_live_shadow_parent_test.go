@@ -645,6 +645,68 @@ func TestOpenAILiveShadowParentLeaseHeldRefreshedAndReleased(t *testing.T) {
 		return cache.releases.Load() > releasesBeforeSaveLoss && nLogs == 1
 	}, 2*time.Second, 15*time.Millisecond, "confirmed close after closing state must transition to closed (first=true), explicitly release lease, and write usage log")
 
+	// 9b) Verify that if the Redis mapping disappears (`ErrLiveCallNotFound`) while the first
+	//     provider-close attempt fails (500), confirmLiveCloseAndFinalizeWithHandoff STILL keeps
+	//     the Live lease renewed (NOT exiting early on ErrLiveCallNotFound!), retries provider
+	//     close until confirmed (404), and explicitly releases the child+parent Live lease!
+	okMissingLease, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-r17-missing-map", true)
+	require.NoError(t, err)
+	require.True(t, okMissingLease)
+	missingMapStore := &liveTestStore{} // record == nil -> GetLiveController returns ErrLiveCallNotFound!
+	var missingMapAttempts atomic.Int32
+	missingMapDone := make(chan struct{})
+	var missingMapOnce sync.Once
+	missingMapRec := &LiveCallRecord{
+		CallID:                "call-r17-missing-map",
+		CallHash:              hashLiveCallID("call-r17-missing-map"),
+		AccountID:             child1ID,
+		ParentAccountID:       parentID,
+		UserID:                1,
+		APIKeyID:              10,
+		LeaseID:               "lease-r17-missing-map",
+		CreatedAt:             time.Now(),
+		ExpiresAt:             time.Now().Add(4 * time.Second),
+		Controller:            LiveControllerClosing,
+		AttestationCiphertext: attCT,
+	}
+	svcMissingMap := &OpenAIGatewayService{
+		cfg:                   createCfg,
+		cache:                 missingMapStore,
+		concurrencyService:    concSvc,
+		liveAttestationCipher: attestationCipher,
+		accountRepo:           schedulerTestOpenAIAccountRepo{accounts: []Account{*createAccount}},
+		openaiWSPassthroughDialer: liveTestDialerFunc(func(_ context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+			attempt := missingMapAttempts.Add(1)
+			if attempt == 1 {
+				return nil, http.StatusInternalServerError, nil, errors.New("500 transient")
+			}
+			// Verify the exact lease is STILL held in child & parent sets during retry!
+			cache.mu.Lock()
+			_, childStillHeld := cache.childLive[child1ID]["lease-r17-missing-map"]
+			_, parentStillHeld := cache.parentLive[parentID]["lease-r17-missing-map"]
+			cache.mu.Unlock()
+			if !childStillHeld || !parentStillHeld {
+				return nil, http.StatusInternalServerError, nil, errors.New("lease dropped prematurely before retry")
+			}
+			missingMapOnce.Do(func() { close(missingMapDone) })
+			return nil, http.StatusNotFound, nil, errors.New("404 confirmed")
+		}),
+	}
+	go svcMissingMap.confirmLiveCloseAndFinalizeWithHandoff(missingMapRec, nil, false)
+	select {
+	case <-missingMapDone:
+		require.GreaterOrEqual(t, missingMapAttempts.Load(), int32(2))
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirmLiveCloseAndFinalizeWithHandoff must NOT exit early when Redis mapping disappears before provider close confirmation")
+	}
+	require.Eventually(t, func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		_, childHeld := cache.childLive[child1ID]["lease-r17-missing-map"]
+		_, parentHeld := cache.parentLive[parentID]["lease-r17-missing-map"]
+		return !childHeld && !parentHeld
+	}, 2*time.Second, 15*time.Millisecond, "confirmed provider close with missing Redis mapping must still explicitly release child+parent lease")
+
 	// 10) Verify ProxyLiveSideband renews the Live lease DURING a slow ClaimLiveController RPC
 	//     AND repeated ambiguous claim errors coalesce onto ONE bounded recovery worker per callHash!
 	okClaimLease, err := cache.AcquireLiveLeaseWithParent(context.Background(), child1ID, 2, parentID, 1, 1, 5, 10, "lease-r14-claim", true)

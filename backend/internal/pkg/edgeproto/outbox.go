@@ -163,6 +163,12 @@ func OpenOutboxWAL(path string) (*OutboxWAL, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Durably sync parent directory so initial WAL file creation survives power loss before
+	// the first compaction!
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	o.file = f
 	return o, nil
 }
@@ -571,18 +577,23 @@ func (o *OutboxWAL) compactLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	wasDegraded := o.degraded.Load()
+	// Flip degraded=true BEFORE closing the active writer handle so landing admission fails
+	// closed even while rename, directory fsync, or reopen is in flight or stalled!
+	o.degraded.Store(true)
 	if o.file != nil {
 		_ = o.file.Close()
 		o.file = nil
 	}
-	// Once the active writer handle is closed, ANY subsequent failure (rename, directory fsync,
-	// or reopen) MUST mark the WAL degraded and wake periodic recovery so landing admission
-	// NEVER stays open with a closed writer and unpersisted receipts are NOT prematurely promoted!
+	// Only signal notifyCh on a fresh healthy->degraded transition so sustained disk faults
+	// respect RunFlusher's exponential backoff instead of busy-looping!
 	failAfterClose := func(opErr error) error {
 		o.degraded.Store(true)
-		select {
-		case o.notifyCh <- struct{}{}:
-		default:
+		if !wasDegraded {
+			select {
+			case o.notifyCh <- struct{}{}:
+			default:
+			}
 		}
 		return opErr
 	}
@@ -608,6 +619,7 @@ func (o *OutboxWAL) compactLocked() error {
 	clear(o.unpersisted)
 	o.unpersistedOrder = nil
 	o.ackedCount = 0
+	o.degraded.Store(false)
 	return nil
 }
 

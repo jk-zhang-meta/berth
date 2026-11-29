@@ -211,18 +211,19 @@ func (s *BerthEdgeLeaseService) prepareEdgeReceiptTelemetry(ctx context.Context,
 }
 
 // applyEdgeMarketplaceOrderDebit runs the idempotent marketplace buyer balance / quota debit
-// ONLY after receipt validation and grant settlement succeed.
-func (s *BerthEdgeLeaseService) applyEdgeMarketplaceOrderDebit(ctx context.Context, r *edgeproto.UsageReceipt, eventAt time.Time) {
+// ONLY after receipt validation and grant settlement succeed. Returns an error on failure so
+// IngestUsageOutbox does NOT ACK a receipt whose marketplace debit failed to commit!
+func (s *BerthEdgeLeaseService) applyEdgeMarketplaceOrderDebit(ctx context.Context, r *edgeproto.UsageReceipt, eventAt time.Time) error {
 	if r == nil || r.AccountID <= 0 || r.StatusCode <= 0 || r.StatusCode >= 400 || r.TotalCost <= 0 || strings.TrimSpace(r.LeaseID) == "" {
-		return
+		return nil
 	}
 	s.mu.RLock()
 	db := s.telemetryDB
 	s.mu.RUnlock()
 	if db == nil {
-		return
+		return nil
 	}
-	s.debitEdgeMarketplaceOrderUsage(ctx, db, r, eventAt)
+	return s.debitEdgeMarketplaceOrderUsage(ctx, db, r, eventAt)
 }
 
 // debitEdgeMarketplaceOrderUsage idempotently charges a Berth Edge usage receipt
@@ -234,16 +235,22 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 	db *sql.DB,
 	r *edgeproto.UsageReceipt,
 	eventAt time.Time,
-) {
+) error {
 	if db == nil || r == nil || r.TotalCost <= 0 || strings.TrimSpace(r.LeaseID) == "" {
-		return
+		return nil
 	}
 	var orderID sql.NullInt64
 	if err := db.QueryRowContext(ctx, `
 		SELECT marketplace_order_id
 		FROM berth_work_session_leases
-		WHERE lease_id = $1`, strings.TrimSpace(r.LeaseID)).Scan(&orderID); err != nil || !orderID.Valid || orderID.Int64 <= 0 {
-		return
+		WHERE lease_id = $1`, strings.TrimSpace(r.LeaseID)).Scan(&orderID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if !orderID.Valid || orderID.Int64 <= 0 {
+		return nil
 	}
 
 	reqID := edgeUsageRequestID(r.ReceiptID)
@@ -421,11 +428,12 @@ func (s *BerthEdgeLeaseService) debitEdgeMarketplaceOrderUsage(
 	})
 	if txErr != nil {
 		log.Printf("[BerthEdge] marketplace order usage debit failed for receipt %s (order=%d): %v", r.ReceiptID, orderID.Int64, txErr)
-		return
+		return txErr
 	}
 	if revokeBuyerID > 0 && revokeGroupID > 0 {
 		revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		_, _ = s.RevokeLeasesForUserGroup(revCtx, revokeBuyerID, revokeGroupID)
 		cancel()
 	}
+	return nil
 }

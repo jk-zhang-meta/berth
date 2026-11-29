@@ -181,6 +181,7 @@ impl GrantWal {
             Ok(())
         })?;
         inner.file = Some(open_append_0600(&path)?);
+        sync_parent_dir(&path)?;
         Ok(Self {
             path,
             inner: Mutex::new(inner),
@@ -775,6 +776,7 @@ impl OutboxWal {
         })?;
         inner.order.retain(|id| inner.pending.contains_key(id));
         inner.file = Some(open_append_0600(&path)?);
+        sync_parent_dir(&path)?;
         Ok(Self {
             path,
             compact_hint: 64,
@@ -1013,13 +1015,18 @@ impl OutboxWal {
             }
             tmp.sync_all()?;
         }
+        let was_degraded = self.degraded.load(Ordering::Acquire);
+        // Mark degraded BEFORE retiring the writer handle so landing admission fails closed
+        // even while rename, directory fsync, or reopen is in flight or stalled!
+        self.degraded.store(true, Ordering::Release);
         inner.file = None;
-        // Once the active writer handle is closed, ANY subsequent failure (rename, parent-dir
-        // fsync, or reopen) MUST mark the WAL degraded and wake periodic recovery so landing
-        // admission NEVER stays open with a closed writer and fallback receipts are NOT promoted!
+        // Only signal notify on a fresh healthy->degraded transition so sustained disk faults
+        // preserve run_flusher's exponential backoff instead of busy-looping!
         let fail_after_close = |err: std::io::Error| -> WalError {
             self.degraded.store(true, Ordering::Release);
-            self.notify.notify_one();
+            if !was_degraded {
+                self.notify.notify_one();
+            }
             WalError::Io(err)
         };
         fs::rename(&tmp_path, &self.path).map_err(fail_after_close)?;
@@ -1037,6 +1044,7 @@ impl OutboxWal {
         }
         inner.unpersisted.clear();
         inner.acked_count = 0;
+        self.degraded.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1118,7 +1126,10 @@ fn append_durable<T: Serialize>(file: &mut Option<File>, rec: &T) -> Result<(), 
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let d = File::open(dir)?;
     d.sync_all()
 }

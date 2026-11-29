@@ -165,6 +165,13 @@ type GrantUsageCommitResult struct {
 	GrantUsedBytes      int64  `json:"grant_used_bytes"`
 	GrantRemainingBytes int64  `json:"grant_remaining_bytes"`
 	Status              string `json:"status"`
+	// Immutable settled receipt fields returned on BOTH fresh commit and duplicate replay
+	// so post-settlement marketplace billing always debits the exact original settled receipt!
+	SettledLeaseID    string    `json:"-"`
+	SettledAccountID  int64     `json:"-"`
+	SettledTotalCost  float64   `json:"-"`
+	SettledStatusCode int       `json:"-"`
+	SettledCreatedAt  time.Time `json:"-"`
 }
 
 // BerthLandingGrantStore abstracts transactional persistence for Admin Landing Grants.
@@ -1472,7 +1479,24 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 		receipt.TotalCost, receipt.ActualCost, acctStatsCost, usageLogID,
 	).Scan(&insertedID)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Duplicate receipt replay: idempotently return success without double-charging!
+		// Duplicate receipt replay: load the IMMUTABLE settled receipt fields so downstream
+		// marketplace billing retries ONLY the originally settled lease/cost (never letting a
+		// conflicting replay attribute a duplicate receipt_id to a second order!).
+		var (
+			settledLeaseID    sql.NullString
+			settledAccountID  sql.NullInt64
+			settledTotalCost  sql.NullFloat64
+			settledStatusCode sql.NullInt64
+			settledCreatedAt  time.Time
+		)
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT lease_id::text, account_id, total_cost, status_code, created_at
+			FROM berth_landing_node_grant_usage
+			WHERE receipt_id = $1`, receipt.ReceiptID).Scan(
+			&settledLeaseID, &settledAccountID, &settledTotalCost, &settledStatusCode, &settledCreatedAt,
+		); qErr != nil {
+			return nil, qErr
+		}
 		var gMax, gUsed, gRes int64
 		var gStatus string
 		_ = tx.QueryRowContext(ctx, `
@@ -1491,6 +1515,11 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 			GrantUsedBytes:      gUsed,
 			GrantRemainingBytes: rem,
 			Status:              gStatus,
+			SettledLeaseID:      strings.TrimSpace(settledLeaseID.String),
+			SettledAccountID:    settledAccountID.Int64,
+			SettledTotalCost:    settledTotalCost.Float64,
+			SettledStatusCode:   int(settledStatusCode.Int64),
+			SettledCreatedAt:    settledCreatedAt,
 		}, nil
 	}
 	if err != nil {
@@ -1549,6 +1578,10 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 	if gMax > 0 {
 		rem = clampNonNegativeInt64(gMax - gUsed - gRes)
 	}
+	settledAt := time.Now()
+	if receipt.CreatedAtUnix > 0 {
+		settledAt = time.Unix(receipt.CreatedAtUnix, 0)
+	}
 	return &GrantUsageCommitResult{
 		ReceiptID:           receipt.ReceiptID,
 		GrantID:             receipt.GrantID,
@@ -1557,6 +1590,11 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 		GrantUsedBytes:      gUsed,
 		GrantRemainingBytes: rem,
 		Status:              gStatus,
+		SettledLeaseID:      strings.TrimSpace(receipt.LeaseID),
+		SettledAccountID:    receipt.AccountID,
+		SettledTotalCost:    receipt.TotalCost,
+		SettledStatusCode:   receipt.StatusCode,
+		SettledCreatedAt:    settledAt,
 	}, nil
 }
 
@@ -2088,16 +2126,25 @@ func (m *MemoryLandingGrantStore) CommitGrantUsageReceipt(_ context.Context, rec
 	if g.NodeID != receipt.NodeID {
 		return nil, ErrLandingGrantForbidden
 	}
-	if _, dup := m.seenReceipts[receipt.ReceiptID]; dup {
+	if prev, dup := m.seenReceipts[receipt.ReceiptID]; dup {
 		g.computeRemaining()
+		prevAt := time.Now()
+		if prev.CreatedAtUnix > 0 {
+			prevAt = time.Unix(prev.CreatedAtUnix, 0)
+		}
 		return &GrantUsageCommitResult{
 			ReceiptID:           receipt.ReceiptID,
-			GrantID:             receipt.GrantID,
+			GrantID:             prev.GrantID,
 			Duplicate:           true,
 			ChargedBytes:        0,
 			GrantUsedBytes:      g.UsedBytes,
 			GrantRemainingBytes: g.RemainingBytes,
 			Status:              g.Status,
+			SettledLeaseID:      strings.TrimSpace(prev.LeaseID),
+			SettledAccountID:    prev.AccountID,
+			SettledTotalCost:    prev.TotalCost,
+			SettledStatusCode:   prev.StatusCode,
+			SettledCreatedAt:    prevAt,
 		}, nil
 	}
 
@@ -2117,6 +2164,10 @@ func (m *MemoryLandingGrantStore) CommitGrantUsageReceipt(_ context.Context, rec
 	}
 	m.zones.mu.Unlock()
 
+	curAt := time.Now()
+	if receipt.CreatedAtUnix > 0 {
+		curAt = time.Unix(receipt.CreatedAtUnix, 0)
+	}
 	return &GrantUsageCommitResult{
 		ReceiptID:           receipt.ReceiptID,
 		GrantID:             receipt.GrantID,
@@ -2125,5 +2176,10 @@ func (m *MemoryLandingGrantStore) CommitGrantUsageReceipt(_ context.Context, rec
 		GrantUsedBytes:      g.UsedBytes,
 		GrantRemainingBytes: g.RemainingBytes,
 		Status:              g.Status,
+		SettledLeaseID:      strings.TrimSpace(receipt.LeaseID),
+		SettledAccountID:    receipt.AccountID,
+		SettledTotalCost:    receipt.TotalCost,
+		SettledStatusCode:   receipt.StatusCode,
+		SettledCreatedAt:    curAt,
 	}, nil
 }

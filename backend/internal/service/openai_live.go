@@ -381,10 +381,12 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 		mappingTTL := mappingLifetime + 5*time.Minute
 		if saveErr := store.SaveLiveCall(ctx, record, mappingTTL); saveErr != nil {
-			// Upstream media call ALREADY exists at the provider: DO NOT release capacity
-			// immediately! Hand off keepalive directly into active close-confirmation +
-			// provider-hard-expiry finalization so capacity stays accounted until confirmed closed.
-			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, true)
+			// Upstream media call ALREADY exists at the provider and SaveLiveCall may have
+			// committed `pending` before the reply dropped: hand off with
+			// releaseDirectlyIfUnstored=false so confirmLiveCloseAndFinalizeWithHandoff marks
+			// admission `closing`, retries provider close (even if key is absent), and finalizes
+			// (releasing lease + logging usage if stored, or releasing lease idempotently if absent).
+			go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopCreateKeepAlive, false)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
 		// Re-verify Live lease ownership AFTER SaveLiveCall too: execute the synchronous
@@ -862,6 +864,18 @@ func (s *OpenAIGatewayService) startLiveLeaseKeepAlive(record *LiveCallRecord) (
 	return stop, lostCh, doneCh
 }
 
+// boundedHardExpiryCtx returns a Redis operation context capped at the earlier of
+// `now + liveRedisOperationTimeout` and `hardExpiry`. Using an absolute deadline ensures
+// that if `hardExpiry` elapses concurrently, the returned context is immediately expired
+// instead of granting a fresh liveRedisOperationTimeout window.
+func boundedHardExpiryCtx(hardExpiry time.Time) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(liveRedisOperationTimeout)
+	if !hardExpiry.IsZero() && hardExpiry.Before(deadline) {
+		deadline = hardExpiry
+	}
+	return context.WithDeadline(context.Background(), deadline)
+}
+
 // handoffFromProxyWithKeepAlive releases the proxy controller token and guarantees continuous
 // Live lease renewal across EVERY outcome — including failed Redis ReleaseLiveController where
 // the mapping remains marked `proxy` and a plain observeLiveCall would exit without claiming!
@@ -872,7 +886,10 @@ func (s *OpenAIGatewayService) handoffFromProxyWithKeepAlive(
 	runErr error,
 	stopHandoff func(),
 ) {
-	released, relErr := store.ReleaseLiveController(context.Background(), record.CallHash, owner)
+	hardExpiry := s.liveProviderHardExpiry(record)
+	relCtx, relCancel := boundedHardExpiryCtx(hardExpiry)
+	released, relErr := store.ReleaseLiveController(relCtx, record.CallHash, owner)
+	relCancel()
 	if liveSessionEnded(runErr) || !time.Now().Before(record.ExpiresAt) {
 		go s.confirmLiveCloseAndFinalizeWithHandoff(record, stopHandoff, false)
 		return
@@ -886,7 +903,9 @@ func (s *OpenAIGatewayService) handoffFromProxyWithKeepAlive(
 		return
 	}
 	if !released {
-		ctrl, gErr := store.GetLiveController(context.Background(), record.CallHash)
+		getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
+		ctrl, gErr := store.GetLiveController(getCtx, record.CallHash)
+		getCancel()
 		if errors.Is(gErr, ErrLiveCallNotFound) ||
 			(gErr == nil && (ctrl == LiveControllerClosed || ctrl == LiveControllerClosing || ctrl == LiveControllerProxy || ctrl == LiveControllerObserver)) {
 			if stopHandoff != nil {
@@ -1353,18 +1372,11 @@ func (s *OpenAIGatewayService) confirmLiveCloseAndFinalizeWithHandoff(
 	}
 	store, _ := s.liveStore()
 	hardExpiry := s.liveProviderHardExpiry(record)
-	boundedRedisCtx := func() (context.Context, context.CancelFunc) {
-		timeout := liveRedisOperationTimeout
-		if rem := time.Until(hardExpiry); rem > 0 && rem < timeout {
-			timeout = rem
-		}
-		return context.WithTimeout(context.Background(), timeout)
-	}
 	markAdmissionClosing := func() {
 		if releaseDirectlyIfUnstored || store == nil {
 			return
 		}
-		ctx, cancel := boundedRedisCtx()
+		ctx, cancel := boundedHardExpiryCtx(hardExpiry)
 		_, _ = store.MarkLiveCallClosing(ctx, record.CallHash)
 		cancel()
 	}
@@ -1386,12 +1398,14 @@ func (s *OpenAIGatewayService) confirmLiveCloseAndFinalizeWithHandoff(
 				return
 			case <-retryTicker.C:
 				if !releaseDirectlyIfUnstored && store != nil && time.Now().Before(hardExpiry) {
-					getCtx, getCancel := boundedRedisCtx()
+					getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 					ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 					getCancel()
-					// Exit early ONLY when provider finalization actually completed (`closed` or gone);
-					// `closing` means admission is blocked while THIS worker continues provider close retries!
-					if errors.Is(err, ErrLiveCallNotFound) || (err == nil && ctrl == LiveControllerClosed) {
+					// Exit early ONLY when provider finalization is affirmatively confirmed
+					// (`closed`). NEVER exit on ErrLiveCallNotFound (missing/evicted Redis
+					// mapping) or `closing` — we still hold `record` and MUST keep renewing
+					// the lease and retrying provider teardown until confirmed or hardExpiry!
+					if err == nil && ctrl == LiveControllerClosed {
 						return
 					}
 					if err == nil && ctrl != LiveControllerClosing {
@@ -1554,16 +1568,11 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 					anyReleased := false
 					var remaining []string
 					for i, owner := range pendingOwners {
-						rem := time.Until(hardExpiry)
-						if rem <= 0 {
+						if !time.Now().Before(hardExpiry) {
 							remaining = append(remaining, pendingOwners[i:]...)
 							break
 						}
-						opTimeout := liveRedisOperationTimeout
-						if rem < opTimeout {
-							opTimeout = rem
-						}
-						relCtx, relCancel := context.WithTimeout(context.Background(), opTimeout)
+						relCtx, relCancel := boundedHardExpiryCtx(hardExpiry)
 						released, relErr := store.ReleaseLiveController(relCtx, record.CallHash, owner)
 						relCancel()
 						if relErr != nil {
@@ -1591,12 +1600,8 @@ func (s *OpenAIGatewayService) runAmbiguousClaimRecovery(
 							continue
 						}
 					} else if ownersEmpty {
-						if rem := time.Until(hardExpiry); rem > 0 {
-							getTimeout := liveRedisOperationTimeout
-							if rem < getTimeout {
-								getTimeout = rem
-							}
-							getCtx, getCancel := context.WithTimeout(context.Background(), getTimeout)
+						if time.Now().Before(hardExpiry) {
+							getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 							ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 							getCancel()
 							if errors.Is(err, ErrLiveCallNotFound) ||
@@ -1687,15 +1692,8 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 				}
 			case <-retryTicker.C:
 				if store != nil && time.Now().Before(hardExpiry) {
-					boundedCtx := func() (context.Context, context.CancelFunc) {
-						opTimeout := liveRedisOperationTimeout
-						if rem := time.Until(hardExpiry); rem > 0 && rem < opTimeout {
-							opTimeout = rem
-						}
-						return context.WithTimeout(context.Background(), opTimeout)
-					}
 					if staleProxyOwner != "" {
-						relCtx, relCancel := boundedCtx()
+						relCtx, relCancel := boundedHardExpiryCtx(hardExpiry)
 						released, relErr := store.ReleaseLiveController(relCtx, record.CallHash, staleProxyOwner)
 						relCancel()
 						if relErr == nil {
@@ -1707,7 +1705,7 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 								}
 								staleProxyOwner = ""
 							} else if time.Now().Before(hardExpiry) {
-								getCtx, getCancel := boundedCtx()
+								getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 								ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 								getCancel()
 								if errors.Is(err, ErrLiveCallNotFound) ||
@@ -1725,7 +1723,7 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiryWithOwner(
 							}
 						}
 					} else {
-						getCtx, getCancel := boundedCtx()
+						getCtx, getCancel := boundedHardExpiryCtx(hardExpiry)
 						ctrl, err := store.GetLiveController(getCtx, record.CallHash)
 						getCancel()
 						if errors.Is(err, ErrLiveCallNotFound) {
@@ -1825,7 +1823,22 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 	ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
 	first, err := store.MarkLiveCallClosed(ctx, record.CallHash, liveClosedRecordTTL)
 	cancel()
-	if err != nil || !first {
+	if err != nil {
+		// Ambiguous Redis reply (MarkLiveCallClosed may already have committed `closed`
+		// so a retry would receive first=false): release the Live lease idempotently by
+		// leaseID so confirmed closed capacity is never stranded for 60s!
+		s.releaseLiveLease(record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)
+		return
+	}
+	if !first {
+		// If the Redis mapping disappeared (evicted or SaveLiveCall never persisted),
+		// still release the Live lease idempotently so confirmed closed capacity is freed!
+		chkCtx, chkCancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
+		_, gErr := store.GetLiveController(chkCtx, record.CallHash)
+		chkCancel()
+		if errors.Is(gErr, ErrLiveCallNotFound) {
+			s.releaseLiveLease(record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)
+		}
 		return
 	}
 	s.releaseLiveLease(record.AccountID, record.ParentAccountID, record.UserID, record.APIKeyID, record.LeaseID)

@@ -100,6 +100,10 @@ func OpenGrantWAL(path string) (*GrantWAL, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	w.file = f
 	return w, nil
 }
@@ -748,9 +752,16 @@ func (w *GrantWAL) Compact() error {
 		w.file = nil
 	}
 	if err := os.Rename(tmpPath, w.path); err != nil {
+		// Best-effort restore writer handle on failed rename so original WAL remains usable.
+		if rf, rErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o600); rErr == nil {
+			w.file = rf
+		}
 		return err
 	}
 	if err := syncDir(filepath.Dir(w.path)); err != nil {
+		if rf, rErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o600); rErr == nil {
+			w.file = rf
+		}
 		return err
 	}
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

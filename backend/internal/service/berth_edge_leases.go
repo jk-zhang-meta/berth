@@ -1399,6 +1399,8 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 			}
 		}
 		eventAt := s.prepareEdgeReceiptTelemetry(ctx, &r)
+		grantSettled := false
+		var settledRes *GrantUsageCommitResult
 		if r.GrantID > 0 && s.grants != nil {
 			res, err := s.grants.CommitGrantUsageReceipt(ctx, r)
 			if err != nil {
@@ -1409,15 +1411,35 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 				}
 				return acked, err
 			}
+			grantSettled = true
+			settledRes = res
 			if res != nil && !res.Duplicate {
 				anyCommitted = true
 			}
 		} else {
 			anyCommitted = true
 		}
-		// Execute marketplace buyer balance / quota debit ONLY AFTER grant settlement succeeds
-		// (idempotently keyed by receipt_id) so a settlement rejection can NEVER debit a buyer!
-		s.applyEdgeMarketplaceOrderDebit(ctx, &r, eventAt)
+		// Execute marketplace buyer balance / quota debit STRICTLY AFTER successful grant
+		// settlement (NEVER reachable for GrantID == 0 or s.grants == nil!). On duplicate
+		// receipt replay, bill strictly from the immutable settled receipt returned by
+		// CommitGrantUsageReceipt so a conflicting replay can NEVER charge a second order,
+		// and NEVER ACK the receipt if the debit transaction fails!
+		if grantSettled {
+			billingReceipt := r
+			billingEventAt := eventAt
+			if settledRes != nil && settledRes.Duplicate {
+				billingReceipt.LeaseID = settledRes.SettledLeaseID
+				billingReceipt.AccountID = settledRes.SettledAccountID
+				billingReceipt.TotalCost = settledRes.SettledTotalCost
+				billingReceipt.StatusCode = settledRes.SettledStatusCode
+				if !settledRes.SettledCreatedAt.IsZero() {
+					billingEventAt = settledRes.SettledCreatedAt
+				}
+			}
+			if err := s.applyEdgeMarketplaceOrderDebit(ctx, &billingReceipt, billingEventAt); err != nil {
+				return acked, err
+			}
+		}
 		acked = append(acked, r.ReceiptID)
 	}
 	if anyCommitted || len(acked) > 0 {

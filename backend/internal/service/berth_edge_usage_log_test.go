@@ -217,4 +217,74 @@ func TestIngestUsageOutbox_PreDebitValidationAndSettlementRejectionNeverDebitBuy
 	require.ErrorIs(t, err, ErrLandingGrantForbidden)
 	require.Empty(t, acked)
 	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 5) GrantID == 0 skips grant settlement -> MUST NEVER reach buyer marketplace debit!
+	failStore.commitErr = nil
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("11111111-1111-4111-8111-111111111111").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	// Notice: ZERO marketplace debit queries expected when GrantID == 0!
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-zero-grant-no-debit", NodeID: node1.ID, GrantID: 0,
+		AccountID: 24, LeaseID: "11111111-1111-4111-8111-111111111111",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 100, TotalCost: 1.25,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rcpt-zero-grant-no-debit"}, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// 6) Duplicate receipt replay with a CONFLICTING second LeaseID MUST bill using the
+	//    IMMUTABLE original settled LeaseID (NEVER charging the conflicting second order!),
+	//    AND if marketplace debit fails, IngestUsageOutbox MUST NOT ACK the receipt!
+	// First settle original receipt with lease A (no marketplace order -> debit returns nil -> ACKed).
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	mock.ExpectQuery(`SELECT marketplace_order_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+		WithArgs("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").
+		WillReturnRows(sqlmock.NewRows([]string{"marketplace_order_id"}).AddRow(nil))
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-immutable-settled", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 50, TotalCost: 2.00,
+	}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rcpt-immutable-settled"}, acked)
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// Replay the SAME receipt_id with a CONFLICTING LeaseID (bbbb...) -> billing query MUST
+	// look up the IMMUTABLE original lease (aaaa...), AND when that DB query fails, receipt MUST NOT be ACKed!
+	mock.ExpectQuery(`SELECT rate_multiplier FROM accounts WHERE id = \$1`).
+		WithArgs(int64(24)).
+		WillReturnRows(sqlmock.NewRows([]string{"rate_multiplier"}).AddRow(1.0))
+	mock.ExpectExec(`UPDATE accounts\s+SET last_used_at`).
+		WithArgs(int64(24), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT COALESCE\(o\.usage_rate_multiplier, 1\.0\)`).
+		WithArgs("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").
+		WillReturnRows(sqlmock.NewRows([]string{"usage_rate_multiplier"}).AddRow(1.0))
+	// Must query ORIGINAL settled lease aaaa... (NOT conflicting bbbb...!), and propagate DB error!
+	mock.ExpectQuery(`SELECT marketplace_order_id\s+FROM berth_work_session_leases\s+WHERE lease_id = \$1`).
+		WithArgs("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").
+		WillReturnError(ErrLandingGrantInvalid)
+	acked, err = leaseSvc.IngestUsageOutbox(ctx, node1.ID, []edgeproto.UsageReceipt{{
+		ReceiptID: "rcpt-immutable-settled", NodeID: node1.ID, GrantID: grantNode1.ID,
+		AccountID: 24, LeaseID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		StatusCode: 200, RequestCount: 1, TotalBytes: 50, TotalCost: 99.00,
+	}})
+	require.ErrorIs(t, err, ErrLandingGrantInvalid)
+	require.Empty(t, acked, "failed marketplace debit must NOT ACK receipt")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
