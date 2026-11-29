@@ -509,4 +509,43 @@ func TestGrantWALTornTailTruncationAndSettledDebitBounds(t *testing.T) {
 	if _, err := OpenGrantWAL(danglingLink); err == nil {
 		t.Fatalf("OpenGrantWAL MUST reject live final-component symlink")
 	}
+
+	// R22 P1 regression: failed GrantWAL.Compact rename MUST NOT create an empty WAL file
+	// via O_CREATE; an absent destination stays absent, w.file stays nil (closed), and the
+	// next grant mutation fails closed!
+	absentPath := filepath.Join(dir, "absent-grant-existing-only.wal")
+	if _, err := openWALAppendExistingNoFollow(absentPath); !os.IsNotExist(err) {
+		t.Fatalf("openWALAppendExistingNoFollow on absent path must return ErrNotExist, got %v", err)
+	}
+	if _, err := os.Lstat(absentPath); !os.IsNotExist(err) {
+		t.Fatalf("openWALAppendExistingNoFollow MUST NOT create absent WAL file")
+	}
+	compactFailDir := filepath.Join(dir, "grant-compact-fail")
+	compactFailPath := filepath.Join(compactFailDir, "grant.wal")
+	gwFail, err := OpenGrantWAL(compactFailPath)
+	if err != nil {
+		t.Fatalf("OpenGrantWAL compactFail: %v", err)
+	}
+	if err := gwFail.AddSlice("s-compact-fail", 21, 1024, time.Time{}); err != nil {
+		t.Fatalf("AddSlice compactFail: %v", err)
+	}
+	// Replace live WAL pathname with a directory so os.Rename fails after w.file is closed!
+	if err := os.Remove(compactFailPath); err != nil {
+		t.Fatalf("remove compactFailPath: %v", err)
+	}
+	if err := os.Mkdir(compactFailPath, 0o700); err != nil {
+		t.Fatalf("mkdir obstructing compactFailPath: %v", err)
+	}
+	if err := gwFail.Compact(); err == nil {
+		t.Fatalf("expected GrantWAL.Compact rename into obstructing dir to fail")
+	}
+	if gwFail.file != nil {
+		t.Fatalf("failed GrantWAL.Compact rename must leave writer closed (w.file == nil)")
+	}
+	if _, err := gwFail.PreDebit(21, 64, time.Now()); err == nil {
+		t.Fatalf("grant mutation after failed Compact with closed writer MUST return an error")
+	}
+	_ = os.Remove(compactFailPath)
+	_ = os.Remove(compactFailPath + ".compact.tmp")
+	_ = gwFail.Close()
 }

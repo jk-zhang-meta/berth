@@ -756,7 +756,7 @@ func (w *GrantWAL) Compact() error {
 		// Best-effort restore writer handle on failed rename ONLY when the existing WAL inode
 		// was previously durably synced (never reopen a prior unsynced replacement inode!).
 		if !w.needsDirSync {
-			if rf, rErr := openWALAppendNoFollow(w.path); rErr == nil {
+			if rf, rErr := openWALAppendExistingNoFollow(w.path); rErr == nil {
 				w.file = rf
 			}
 		}
@@ -770,7 +770,7 @@ func (w *GrantWAL) Compact() error {
 		return err
 	}
 	w.needsDirSync = false
-	f, err := openWALAppendNoFollow(w.path)
+	f, err := openWALAppendExistingNoFollow(w.path)
 	if err != nil {
 		return err
 	}
