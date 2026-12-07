@@ -483,7 +483,7 @@
       </template>
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="reload" />
+    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
@@ -646,25 +646,6 @@ const showImportData = ref(false)
 const showExportDataDialog = ref(false)
 const includeProxyOnExport = ref(true)
 const showBulkEdit = ref(false)
-
-const refreshProxies = async () => {
-  try {
-    if (typeof adminAPI.proxies?.getAllWithCount === 'function') {
-      proxies.value = await adminAPI.proxies.getAllWithCount()
-    } else if (typeof adminAPI.proxies?.getAll === 'function') {
-      proxies.value = await adminAPI.proxies.getAll()
-    }
-  } catch (error) {
-    console.error('Failed to refresh proxies:', error)
-  }
-}
-
-
-watch([showCreate, showEdit, showBulkEdit], ([createOpen, editOpen, bulkOpen]) => {
-  if (createOpen || editOpen || bulkOpen) {
-    void refreshProxies()
-  }
-})
 const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
 const showTempUnsched = ref(false)
 const showDeleteDialog = ref(false)
@@ -674,6 +655,41 @@ const showTest = ref(false)
 const showStats = ref(false)
 const showErrorPassthrough = ref(false)
 const showTLSFingerprintProfiles = ref(false)
+
+// Proxy account counts change whenever accounts are created, deleted, imported
+// or rebound, so reload them each time a proxy-picking dialog opens. Only a
+// response newer than the last applied one is used, so a slow older response
+// never overwrites fresher counts, while a failed newer request does not
+// discard an older success; a failed refresh keeps the previous list.
+let proxiesLoadSeq = 0
+let proxiesAppliedSeq = 0
+const loadProxies = async (): Promise<void> => {
+  const seq = ++proxiesLoadSeq
+  try {
+    const list: AccountProxy[] =
+      typeof adminAPI.proxies?.getAllWithCount === 'function'
+        ? await adminAPI.proxies.getAllWithCount()
+        : typeof adminAPI.proxies?.getAll === 'function'
+          ? await adminAPI.proxies.getAll()
+          : []
+    if (seq > proxiesAppliedSeq) {
+      proxiesAppliedSeq = seq
+      proxies.value = list
+    }
+  } catch (error: unknown) {
+    console.error('Failed to load proxies:', error)
+  }
+}
+watch([showCreate, showEdit, showBulkEdit], (open: boolean[], wasOpen: boolean[] | undefined) => {
+  if (open.some((isOpen: boolean, i: number) => isOpen && !wasOpen?.[i])) void loadProxies()
+})
+// Batch creation can partially succeed and keep the dialog open for the
+// remaining items, so refresh counts on every successful creation too.
+const handleAccountsCreated = (): void => {
+  void reload()
+  void loadProxies()
+}
+
 const edAcc = ref<Account | null>(null)
 const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
@@ -1231,7 +1247,6 @@ const load = async (options: AccountLoadOptions = {}) => {
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = false
   requestParams.lite = '1'
-  void refreshProxies()
   await baseLoad()
   if (options.refreshTodayStats !== false) {
     await refreshTodayStatsBatch(options.forceTodayStats ? { force: true } : undefined)
@@ -1243,7 +1258,6 @@ const reload = async () => {
   hasPendingListSync.value = false
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = false
-  void refreshProxies()
   await baseReload()
   await refreshTodayStatsBatch()
 }
@@ -2663,22 +2677,13 @@ onMounted(async () => {
 
   load()
   if (authStore.isAdmin) loadUpstreamBillingProbeGlobalState()
-  const [proxiesResult, groupsResult, usersResult] = await Promise.allSettled([
-    typeof adminAPI.proxies?.getAllWithCount === 'function'
-      ? adminAPI.proxies.getAllWithCount()
-      : typeof adminAPI.proxies?.getAll === 'function'
-        ? adminAPI.proxies.getAll()
-        : Promise.resolve([]),
+  const [, groupsResult, usersResult] = await Promise.allSettled([
+    loadProxies(),
     authStore.isAdmin ? adminAPI.groups.getAll() : Promise.resolve([]),
     authStore.isAdmin && typeof adminAPI.users?.list === 'function'
       ? adminAPI.users.list(1, 200)
       : Promise.resolve({ items: [] })
   ])
-  if (proxiesResult.status === 'fulfilled') {
-    proxies.value = proxiesResult.value
-  } else {
-    console.error('Failed to load proxies:', proxiesResult.reason)
-  }
   if (groupsResult.status === 'fulfilled') {
     groups.value = groupsResult.value
   } else {

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/imroc/req/v3"
@@ -682,24 +683,27 @@ func TestRefreshIfNeeded_RequestPathDBRereadMissingGrokRefreshCredentialReturnsP
 }
 
 func TestRefreshIfNeeded_LateSuccessAfterDeadlinePersistsWithWithoutCancel(t *testing.T) {
-	account := &Account{ID: 85, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive}
-	repo := &refreshAPIAccountRepo{account: account}
-	executor := &refreshAPIExecutorStub{
-		needsRefresh: true,
-		credentials:  map[string]any{"access_token": "late-token", "refresh_token": "rotated-rt"},
-		delay:        30 * time.Millisecond,
-	}
-	api := NewOAuthRefreshAPI(repo, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		account := &Account{ID: 85, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive}
+		repo := &refreshAPIAccountRepo{account: account}
+		executor := &refreshAPIExecutorStub{
+			needsRefresh: true,
+			credentials:  map[string]any{"access_token": "late-token", "refresh_token": "rotated-rt"},
+			delay:        30 * time.Millisecond,
+		}
+		api := NewOAuthRefreshAPI(repo, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
 
-	result, err := api.RefreshIfNeeded(ctx, account, executor, time.Hour)
+		result, err := api.RefreshIfNeeded(ctx, account, executor, time.Hour)
 
-	require.NoError(t, err)
-	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-	require.NotNil(t, result)
-	require.True(t, result.Refreshed)
-	require.Equal(t, 1, repo.updateCredentialsCalls, "rotated credentials must persist via detached WithoutCancel context")
+		require.Equal(t, 1, executor.refreshCalls, "the deadline must expire during the provider call")
+		require.NoError(t, err)
+		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+		require.NotNil(t, result)
+		require.True(t, result.Refreshed)
+		require.Equal(t, 1, repo.updateCredentialsCalls, "rotated credentials must persist via detached WithoutCancel context")
+	})
 }
 
 type openAIRotationClientStub struct {

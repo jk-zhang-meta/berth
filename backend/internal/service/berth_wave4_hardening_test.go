@@ -81,7 +81,7 @@ func TestWave4_K4_IdempotentGrantSliceAndCrossNodeReceiptCheck(t *testing.T) {
 			WithArgs(int64(5)).
 			WillReturnRows(sqlmock.NewRows([]string{"node_id", "reserved_bytes"}).AddRow(int64(2), int64(0)))
 		mock.ExpectQuery("INSERT INTO berth_landing_node_grant_usage").
-			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(1)))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "total_cost"}).AddRow(int64(1), float64(0)))
 		mock.ExpectExec("UPDATE berth_edge_nodes\\s+SET used_bytes_month = used_bytes_month \\+ \\$2,\\s+reserved_bytes_month = GREATEST\\(0, reserved_bytes_month - \\$3\\)").
 			WithArgs(int64(2), int64(500), int64(0)).
 			WillReturnResult(sqlmock.NewResult(0, 1))

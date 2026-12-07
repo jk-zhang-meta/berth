@@ -73,6 +73,13 @@ func Classify403Action(body []byte) Forbidden403Class {
 	} else {
 		appendStr(payload["error"])
 	}
+	if respObj, ok := payload["response"].(map[string]any); ok {
+		if errObj, ok := respObj["error"].(map[string]any); ok {
+			appendStr(errObj["code"])
+			appendStr(errObj["type"])
+			appendStr(errObj["message"])
+		}
+	}
 	appendStr(payload["code"])
 	appendStr(payload["type"])
 	appendStr(payload["message"])

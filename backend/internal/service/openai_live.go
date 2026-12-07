@@ -205,6 +205,12 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 
 		account := selection.Account
+		if modErr := checkAccountModerationHook(ctx, account.ID); modErr != nil {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			return nil, modErr
+		}
 		effectiveAccountCap := account.Concurrency
 		var parentAccountID int64
 		var parentAccountCap int
@@ -232,7 +238,6 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 				}
 			}
 		}
-
 		leaseID := generateRequestID()
 		var acquired bool
 		var acquireErr error
