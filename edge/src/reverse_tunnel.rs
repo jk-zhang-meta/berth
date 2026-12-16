@@ -26,7 +26,9 @@ use tracing::{info, warn};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 use crate::config::normalize_listen_addr;
+use crate::fabric::{FabricBridge, dial_tcp_with_fallback, make_destination_route_id};
 use crate::proto::{NonceGuard, now_unix};
+use fabric_proto::{LinkDirection, NetworkScope};
 
 pub type EdgeBody = BoxBody<Bytes, hyper::Error>;
 
@@ -616,6 +618,7 @@ pub struct ReverseTunnelClient {
     peer_keys: RwLock<HashMap<i64, VerifyingKey>>,
     generation: AtomicU64,
     connected: AtomicBool,
+    fabric: Option<Arc<FabricBridge>>,
 }
 
 impl ReverseTunnelClient {
@@ -624,6 +627,16 @@ impl ReverseTunnelClient {
         priv_key: SigningKey,
         hub_addr: String,
         peer_keys: HashMap<i64, VerifyingKey>,
+    ) -> Arc<Self> {
+        Self::new_with_fabric(node_id, priv_key, hub_addr, peer_keys, None)
+    }
+
+    pub fn new_with_fabric(
+        node_id: i64,
+        priv_key: SigningKey,
+        hub_addr: String,
+        peer_keys: HashMap<i64, VerifyingKey>,
+        fabric: Option<Arc<FabricBridge>>,
     ) -> Arc<Self> {
         // Seed initial generation from current unix milliseconds so restarts ALWAYS
         // produce a strictly higher generation than any previous process run!
@@ -639,6 +652,7 @@ impl ReverseTunnelClient {
             peer_keys: RwLock::new(peer_keys),
             generation: AtomicU64::new(seed_gen),
             connected: AtomicBool::new(false),
+            fabric,
         })
     }
 
@@ -714,11 +728,23 @@ impl ReverseTunnelClient {
             anyhow::bail!("waiting for peer public keys before BRT2 dial");
         }
 
-        let mut conn = tokio::time::timeout(
+        let route_id = make_destination_route_id(
+            &format!("berth-rev-hub-{}", self.node_id),
+            "berth-rev-hub",
+            &self.hub_addr,
+            LinkDirection::Unidirectional,
+            NetworkScope::ReverseTunnel,
+        );
+        let mut conn = dial_tcp_with_fallback(
+            self.fabric.as_deref(),
+            &route_id,
+            "berth-rev-hub",
+            &self.hub_addr,
+            LinkDirection::Unidirectional,
+            NetworkScope::ReverseTunnel,
             Duration::from_secs(10),
-            TcpStream::connect(&self.hub_addr),
         )
-        .await??;
+        .await?;
         let _ = conn.set_nodelay(true);
 
         let gen_id = self.generation.fetch_add(1, Ordering::AcqRel) + 1;

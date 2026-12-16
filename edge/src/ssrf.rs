@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fabric_proto::{LinkDirection, NetworkScope};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use thiserror::Error;
@@ -10,6 +11,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use url::Url;
+
+use crate::fabric::{
+    FabricBridge, dial_tcp_with_fallback, make_destination_route_id, sanitize_node_id,
+};
 
 /// Legacy reference list of common provider HTTPS authorities.
 /// By default, `CompatSsrfGuard` allows any public HTTPS/WSS domain (blocking private IPs,
@@ -118,6 +123,7 @@ pub struct CompatSsrfGuard {
     allowed_authorities: HashSet<String>,
     test_allow_loopback: HashSet<String>,
     dial_timeout: Duration,
+    fabric: Option<Arc<FabricBridge>>,
 }
 
 impl CompatSsrfGuard {
@@ -152,7 +158,21 @@ impl CompatSsrfGuard {
             allowed_authorities: allowed,
             test_allow_loopback: test_allowed,
             dial_timeout: Duration::from_secs(15),
+            fabric: None,
         }
+    }
+
+    /// Attaches an optional `FabricBridge` used ONLY AFTER SSRF validation and single-resolve
+    /// public IPv4 checks succeed.
+    pub fn with_fabric(mut self, fabric: Arc<FabricBridge>) -> Self {
+        self.fabric = Some(fabric);
+        self
+    }
+
+    /// Attaches an optional `FabricBridge` when present.
+    pub fn with_optional_fabric(mut self, fabric: Option<Arc<FabricBridge>>) -> Self {
+        self.fabric = fabric;
+        self
     }
 
     pub fn is_test_allowed(&self, authority: &str) -> bool {
@@ -292,10 +312,37 @@ impl CompatSsrfGuard {
     pub async fn dial_validated_tcp(&self, host: &str, port: u16) -> Result<TcpStream, SsrfError> {
         let ip = self.resolve_and_validate_ipv4(host, port).await?;
         let target = SocketAddr::V4(SocketAddrV4::new(ip, port));
-        let stream = tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
+        let direct_addr = target.to_string();
+        let egress_fabric = self
+            .fabric
+            .as_deref()
+            .filter(|fb| fb.proxy_egress_enabled());
+        let stream = if let Some(fb) = egress_fabric {
+            let target_node_id = sanitize_node_id("upstream", host);
+            let route_id = make_destination_route_id(
+                "berth-egress",
+                &target_node_id,
+                &direct_addr,
+                LinkDirection::Unidirectional,
+                NetworkScope::PublicInternet,
+            );
+            dial_tcp_with_fallback(
+                Some(fb),
+                &route_id,
+                &target_node_id,
+                &direct_addr,
+                LinkDirection::Unidirectional,
+                NetworkScope::PublicInternet,
+                self.dial_timeout,
+            )
             .await
-            .map_err(|_| SsrfError::Dial(format!("connect timeout to {host}:{port}")))?
-            .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))?;
+            .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))?
+        } else {
+            tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
+                .await
+                .map_err(|_| SsrfError::Dial(format!("connect timeout to {host}:{port}")))?
+                .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))?
+        };
         let _ = stream.set_nodelay(true);
         Ok(stream)
     }
@@ -316,10 +363,37 @@ impl CompatSsrfGuard {
         }
         let ip = self.resolve_host_ipv4_inner(&host_lc, port, test_ok).await?;
         let target = SocketAddr::V4(SocketAddrV4::new(ip, port));
-        let stream = tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
+        let direct_addr = target.to_string();
+        let egress_fabric = self
+            .fabric
+            .as_deref()
+            .filter(|fb| fb.proxy_egress_enabled());
+        let stream = if let Some(fb) = egress_fabric {
+            let target_node_id = sanitize_node_id("upstream", &host_lc);
+            let route_id = make_destination_route_id(
+                "berth-connect",
+                &target_node_id,
+                &direct_addr,
+                LinkDirection::Unidirectional,
+                NetworkScope::PublicInternet,
+            );
+            dial_tcp_with_fallback(
+                Some(fb),
+                &route_id,
+                &target_node_id,
+                &direct_addr,
+                LinkDirection::Unidirectional,
+                NetworkScope::PublicInternet,
+                self.dial_timeout,
+            )
             .await
-            .map_err(|_| SsrfError::Dial(format!("connect timeout to {addr}")))?
-            .map_err(|e| SsrfError::Dial(format!("connect {addr}: {e}")))?;
+            .map_err(|e| SsrfError::Dial(format!("connect {addr}: {e}")))?
+        } else {
+            tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
+                .await
+                .map_err(|_| SsrfError::Dial(format!("connect timeout to {addr}")))?
+                .map_err(|e| SsrfError::Dial(format!("connect {addr}: {e}")))?
+        };
         let _ = stream.set_nodelay(true);
         Ok((stream, host_lc))
     }

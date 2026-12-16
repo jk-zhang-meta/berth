@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
+use fabric_proto::{LinkDirection, NetworkScope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::config::normalize_listen_addr;
+use crate::fabric::{FabricBridge, dial_tcp_with_fallback, make_destination_route_id};
 use crate::proto::{encode_bhe1, now_unix};
 
 const DEFAULT_MAX_CONNS: usize = 1024;
@@ -28,10 +30,20 @@ pub struct MgmtEntryProxy {
     idle_timeout: Duration,
     active_total: AtomicUsize,
     per_source: Mutex<HashMap<IpAddr, usize>>,
+    fabric: Option<Arc<FabricBridge>>,
 }
 
 impl MgmtEntryProxy {
     pub fn new(node_id: i64, priv_key: SigningKey, central_target: String) -> Arc<Self> {
+        Self::new_with_fabric(node_id, priv_key, central_target, None)
+    }
+
+    pub fn new_with_fabric(
+        node_id: i64,
+        priv_key: SigningKey,
+        central_target: String,
+        fabric: Option<Arc<FabricBridge>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             node_id,
             priv_key,
@@ -42,6 +54,7 @@ impl MgmtEntryProxy {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             active_total: AtomicUsize::new(0),
             per_source: Mutex::new(HashMap::new()),
+            fabric,
         })
     }
 
@@ -122,9 +135,21 @@ impl MgmtEntryProxy {
         };
         let _ = client.set_nodelay(true);
 
-        let Ok(Ok(mut upstream)) = tokio::time::timeout(
+        let route_id = make_destination_route_id(
+            &format!("berth-mgmt-{}", self.node_id),
+            "berth-central",
+            &self.central_target,
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+        );
+        let Ok(mut upstream) = dial_tcp_with_fallback(
+            self.fabric.as_deref(),
+            &route_id,
+            "berth-central",
+            &self.central_target,
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
             self.dial_timeout,
-            TcpStream::connect(&self.central_target),
         )
         .await
         else {
@@ -149,10 +174,10 @@ impl MgmtEntryProxy {
                 match tokio::time::timeout(idle, cr.read(&mut buf)).await {
                     Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                     Ok(Ok(n)) => {
-                        if tokio::time::timeout(idle, uw.write_all(&buf[..n]))
-                            .await
-                            .is_err()
-                        {
+                        if !matches!(
+                            tokio::time::timeout(idle, uw.write_all(&buf[..n])).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -166,10 +191,10 @@ impl MgmtEntryProxy {
                 match tokio::time::timeout(idle, ur.read(&mut buf)).await {
                     Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                     Ok(Ok(n)) => {
-                        if tokio::time::timeout(idle, cw.write_all(&buf[..n]))
-                            .await
-                            .is_err()
-                        {
+                        if !matches!(
+                            tokio::time::timeout(idle, cw.write_all(&buf[..n])).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }

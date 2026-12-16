@@ -9,6 +9,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::fabric::FabricIntegrationConfig;
+
 pub const ROLE_INGRESS_RELAY: &str = "ingress_relay";
 pub const ROLE_TRANSIT: &str = "transit";
 pub const ROLE_LANDING: &str = "landing";
@@ -70,6 +72,8 @@ pub struct Config {
     pub probe_cors_origins: Vec<String>,
     #[serde(default)]
     pub test_probe_204_url: String,
+    #[serde(default)]
+    pub fabric: FabricIntegrationConfig,
 }
 
 impl Config {
@@ -78,6 +82,7 @@ impl Config {
             .with_context(|| format!("read config {}", path.display()))?;
         let mut cfg: Config = serde_yaml::from_str(&raw)
             .with_context(|| format!("parse config {}", path.display()))?;
+        cfg.fabric.apply_env_overrides();
         cfg.apply_defaults();
         Ok(cfg)
     }
@@ -104,6 +109,7 @@ impl Config {
         if self.mgmt_entry_listen_addr.is_empty() && self.has_role(ROLE_MGMT_ENTRY) {
             self.mgmt_entry_listen_addr = ":18443".to_string();
         }
+        self.fabric.normalize();
     }
 
     pub fn heartbeat_duration(&self) -> Duration {
@@ -289,5 +295,53 @@ peer_public_keys:
         assert!(parse_ed25519_public_key(&cfg.peer_public_keys[&15]).is_ok());
         assert_eq!(parse_go_duration("1m30s").unwrap(), Duration::from_secs(90));
         assert_eq!(parse_go_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(cfg.fabric.enabled, None);
+        assert_eq!(cfg.fabric.socket, crate::fabric::DEFAULT_FABRIC_SOCKET);
+        assert!(!cfg.fabric.proxy_egress);
+        assert_eq!(
+            cfg.fabric.max_cached_routes,
+            crate::fabric::DEFAULT_MAX_CACHED_ROUTES
+        );
+    }
+
+    #[test]
+    fn parses_optional_fabric_yaml_section() {
+        let yaml = r#"
+node_id: 7
+node_name: hyonix-sg
+roles:
+  - transit
+fabric:
+  enabled: true
+  socket: /run/harbor-fabric/fabricd.sock
+  auth_token: tok-123
+  quota_share_pct: 35
+  proxy_egress: true
+  max_cached_routes: 64
+  allowed_targets:
+    - "203.0.113.10:19443"
+  allowed_peers:
+    - "berth-node-15"
+  eligible_links:
+    - from_node: "berth-node-7"
+      to_node: "berth-node-15"
+      direction: unidirectional
+      scope: private_intranet
+      endpoint: "203.0.113.10:19443"
+"#;
+        let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        cfg.apply_defaults();
+        assert_eq!(cfg.fabric.enabled, Some(true));
+        assert_eq!(cfg.fabric.auth_token, "tok-123");
+        assert_eq!(cfg.fabric.quota_share_pct, 35);
+        assert!(cfg.fabric.proxy_egress);
+        assert_eq!(cfg.fabric.max_cached_routes, 64);
+        assert_eq!(cfg.fabric.allowed_targets, vec!["203.0.113.10:19443"]);
+        assert_eq!(cfg.fabric.allowed_peers, vec!["berth-node-15"]);
+        assert_eq!(cfg.fabric.eligible_links.len(), 1);
+        assert_eq!(
+            cfg.fabric.eligible_links[0].scope,
+            fabric_proto::NetworkScope::PrivateIntranet
+        );
     }
 }

@@ -16,7 +16,6 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::Service;
 use hyper_util::client::legacy::Client as LegacyClient;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use rand::RngCore;
@@ -31,6 +30,10 @@ use crate::central::{CentralClient, CredentialError, PermitError, UpstreamCreden
 use crate::config::{
     Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT, normalize_listen_addr,
 };
+use crate::fabric::{
+    FabricBridge, dial_tcp_with_fallback, make_destination_route_id, scope_for_link_class,
+};
+use fabric_proto::{LinkDirection, NetworkScope};
 use crate::identity::{
     AntigravityBridgeMode, AntigravitySseUnwrapper, is_blocked_upstream_response_header,
     normalize_codex_ws_client_frame, prepare_landing_http_request, prepare_landing_ws_session,
@@ -413,6 +416,106 @@ struct CachedCred {
     expires_at: Instant,
 }
 
+const MAX_TRANSIT_HOP_META_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone)]
+struct TransitHopMeta {
+    role_prefix: String,
+    target_node_id: String,
+    scope: NetworkScope,
+    recorded_at: Instant,
+}
+
+/// Custom HTTP/2 cleartext TCP connector for Berth inter-node transit hops.
+///
+/// Preserves the original logical next-hop URI / `:authority` / `Host` header end-to-end while
+/// performing physical L4 loopback substitution through `FabricBridge` and falling back cleanly
+/// to direct TCP connect BEFORE hyper sends any HTTP/2 headers or request body.
+#[derive(Clone)]
+struct FabricH2cConnector {
+    fabric: Option<Arc<FabricBridge>>,
+    hop_routes: Arc<RwLock<HashMap<String, TransitHopMeta>>>,
+    connect_timeout: Duration,
+}
+
+fn uri_to_dial_addr(uri: &Uri) -> std::io::Result<String> {
+    let host = uri.host().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("missing host in transit URI `{uri}`"),
+        )
+    })?;
+    let port = match uri.port_u16() {
+        Some(p) => p,
+        None => match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        },
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+impl tower_service::Service<Uri> for FabricH2cConnector {
+    type Response = TokioIo<tokio::net::TcpStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let fabric = self.fabric.clone();
+        let hop_routes = Arc::clone(&self.hop_routes);
+        let connect_timeout = self.connect_timeout;
+        Box::pin(async move {
+            let direct_addr = uri_to_dial_addr(&dst)?;
+            let meta = {
+                let guard = hop_routes.read().unwrap_or_else(|e| e.into_inner());
+                guard.get(&direct_addr).cloned()
+            };
+
+            let stream = if let (Some(fb), Some(meta)) = (fabric.as_deref(), meta) {
+                let route_id = make_destination_route_id(
+                    &meta.role_prefix,
+                    &meta.target_node_id,
+                    &direct_addr,
+                    LinkDirection::Unidirectional,
+                    meta.scope,
+                );
+                dial_tcp_with_fallback(
+                    Some(fb),
+                    &route_id,
+                    &meta.target_node_id,
+                    &direct_addr,
+                    LinkDirection::Unidirectional,
+                    meta.scope,
+                    connect_timeout,
+                )
+                .await?
+            } else {
+                tokio::time::timeout(
+                    connect_timeout,
+                    tokio::net::TcpStream::connect(&direct_addr),
+                )
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("connect timeout to {direct_addr}"),
+                    )
+                })??
+            };
+            let _ = stream.set_nodelay(true);
+            Ok(TokioIo::new(stream))
+        })
+    }
+}
+
 pub struct EdgeServer {
     cfg: Config,
     central: Option<Arc<CentralClient>>,
@@ -421,7 +524,9 @@ pub struct EdgeServer {
     rev_hub: Option<Arc<ReverseTunnelHub>>,
     upstream: Arc<LandingCageExecutor>,
     ssrf_guard: Arc<CompatSsrfGuard>,
-    h2c_client: LegacyClient<HttpConnector, EdgeBody>,
+    fabric: Option<Arc<FabricBridge>>,
+    transit_hop_routes: Arc<RwLock<HashMap<String, TransitHopMeta>>>,
+    h2c_client: LegacyClient<FabricH2cConnector, EdgeBody>,
     roles: RwLock<Vec<String>>,
     creds: RwLock<HashMap<String, CachedCred>>,
     account_queues: Mutex<HashMap<i64, Arc<AccountWaitQueue>>>,
@@ -444,9 +549,26 @@ impl EdgeServer {
         upstream: Arc<LandingCageExecutor>,
         ssrf_guard: Arc<CompatSsrfGuard>,
     ) -> Arc<Self> {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(Duration::from_secs(10)));
+        Self::new_with_fabric(cfg, central, gate, outbox, rev_hub, upstream, ssrf_guard, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_fabric(
+        cfg: Config,
+        central: Option<Arc<CentralClient>>,
+        gate: Arc<AdmissionGate>,
+        outbox: Option<Arc<OutboxWal>>,
+        rev_hub: Option<Arc<ReverseTunnelHub>>,
+        upstream: Arc<LandingCageExecutor>,
+        ssrf_guard: Arc<CompatSsrfGuard>,
+        fabric: Option<Arc<FabricBridge>>,
+    ) -> Arc<Self> {
+        let transit_hop_routes = Arc::new(RwLock::new(HashMap::new()));
+        let connector = FabricH2cConnector {
+            fabric: fabric.clone(),
+            hop_routes: Arc::clone(&transit_hop_routes),
+            connect_timeout: Duration::from_secs(10),
+        };
         let h2c_client = LegacyClient::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
             .http2_only(true)
@@ -471,6 +593,8 @@ impl EdgeServer {
             rev_hub,
             upstream,
             ssrf_guard,
+            fabric,
+            transit_hop_routes,
             h2c_client,
             roles: RwLock::new(initial_roles),
             creds: RwLock::new(HashMap::new()),
@@ -828,6 +952,7 @@ impl EdgeServer {
                     );
                 }
             };
+            self.record_transit_hop_meta(&uri, next_hop);
             let fwd_req = match Request::builder()
                 .method(Method::POST)
                 .uri(uri)
@@ -1895,6 +2020,37 @@ impl EdgeServer {
 
     // ---------- Multi-Hop Tunnel Dispatch ----------
 
+    fn record_transit_hop_meta(&self, uri: &Uri, next_hop: &RouteHop) {
+        if self.fabric.is_none() || next_hop.link_class == "reverse_tunnel" {
+            return;
+        }
+        let Ok(dial_addr) = uri_to_dial_addr(uri) else {
+            return;
+        };
+        let mut guard = self
+            .transit_hop_routes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_TRANSIT_HOP_META_ENTRIES
+            && !guard.contains_key(&dial_addr)
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.recorded_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            dial_addr,
+            TransitHopMeta {
+                role_prefix: format!("berth-hop-{}", self.cfg.node_id),
+                target_node_id: format!("berth-node-{}", next_hop.node_id),
+                scope: scope_for_link_class(&next_hop.link_class),
+                recorded_at: Instant::now(),
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn next_hop_dispatch(
         &self,
@@ -1919,6 +2075,7 @@ impl EdgeServer {
             format!("http://{}{path}", next_hop.addr)
         };
         let uri: Uri = req_uri_str.parse()?;
+        self.record_transit_hop_meta(&uri, next_hop);
 
         let mut builder = Request::builder().method(Method::POST).uri(uri);
         let conn_nominated = connection_nominated_headers(orig_headers);

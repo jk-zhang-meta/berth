@@ -19,6 +19,7 @@ use berth_edge::central::{CentralClient, HeartbeatReport};
 use berth_edge::config::{
     Config, ROLE_MGMT_ENTRY, load_node_private_key, parse_ed25519_public_key,
 };
+use berth_edge::fabric::FabricBridge;
 use berth_edge::mgmt_entry::MgmtEntryProxy;
 use berth_edge::prober::PeerProber;
 use berth_edge::reverse_tunnel::{ReverseTunnelClient, ReverseTunnelHub};
@@ -139,6 +140,7 @@ async fn main() -> Result<()> {
     if !cli.wal_dir.is_empty() {
         cfg.wal_dir = cli.wal_dir;
     }
+    cfg.fabric.apply_env_overrides();
     cfg.apply_defaults();
 
     if cfg.node_id <= 0 {
@@ -184,6 +186,8 @@ async fn main() -> Result<()> {
         }
     }
 
+    let fabric = FabricBridge::start_if_enabled(&cfg).await;
+
     let rev_hub = if !cfg.reverse_tunnel_hub_addr.trim().is_empty() {
         Some(ReverseTunnelHub::new(
             cfg.node_id,
@@ -195,20 +199,21 @@ async fn main() -> Result<()> {
     };
 
     let rev_client = if !cfg.reverse_tunnel_dial_addr.trim().is_empty() {
-        Some(ReverseTunnelClient::new(
+        Some(ReverseTunnelClient::new_with_fabric(
             cfg.node_id,
             node_priv.clone(),
             cfg.reverse_tunnel_dial_addr.clone(),
             initial_peer_keys,
+            fabric.clone(),
         ))
     } else {
         None
     };
 
-    let ssrf_guard = Arc::new(CompatSsrfGuard::new(
-        &cfg.allowed_upstream_hosts,
-        &cfg.test_allow_loopback_hosts,
-    ));
+    let ssrf_guard = Arc::new(
+        CompatSsrfGuard::new(&cfg.allowed_upstream_hosts, &cfg.test_allow_loopback_hosts)
+            .with_optional_fabric(fabric.clone()),
+    );
     let landing_exec = LandingCageExecutor::new(Arc::clone(&ssrf_guard));
 
     let refiller: Option<SliceRefiller> = central.as_ref().map(|c| {
@@ -270,7 +275,7 @@ async fn main() -> Result<()> {
         gate.set_snapshot_refresher(refresher);
     }
 
-    let srv = EdgeServer::new(
+    let srv = EdgeServer::new_with_fabric(
         cfg.clone(),
         central.clone(),
         Arc::clone(&gate),
@@ -278,6 +283,7 @@ async fn main() -> Result<()> {
         rev_hub.clone(),
         landing_exec,
         ssrf_guard,
+        fabric.clone(),
     );
 
     let prober = PeerProber::new(cfg.node_id, rev_hub.clone(), Duration::from_secs(20));
@@ -419,10 +425,11 @@ async fn main() -> Result<()> {
 
     // 6. BHE1 Management-Entry TCP proxy.
     if cfg.has_role(ROLE_MGMT_ENTRY) && !cfg.mgmt_central_target.trim().is_empty() {
-        let proxy = MgmtEntryProxy::new(
+        let proxy = MgmtEntryProxy::new_with_fabric(
             cfg.node_id,
             node_priv.clone(),
             cfg.mgmt_central_target.clone(),
+            fabric.clone(),
         );
         let listen = cfg.mgmt_entry_listen_addr.clone();
         let rx = shutdown_rx.clone();
@@ -487,6 +494,9 @@ async fn main() -> Result<()> {
 
     for t in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+    if let Some(ref fb) = fabric {
+        fb.shutdown().await;
     }
     Ok(())
 }
