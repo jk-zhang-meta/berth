@@ -175,6 +175,20 @@ type LiveTopologyEdge struct {
 
 const measuredTopologyFreshTTL = 90 * time.Second
 
+type edgeNodeRoutingMeta struct {
+	NoTransit  bool `json:"no_transit"`
+	BackupOnly bool `json:"backup_only"`
+}
+
+func parseEdgeNodeRoutingMeta(n *EdgeNode) edgeNodeRoutingMeta {
+	if n == nil || len(n.Meta) == 0 {
+		return edgeNodeRoutingMeta{}
+	}
+	var m edgeNodeRoutingMeta
+	_ = json.Unmarshal(n.Meta, &m)
+	return m
+}
+
 type EdgeHeartbeatUpdate struct {
 	Status             string             `json:"status"`
 	ExitIP             string             `json:"exit_ip,omitempty"`
@@ -869,10 +883,37 @@ func solveDijkstraPathWithMeasured(
 	srcNodeID, dstNodeID int64,
 	liveReverseTunnels map[int64]bool,
 ) ([]edgeproto.RouteHop, int, error) {
+	// True lexicographic (uses_backup_only, cost) two-pass ordering:
+	// Pass 1 strictly excludes all backup_only intermediate nodes so a backup_only relay
+	// can NEVER beat any healthy normal path regardless of RTT/cost.
+	if hops, cost, err := solveDijkstraPathWithOptions(nodes, links, measured, srcNodeID, dstNodeID, liveReverseTunnels, false); err == nil {
+		return hops, cost, nil
+	}
+	// Pass 2 runs ONLY when zero healthy normal paths exist.
+	return solveDijkstraPathWithOptions(nodes, links, measured, srcNodeID, dstNodeID, liveReverseTunnels, true)
+}
+
+func solveDijkstraPathWithOptions(
+	nodes []EdgeNode,
+	links []ServerLink,
+	measured map[int64]nodeMeasuredReport,
+	srcNodeID, dstNodeID int64,
+	liveReverseTunnels map[int64]bool,
+	allowBackupOnly bool,
+) ([]edgeproto.RouteHop, int, error) {
 	nodeMap := make(map[int64]*EdgeNode, len(nodes))
+	noTransit := make(map[int64]bool, len(nodes))
+	backupOnly := make(map[int64]bool, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
 		nodeMap[n.ID] = n
+		rm := parseEdgeNodeRoutingMeta(n)
+		if rm.NoTransit {
+			noTransit[n.ID] = true
+		}
+		if rm.BackupOnly {
+			backupOnly[n.ID] = true
+		}
 	}
 
 	srcNode, ok := nodeMap[srcNodeID]
@@ -904,6 +945,12 @@ func solveDijkstraPathWithMeasured(
 	addEdge := func(from, to int64, cost int, linkClass string) {
 		toNode, ok := nodeMap[to]
 		if !ok || toNode.Status != EdgeNodeStatusActive {
+			return
+		}
+		if (from != srcNodeID && noTransit[from]) || (to != dstNodeID && noTransit[to]) {
+			return
+		}
+		if !allowBackupOnly && ((from != srcNodeID && backupOnly[from]) || (to != dstNodeID && backupOnly[to])) {
 			return
 		}
 		if disabledPairs[[2]int64{from, to}] {
@@ -1113,30 +1160,45 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 
 	freshMeasured := s.snapshotFreshMeasured(time.Now())
 
-	var bestIngress *EdgeNode
-	var bestHops []edgeproto.RouteHop
-	bestCost := math.MaxInt
+	selectPass := func(allowBackupOnly bool) (*EdgeNode, []edgeproto.RouteHop, int) {
+		var bestIngress *EdgeNode
+		var bestHops []edgeproto.RouteHop
+		bestCost := math.MaxInt
 
-	for i := range candidates {
-		c := &candidates[i]
-		hops, pathCost, err := solveDijkstraPathWithMeasured(nodes, links, freshMeasured, c.ID, landingNodeID, liveReverseTunnels)
-		if err != nil {
-			continue
+		for i := range candidates {
+			c := &candidates[i]
+			if !allowBackupOnly && c.ID != landingNodeID && parseEdgeNodeRoutingMeta(c).BackupOnly {
+				continue
+			}
+			hops, pathCost, err := solveDijkstraPathWithOptions(
+				nodes, links, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, allowBackupOnly,
+			)
+			if err != nil {
+				continue
+			}
+			totalCost := pathCost
+			if rtt, ok := clientEntryRTTMs[c.ID]; ok && rtt > 0 {
+				totalCost += rtt
+			}
+			if totalCost < bestCost {
+				bestCost = totalCost
+				bestIngress = c
+				bestHops = hops
+			}
 		}
-		totalCost := pathCost
-		if rtt, ok := clientEntryRTTMs[c.ID]; ok && rtt > 0 {
-			totalCost += rtt
-		}
-		if totalCost < bestCost {
-			bestCost = totalCost
-			bestIngress = c
-			bestHops = hops
-		}
+		return bestIngress, bestHops, bestCost
 	}
-	if bestIngress == nil {
-		return nil, nil, 0, ErrNoRouteAvailable
+
+	// Lexicographic (uses_backup_only, cost) two-pass selection:
+	// Pass 1 strictly excludes all backup_only ingress and intermediate transit nodes.
+	if bestIngress, bestHops, bestCost := selectPass(false); bestIngress != nil {
+		return bestIngress, bestHops, bestCost, nil
 	}
-	return bestIngress, bestHops, bestCost, nil
+	// Pass 2 runs ONLY if zero healthy normal paths exist across all normal candidates.
+	if bestIngress, bestHops, bestCost := selectPass(true); bestIngress != nil {
+		return bestIngress, bestHops, bestCost, nil
+	}
+	return nil, nil, 0, ErrNoRouteAvailable
 }
 
 // ---------- PostgreSQL BerthZoneStore ----------

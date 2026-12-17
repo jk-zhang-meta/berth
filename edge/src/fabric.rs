@@ -6,13 +6,16 @@
 //!   (BoringSSL+H2 Cage, RPM/TPM admission, WAL, SSRF validation, Ed25519 lease & peer auth).
 //!   `HarborFabric` only receives caller-declared `allowed_targets`, `allowed_peers`,
 //!   `eligible_links` (`LinkDirection`, `NetworkScope`), and L4 route forwarding registrations.
-//! - **Zero Single Point of Failure**: if `fabricd` is absent, unreachable, restarting, or rejects
-//!   a route due to hard quota / policy, `FabricBridge` logs a clear warning and returns `None`
-//!   so callers transparently fall back to Berth's existing direct dialer.
+//! - **Zero Single Point of Failure**: if `fabricd` is absent, unreachable, restarting, or reports
+//!   hard quota exhaustion, `FabricBridge` logs a clear warning and returns `Ok(None)` so callers
+//!   transparently fall back to Berth's existing direct dialer. Explicit carrier policy rejections
+//!   (`403 carrier_policy_rejected` or `Enforce` mode `!direct_allowed` without `operator_override`)
+//!   propagate `FabricDialError::CarrierPolicyRejected` (`io::ErrorKind::PermissionDenied`) so
+//!   Berth never silently bypasses carrier enforcement by direct-dialing a forbidden IP.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,9 +23,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use fabric_proto::{
-    DEFAULT_SOCKET_PATH, EligibleLink, FabricClient, FabricClientError, HeartbeatRequest,
+    DEFAULT_SOCKET_PATH, EligibleLink, FabricClient, FabricClientError, FibPath, HeartbeatRequest,
     LinkDirection, MAX_ROUTE_ID_LEN, NetworkScope, RegisterBusinessRequest, RegisterRouteRequest,
-    StreamDirection, TrafficClass, UnregisterRouteRequest, is_valid_route_id,
+    RegisterRouteResponse, ResolveRouteRequest, ResolveRouteResponse, RouteRoutingMode,
+    RoutingEnforcementMode, RoutingHealthResponse, StreamDirection, TrafficClass,
+    UnregisterRouteRequest, is_valid_route_id,
 };
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -49,8 +54,11 @@ pub const ENV_FABRIC_SOCKET: &str = "BERTH_FABRIC_SOCKET";
 pub const ENV_FABRIC_ENABLED: &str = "BERTH_FABRIC_ENABLED";
 pub const ENV_FABRIC_TOKEN: &str = "BERTH_FABRIC_TOKEN";
 pub const ENV_FABRIC_PROXY_EGRESS: &str = "BERTH_FABRIC_PROXY_EGRESS";
+pub const ENV_FABRIC_OPERATOR_OVERRIDE: &str = "BERTH_FABRIC_OPERATOR_OVERRIDE";
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CARRIER_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
+const DEFAULT_CARRIER_ROUTE_RECHECK_TTL: Duration = Duration::from_secs(10);
 const DEFAULT_DEGRADED_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
@@ -80,6 +88,9 @@ const fn default_quota_share_pct() -> u8 {
 const fn default_max_cached_routes() -> usize {
     DEFAULT_MAX_CACHED_ROUTES
 }
+
+/// Resolved Carrier FIB response returned by `fabricd`'s `POST /v1/routing/resolve`.
+pub type CarrierResolveResponse = ResolveRouteResponse;
 
 /// Optional HarborFabric L4 forwarding integration configuration.
 ///
@@ -139,6 +150,11 @@ pub struct FabricIntegrationConfig {
     /// unregisters the least-recently-used route from `fabricd` (defaults to `128`).
     #[serde(default = "default_max_cached_routes")]
     pub max_cached_routes: usize,
+    /// When `true`, propagates `operator_override: true` and `routing_mode: "manual_override"`
+    /// on HarborFabric route registrations so operator-pinned links ALWAYS bypass Carrier Graph
+    /// enforcement rules. Defaults to `false`.
+    #[serde(default)]
+    pub operator_override: bool,
 }
 
 impl Default for FabricIntegrationConfig {
@@ -157,24 +173,27 @@ impl Default for FabricIntegrationConfig {
             default_traffic_class: TrafficClass::Interactive,
             proxy_egress: false,
             max_cached_routes: default_max_cached_routes(),
+            operator_override: false,
         }
     }
 }
 
 impl FabricIntegrationConfig {
     /// Applies environment variable overrides (`BERTH_FABRIC_ENABLED`, `BERTH_FABRIC_SOCKET`,
-    /// `BERTH_FABRIC_TOKEN`, `BERTH_FABRIC_PROXY_EGRESS`).
+    /// `BERTH_FABRIC_TOKEN`, `BERTH_FABRIC_PROXY_EGRESS`, `BERTH_FABRIC_OPERATOR_OVERRIDE`).
     pub fn apply_env_overrides(&mut self) {
         let env_enabled = std::env::var(ENV_FABRIC_ENABLED).ok();
         let env_socket = std::env::var(ENV_FABRIC_SOCKET).ok();
         let env_token = std::env::var(ENV_FABRIC_TOKEN).ok();
         let env_proxy_egress = std::env::var(ENV_FABRIC_PROXY_EGRESS).ok();
+        let env_operator_override = std::env::var(ENV_FABRIC_OPERATOR_OVERRIDE).ok();
         self.apply_env_values(
             env_enabled.as_deref(),
             env_socket.as_deref(),
             env_token.as_deref(),
         );
         self.apply_proxy_egress_env(env_proxy_egress.as_deref());
+        self.apply_operator_override_env(env_operator_override.as_deref());
     }
 
     /// Deterministic helper applying optional string env overrides without touching process env.
@@ -227,6 +246,25 @@ impl FabricIntegrationConfig {
                         env = ENV_FABRIC_PROXY_EGRESS,
                         value = other,
                         "ignoring unrecognized boolean value; keeping existing proxy_egress setting"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Deterministic helper applying optional `BERTH_FABRIC_OPERATOR_OVERRIDE` override.
+    pub fn apply_operator_override_env(&mut self, raw: Option<&str>) {
+        if let Some(val) = raw {
+            let trimmed = val.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "" => {}
+                "1" | "true" | "yes" | "on" => self.operator_override = true,
+                "0" | "false" | "no" | "off" => self.operator_override = false,
+                other => {
+                    warn!(
+                        env = ENV_FABRIC_OPERATOR_OVERRIDE,
+                        value = other,
+                        "ignoring unrecognized boolean value; keeping existing operator_override setting"
                     );
                 }
             }
@@ -364,11 +402,86 @@ impl FabricIntegrationConfig {
     }
 }
 
+fn format_recommended_chain(chain: &[String]) -> String {
+    if chain.is_empty() {
+        String::new()
+    } else {
+        format!(" (recommended_chain: {})", chain.join(" -> "))
+    }
+}
+
+/// Typed error returned when `fabricd` explicitly rejects a route due to carrier policy.
+///
+/// Unlike transport/availability fallbacks (which return `Ok(None)` for Zero-SPOF direct dial),
+/// carrier policy rejections MUST NOT silently direct-dial the forbidden address.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FabricDialError {
+    #[error(
+        "HarborFabric carrier policy rejected route: {reason}{}",
+        format_recommended_chain(.recommended_chain)
+    )]
+    CarrierPolicyRejected {
+        reason: String,
+        recommended_chain: Vec<String>,
+    },
+}
+
+impl From<FabricDialError> for std::io::Error {
+    fn from(err: FabricDialError) -> Self {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err)
+    }
+}
+
 /// Active L4 TCP route handle resolved through `FabricBridge`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFabricRoute {
     pub route_id: String,
     pub local_listen_addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CarrierRoutingSnapshot {
+    table_configured: bool,
+    generation: u64,
+    neighbor_health: Vec<(String, bool)>,
+}
+
+impl CarrierRoutingSnapshot {
+    fn from_health(resp: &RoutingHealthResponse) -> Self {
+        let neighbor_health = resp
+            .neighbors
+            .iter()
+            .map(|(peer, st)| (peer.clone(), st.healthy && !st.manual_drain))
+            .collect();
+        Self {
+            table_configured: resp.table_configured,
+            generation: resp.generation,
+            neighbor_health,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LegRefinements {
+    scope: NetworkScope,
+    egress_if: Option<String>,
+    resolved_next_hop_ip: Option<String>,
+    failover_active: bool,
+    recommended_chain: Vec<String>,
+    from_carrier_fib: bool,
+}
+
+impl LegRefinements {
+    fn passthrough(caller_scope: NetworkScope) -> Self {
+        Self {
+            scope: caller_scope,
+            egress_if: None,
+            resolved_next_hop_ip: None,
+            failover_active: false,
+            recommended_chain: Vec::new(),
+            from_carrier_fib: false,
+        }
+    }
 }
 
 struct CachedRoute {
@@ -377,6 +490,12 @@ struct CachedRoute {
     target_addr: String,
     direction: LinkDirection,
     scope: NetworkScope,
+    effective_scope: NetworkScope,
+    egress_if: Option<String>,
+    resolved_next_hop_ip: Option<String>,
+    failover_active: bool,
+    carrier_epoch: u64,
+    checked_at: Instant,
     last_used_seq: AtomicU64,
 }
 
@@ -401,6 +520,10 @@ struct BridgeState {
     degraded_until: Option<Instant>,
     hard_exhausted: bool,
     status_supported: bool,
+    routing_resolve_supported: bool,
+    routing_health_supported: bool,
+    carrier_routing_epoch: u64,
+    carrier_routing_snapshot: Option<CarrierRoutingSnapshot>,
     shutting_down: bool,
 }
 
@@ -416,6 +539,7 @@ pub struct FabricBridge {
     max_cached_routes: usize,
     rpc_timeout: Duration,
     degraded_backoff: Duration,
+    carrier_recheck_ttl_ms: AtomicU64,
     lru_clock: AtomicU64,
     state: RwLock<BridgeState>,
     business_lock: Mutex<()>,
@@ -436,6 +560,7 @@ impl fmt::Debug for FabricBridge {
                 &self.has_explicit_eligible_links,
             )
             .field("proxy_egress", &self.config.proxy_egress)
+            .field("operator_override", &self.config.operator_override)
             .field("max_cached_routes", &self.max_cached_routes)
             .finish()
     }
@@ -538,6 +663,9 @@ impl FabricBridge {
             max_cached_routes,
             rpc_timeout: effective_rpc_timeout,
             degraded_backoff: degraded_backoff.max(Duration::from_millis(50)),
+            carrier_recheck_ttl_ms: AtomicU64::new(
+                DEFAULT_CARRIER_ROUTE_RECHECK_TTL.as_millis() as u64,
+            ),
             lru_clock: AtomicU64::new(0),
             state: RwLock::new(BridgeState {
                 lease: None,
@@ -545,6 +673,10 @@ impl FabricBridge {
                 degraded_until: None,
                 hard_exhausted: false,
                 status_supported: true,
+                routing_resolve_supported: true,
+                routing_health_supported: true,
+                carrier_routing_epoch: 0,
+                carrier_routing_snapshot: None,
                 shutting_down: false,
             }),
             business_lock: Mutex::new(()),
@@ -582,6 +714,10 @@ impl FabricBridge {
         self.config.proxy_egress
     }
 
+    pub fn operator_override_enabled(&self) -> bool {
+        self.config.operator_override
+    }
+
     pub fn max_cached_routes(&self) -> usize {
         self.max_cached_routes
     }
@@ -605,6 +741,114 @@ impl FabricBridge {
 
     pub async fn active_route_count(&self) -> usize {
         self.state.read().await.routes.len()
+    }
+
+    fn carrier_recheck_ttl(&self) -> Duration {
+        Duration::from_millis(self.carrier_recheck_ttl_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn set_carrier_recheck_ttl_for_test(&self, ttl: Duration) {
+        self.carrier_recheck_ttl_ms
+            .store(ttl.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    /// Queries `fabricd` `GET /v1/routing/health` to track carrier routing table generation and
+    /// live neighbor drain/health state. Evicts & unregisters cached routes whenever generation
+    /// or neighbor availability changes so failover takes effect immediately.
+    ///
+    /// Returns `Some(true)` if cached routing state was invalidated, `Some(false)` if unchanged,
+    /// or `None` if `/v1/routing/health` is unsupported or temporarily unreachable.
+    pub async fn refresh_carrier_routing_state(&self) -> Option<bool> {
+        self.refresh_carrier_routing_state_with_timeout(
+            self.rpc_timeout.min(DEFAULT_CARRIER_RESOLVE_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn refresh_carrier_routing_state_with_timeout(&self, timeout: Duration) -> Option<bool> {
+        if timeout.is_zero() {
+            return None;
+        }
+        {
+            let st = self.state.read().await;
+            if st.shutting_down
+                || !st.routing_health_supported
+                || st.degraded_until.is_some_and(|until| Instant::now() < until)
+            {
+                return None;
+            }
+        }
+        match tokio::time::timeout(timeout, self.client.get_routing_health()).await {
+            Ok(Ok(health)) => {
+                let next_snapshot = CarrierRoutingSnapshot::from_health(&health);
+                let (changed, evicted) = {
+                    let mut st = self.state.write().await;
+                    if st.shutting_down {
+                        return None;
+                    }
+                    match st.carrier_routing_snapshot {
+                        Some(ref prev) if *prev != next_snapshot => {
+                            let prev_gen = prev.generation;
+                            st.carrier_routing_snapshot = Some(next_snapshot);
+                            st.carrier_routing_epoch = st.carrier_routing_epoch.saturating_add(1);
+                            st.routing_resolve_supported = true;
+                            let evicted: Vec<String> =
+                                st.routes.drain().map(|(id, _)| id).collect();
+                            info!(
+                                business_id = %self.business_req.business_id,
+                                prev_generation = prev_gen,
+                                new_generation = health.generation,
+                                table_configured = health.table_configured,
+                                evicted_routes = evicted.len(),
+                                "HarborFabric carrier routing generation or neighbor health changed; invalidating cached routes"
+                            );
+                            (true, evicted)
+                        }
+                        None => {
+                            st.carrier_routing_snapshot = Some(next_snapshot);
+                            (false, Vec::new())
+                        }
+                        Some(_) => (false, Vec::new()),
+                    }
+                };
+                if !evicted.is_empty() {
+                    self.unregister_routes_with_budget(evicted, timeout).await;
+                }
+                Some(changed)
+            }
+            Ok(Err(FabricClientError::Api {
+                status: 404,
+                code,
+                ..
+            })) => {
+                if code == "not_found" || code == "http_error" || code.is_empty() {
+                    self.state.write().await.routing_health_supported = false;
+                }
+                debug!(
+                    business_id = %self.business_req.business_id,
+                    code,
+                    "HarborFabric /v1/routing/health unavailable (older fabricd); using TTL recheck only"
+                );
+                None
+            }
+            Ok(Err(e)) => {
+                debug!(
+                    business_id = %self.business_req.business_id,
+                    error = %e,
+                    "HarborFabric /v1/routing/health check failed"
+                );
+                None
+            }
+            Err(_) => {
+                debug!(
+                    business_id = %self.business_req.business_id,
+                    timeout_ms = timeout.as_millis(),
+                    "HarborFabric /v1/routing/health check timed out"
+                );
+                None
+            }
+        }
     }
 
     /// Queries `fabricd` `GET /v1/status` and refreshes `BridgeState.hard_exhausted`.
@@ -671,15 +915,281 @@ impl FabricBridge {
         }
     }
 
+    /// Queries local `fabricd`'s Carrier FIB via `POST /v1/routing/resolve` with a short timeout
+    /// (500ms cap).
+    ///
+    /// Preserves 100% Zero-SPOF: cleanly returns `None` if `fabricd` is unreachable, times out,
+    /// returns `404` (older `fabricd` without Carrier FIB), or reports `table_configured == false`.
+    pub async fn resolve_carrier_route(
+        &self,
+        dst_node_id: Option<&str>,
+        dst_ip: Option<&str>,
+    ) -> Option<CarrierResolveResponse> {
+        self.resolve_carrier_route_with_timeout(
+            dst_node_id,
+            dst_ip,
+            self.rpc_timeout.min(DEFAULT_CARRIER_RESOLVE_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn resolve_carrier_route_with_timeout(
+        &self,
+        dst_node_id: Option<&str>,
+        dst_ip: Option<&str>,
+        timeout: Duration,
+    ) -> Option<CarrierResolveResponse> {
+        if timeout.is_zero() {
+            return None;
+        }
+        let dst_node_id = dst_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let dst_ip = dst_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if dst_node_id.is_none() && dst_ip.is_none() {
+            return None;
+        }
+        {
+            let st = self.state.read().await;
+            if st.shutting_down
+                || st.hard_exhausted
+                || !st.routing_resolve_supported
+                || st.degraded_until.is_some_and(|until| Instant::now() < until)
+            {
+                return None;
+            }
+        }
+        let req = ResolveRouteRequest {
+            dst_node_id,
+            dst_ip,
+            business_id: Some(self.business_req.business_id.clone()),
+            operator_override: self.config.operator_override,
+            allow_backup_only: true,
+        };
+        match tokio::time::timeout(timeout, self.client.resolve_route(&req)).await {
+            Ok(Ok(resp)) => {
+                if resp.enforcement_mode == RoutingEnforcementMode::Disabled
+                    && resp.selected.is_none()
+                    && resp.primary.is_none()
+                    && resp.backups.is_empty()
+                {
+                    debug!(
+                        business_id = %self.business_req.business_id,
+                        reason = %resp.reason,
+                        "HarborFabric Carrier FIB not configured; proceeding with caller route defaults"
+                    );
+                    return None;
+                }
+                Some(resp)
+            }
+            Ok(Err(FabricClientError::Api {
+                status: 404,
+                code,
+                ..
+            })) => {
+                if code == "not_found" || code == "http_error" || code.is_empty() {
+                    self.state.write().await.routing_resolve_supported = false;
+                }
+                debug!(
+                    business_id = %self.business_req.business_id,
+                    code,
+                    "HarborFabric /v1/routing/resolve unavailable (older fabricd or unconfigured); zero-SPOF fallback"
+                );
+                None
+            }
+            Ok(Err(e)) => {
+                debug!(
+                    business_id = %self.business_req.business_id,
+                    error = %e,
+                    "HarborFabric /v1/routing/resolve failed; zero-SPOF fallback"
+                );
+                None
+            }
+            Err(_) => {
+                debug!(
+                    business_id = %self.business_req.business_id,
+                    timeout_ms = timeout.as_millis(),
+                    "HarborFabric /v1/routing/resolve timed out; zero-SPOF fallback"
+                );
+                None
+            }
+        }
+    }
+
+    async fn resolve_leg_refinements(
+        &self,
+        route_id: &str,
+        target_node_id: &str,
+        target_addr: &str,
+        caller_scope: NetworkScope,
+        deadline: Instant,
+    ) -> Result<LegRefinements, FabricDialError> {
+        if self.config.operator_override {
+            return Ok(LegRefinements::passthrough(caller_scope));
+        }
+        let Some(rem) = remaining_until(deadline) else {
+            return Ok(LegRefinements::passthrough(caller_scope));
+        };
+        let resolve_timeout = (rem / 2)
+            .min(DEFAULT_CARRIER_RESOLVE_TIMEOUT)
+            .min(self.rpc_timeout);
+        let dst_ip = extract_ip_from_addr(target_addr);
+        let Some(resolved) = self
+            .resolve_carrier_route_with_timeout(
+                Some(target_node_id),
+                dst_ip.as_deref(),
+                resolve_timeout,
+            )
+            .await
+        else {
+            return Ok(LegRefinements::passthrough(caller_scope));
+        };
+
+        if resolved.failover_active {
+            let primary_hop = resolved
+                .primary
+                .as_ref()
+                .map(|p| p.next_hop_node_id.as_str())
+                .unwrap_or("");
+            let backup = resolved.selected.as_ref();
+            warn!(
+                route_id,
+                target_node_id,
+                target_addr,
+                matched_dst_node_id = %resolved.matched_dst_node_id,
+                primary_next_hop = primary_hop,
+                backup_next_hop = backup.map(|p| p.next_hop_node_id.as_str()).unwrap_or(""),
+                backup_next_hop_ip = backup.map(|p| p.next_hop_ip.as_str()).unwrap_or(""),
+                backup_egress_if = backup.and_then(|p| p.egress_if.as_deref()).unwrap_or(""),
+                backup_scope = ?backup.map(|p| p.scope),
+                backup_carrier = backup.map(|p| p.carrier_name.as_str()).unwrap_or(""),
+                backup_tier = ?backup.map(|p| p.carrier_tier),
+                backup_only = backup.is_some_and(|p| p.backup_only),
+                reason = %resolved.reason,
+                "HarborFabric carrier failover active; primary unhealthy, routing via healthy backup next-hop"
+            );
+        }
+
+        let recommended_chain = if !resolved.recommended_chain.is_empty() {
+            resolved.recommended_chain.clone()
+        } else {
+            resolved
+                .selected
+                .as_ref()
+                .map(|p| p.full_chain.clone())
+                .unwrap_or_default()
+        };
+
+        if resolved.enforcement_mode == RoutingEnforcementMode::Enforce {
+            if !resolved.direct_allowed {
+                let reason = if resolved.reason.trim().is_empty() {
+                    format!(
+                        "direct dial to `{target_addr}` ({target_node_id}) disallowed under carrier enforcement"
+                    )
+                } else {
+                    resolved.reason.clone()
+                };
+                return Err(FabricDialError::CarrierPolicyRejected {
+                    reason,
+                    recommended_chain,
+                });
+            }
+            if resolved.failover_active
+                && let Some(ref selected) = resolved.selected
+                && backup_requires_different_next_hop(selected, dst_ip.as_deref())
+            {
+                let reason = format!(
+                    "carrier failover requires relay hop `{}` ({}) instead of direct `{target_addr}`: {}",
+                    selected.next_hop_node_id, selected.next_hop_ip, resolved.reason
+                );
+                return Err(FabricDialError::CarrierPolicyRejected {
+                    reason,
+                    recommended_chain,
+                });
+            }
+        }
+
+        let Some(selected) = resolved.selected else {
+            return Ok(LegRefinements {
+                scope: caller_scope,
+                egress_if: None,
+                resolved_next_hop_ip: None,
+                failover_active: resolved.failover_active,
+                recommended_chain,
+                from_carrier_fib: true,
+            });
+        };
+
+        let egress_if = selected
+            .egress_if
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let resolved_next_hop_ip = {
+            let nh = selected.next_hop_ip.trim();
+            if nh.is_empty() {
+                None
+            } else {
+                Some(nh.to_owned())
+            }
+        };
+        let refined_scope = if selected.scope == NetworkScope::PrivateIntranet
+            || resolved.failover_active
+            || caller_scope == NetworkScope::PublicInternet
+        {
+            selected.scope
+        } else {
+            caller_scope
+        };
+        Ok(LegRefinements {
+            scope: refined_scope,
+            egress_if,
+            resolved_next_hop_ip,
+            failover_active: resolved.failover_active,
+            recommended_chain,
+            from_carrier_fib: true,
+        })
+    }
+
     /// Ensures an immutable destination-specific L4 TCP forwarding route is registered with
     /// `fabricd` and returns its local loopback listener address (`127.0.0.1:<port>`).
     ///
-    /// Returns `None` cleanly whenever `fabricd` is unavailable, shutting down, reports
-    /// `hard_exhausted`, or rejects the route, allowing callers to fall back transparently
-    /// to dialing `target_addr` directly.
+    /// Returns `Ok(None)` cleanly whenever `fabricd` is unavailable, shutting down, or reports
+    /// `hard_exhausted` (Zero-SPOF fallback), and `Err(FabricDialError::CarrierPolicyRejected)`
+    /// when `fabricd` explicitly enforces a carrier policy rejection.
     ///
     /// SECURITY INVARIANT: Callers MUST enforce all Berth SSRF checks, DNS validation, and
     /// cryptographic route/peer authorization BEFORE calling this method.
+    pub async fn try_ensure_tcp_route(
+        &self,
+        route_id: &str,
+        target_node_id: &str,
+        target_addr: &str,
+        direction: LinkDirection,
+        scope: NetworkScope,
+    ) -> Result<Option<SocketAddr>, FabricDialError> {
+        let deadline = Instant::now() + self.rpc_timeout;
+        Ok(self
+            .try_ensure_tcp_route_until(
+                route_id,
+                target_node_id,
+                target_addr,
+                direction,
+                scope,
+                deadline,
+            )
+            .await?
+            .map(|resolved| resolved.local_listen_addr))
+    }
+
+    /// Convenience wrapper over [`Self::try_ensure_tcp_route`] collapsing policy rejections into `None`.
+    /// Callers dialing sockets MUST prefer [`dial_tcp_with_fallback`] or [`Self::try_ensure_tcp_route_until`]
+    /// so explicit carrier policy rejections are never bypassed via direct dial.
     pub async fn ensure_tcp_route(
         &self,
         route_id: &str,
@@ -688,17 +1198,10 @@ impl FabricBridge {
         direction: LinkDirection,
         scope: NetworkScope,
     ) -> Option<SocketAddr> {
-        let deadline = Instant::now() + self.rpc_timeout;
-        self.ensure_tcp_route_until(
-            route_id,
-            target_node_id,
-            target_addr,
-            direction,
-            scope,
-            deadline,
-        )
-        .await
-        .map(|resolved| resolved.local_listen_addr)
+        self.try_ensure_tcp_route(route_id, target_node_id, target_addr, direction, scope)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Deadline-bounded variant of [`Self::ensure_tcp_route`] returning both the effective
@@ -712,6 +1215,30 @@ impl FabricBridge {
         scope: NetworkScope,
         deadline: Instant,
     ) -> Option<ResolvedFabricRoute> {
+        self.try_ensure_tcp_route_until(
+            route_id,
+            target_node_id,
+            target_addr,
+            direction,
+            scope,
+            deadline,
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Deadline-bounded, policy-aware route registration distinguishing Zero-SPOF transport
+    /// fallback (`Ok(None)`) from explicit carrier policy rejection (`Err(FabricDialError)`).
+    pub async fn try_ensure_tcp_route_until(
+        &self,
+        route_id: &str,
+        target_node_id: &str,
+        target_addr: &str,
+        direction: LinkDirection,
+        scope: NetworkScope,
+        deadline: Instant,
+    ) -> Result<Option<ResolvedFabricRoute>, FabricDialError> {
         let route_id = route_id.trim();
         let target_node_id = target_node_id.trim();
         let target_addr = target_addr.trim();
@@ -722,7 +1249,7 @@ impl FabricBridge {
                 target_addr,
                 "HarborFabric skipping route with invalid identifier or empty target; falling back to direct dial"
             );
-            return None;
+            return Ok(None);
         }
 
         // Enforce destination-specific immutable route IDs so a changed concrete `target_addr`
@@ -735,13 +1262,14 @@ impl FabricBridge {
             direction,
             scope,
         );
+        let recheck_ttl = self.carrier_recheck_ttl();
 
         // Fast read-locked cache hit / hard_exhausted / degraded short-circuit (zero write-lock
         // and zero cross-route lock contention).
         {
             let st = self.state.read().await;
             if st.shutting_down || st.hard_exhausted {
-                return None;
+                return Ok(None);
             }
             if st.lease.is_some()
                 && let Some(cached) = st.routes.get(&effective_route_id)
@@ -749,21 +1277,27 @@ impl FabricBridge {
                 && cached.target_addr == target_addr
                 && cached.direction == direction
                 && cached.scope == scope
+                && cached.carrier_epoch == st.carrier_routing_epoch
+                && (self.config.operator_override
+                    || !st.routing_resolve_supported
+                    || cached.checked_at.elapsed() < recheck_ttl)
             {
                 cached
                     .last_used_seq
                     .store(self.next_lru_seq(), Ordering::Relaxed);
-                return Some(ResolvedFabricRoute {
+                return Ok(Some(ResolvedFabricRoute {
                     route_id: effective_route_id,
                     local_listen_addr: cached.local_listen_addr,
-                });
+                }));
             }
             if st.degraded_until.is_some_and(|until| Instant::now() < until) {
-                return None;
+                return Ok(None);
             }
         }
 
-        let rem = remaining_until(deadline)?;
+        let Some(rem) = remaining_until(deadline) else {
+            return Ok(None);
+        };
 
         // Per-route single-flight coordination: deduplicates concurrent cold dials for the SAME
         // destination without stalling unrelated destinations behind a global lock.
@@ -774,13 +1308,13 @@ impl FabricBridge {
                 target_addr,
                 "timed out waiting for HarborFabric per-route lock; falling back to direct dial"
             );
-            return None;
+            return Ok(None);
         };
 
-        let has_lease = {
+        let (has_lease, stale_cached) = {
             let st = self.state.read().await;
             if st.shutting_down || st.hard_exhausted {
-                return None;
+                return Ok(None);
             }
             if st.lease.is_some()
                 && let Some(cached) = st.routes.get(&effective_route_id)
@@ -789,25 +1323,130 @@ impl FabricBridge {
                 && cached.direction == direction
                 && cached.scope == scope
             {
-                cached
-                    .last_used_seq
-                    .store(self.next_lru_seq(), Ordering::Relaxed);
-                return Some(ResolvedFabricRoute {
-                    route_id: effective_route_id,
-                    local_listen_addr: cached.local_listen_addr,
-                });
+                if cached.carrier_epoch == st.carrier_routing_epoch
+                    && (self.config.operator_override
+                        || !st.routing_resolve_supported
+                        || cached.checked_at.elapsed() < recheck_ttl)
+                {
+                    cached
+                        .last_used_seq
+                        .store(self.next_lru_seq(), Ordering::Relaxed);
+                    return Ok(Some(ResolvedFabricRoute {
+                        route_id: effective_route_id,
+                        local_listen_addr: cached.local_listen_addr,
+                    }));
+                }
+                (
+                    true,
+                    Some((
+                        cached.local_listen_addr,
+                        cached.effective_scope,
+                        cached.egress_if.clone(),
+                        cached.resolved_next_hop_ip.clone(),
+                        cached.failover_active,
+                        cached.carrier_epoch,
+                    )),
+                )
+            } else {
+                if st.degraded_until.is_some_and(|until| Instant::now() < until) {
+                    return Ok(None);
+                }
+                (st.lease.is_some(), None)
             }
-            if st.degraded_until.is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
-            st.lease.is_some()
         };
 
         if !has_lease && !self.ensure_business_registered(deadline).await {
-            return None;
+            return Ok(None);
         }
-        if self.state.read().await.hard_exhausted {
-            return None;
+        let observed_epoch = {
+            let st = self.state.read().await;
+            if st.hard_exhausted {
+                return Ok(None);
+            }
+            st.carrier_routing_epoch
+        };
+
+        let refinements = match self
+            .resolve_leg_refinements(
+                &effective_route_id,
+                target_node_id,
+                target_addr,
+                scope,
+                deadline,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(policy_err) => {
+                if stale_cached.is_some() {
+                    self.invalidate_route(&effective_route_id).await;
+                    self.unregister_routes_with_budget(
+                        vec![effective_route_id.clone()],
+                        remaining_until(deadline).unwrap_or(Duration::ZERO),
+                    )
+                    .await;
+                }
+                warn!(
+                    route_id = %effective_route_id,
+                    target_node_id,
+                    target_addr,
+                    error = %policy_err,
+                    "HarborFabric Carrier FIB rejected direct leg under Enforce mode; refusing direct-dial bypass"
+                );
+                return Err(policy_err);
+            }
+        };
+
+        let had_stale_cached = stale_cached.is_some();
+
+        // If we held an expired cached route, reuse it without churning `fabricd` whenever the
+        // carrier routing epoch and resolved path attributes are unchanged; otherwise evict and
+        // re-register with the updated failover attributes.
+        if let Some((
+            cached_listen,
+            cached_eff_scope,
+            cached_egress_if,
+            cached_next_hop,
+            cached_failover,
+            cached_epoch,
+        )) = stale_cached
+        {
+            let route_changed = cached_epoch != observed_epoch
+                || (refinements.from_carrier_fib
+                    && (refinements.failover_active != cached_failover
+                        || refinements.scope != cached_eff_scope
+                        || refinements.egress_if != cached_egress_if
+                        || refinements.resolved_next_hop_ip != cached_next_hop));
+            if !route_changed {
+                let mut st = self.state.write().await;
+                if st.lease.is_some()
+                    && st.carrier_routing_epoch == observed_epoch
+                    && let Some(entry) = st.routes.get_mut(&effective_route_id)
+                    && entry.local_listen_addr == cached_listen
+                {
+                    entry.checked_at = Instant::now();
+                    entry
+                        .last_used_seq
+                        .store(self.next_lru_seq(), Ordering::Relaxed);
+                    return Ok(Some(ResolvedFabricRoute {
+                        route_id: effective_route_id,
+                        local_listen_addr: cached_listen,
+                    }));
+                }
+            } else {
+                info!(
+                    route_id = %effective_route_id,
+                    target_node_id,
+                    target_addr,
+                    prev_scope = ?cached_eff_scope,
+                    new_scope = ?refinements.scope,
+                    prev_egress_if = ?cached_egress_if,
+                    new_egress_if = ?refinements.egress_if,
+                    failover_active = refinements.failover_active,
+                    "invalidating stale cached HarborFabric route after carrier routing update/failover"
+                );
+                self.invalidate_route(&effective_route_id).await;
+            }
         }
 
         let req = self.build_route_request(
@@ -815,20 +1454,43 @@ impl FabricBridge {
             target_node_id,
             target_addr,
             direction,
-            scope,
+            refinements.scope,
+            refinements.egress_if.clone(),
         );
         match self.send_register_route(&req, deadline).await {
-            Ok(resp) => {
-                self.finish_route_registration(
+            Ok(resp) => Ok(self
+                .finish_route_registration(
                     effective_route_id,
                     resp.local_listen_addr,
                     target_node_id,
                     target_addr,
                     direction,
                     scope,
+                    &refinements,
+                    observed_epoch,
                     deadline,
                 )
-                .await
+                .await),
+            Err(RouteRpcOutcome::CarrierPolicyRejected { message }) => {
+                self.invalidate_route(&effective_route_id).await;
+                if had_stale_cached {
+                    self.unregister_routes_with_budget(
+                        vec![effective_route_id.clone()],
+                        remaining_until(deadline).unwrap_or(Duration::ZERO),
+                    )
+                    .await;
+                }
+                warn!(
+                    route_id = %effective_route_id,
+                    target_node_id,
+                    target_addr,
+                    reason = %message,
+                    "HarborFabric explicitly rejected route registration (403 carrier_policy_rejected); refusing direct-dial bypass"
+                );
+                Err(FabricDialError::CarrierPolicyRejected {
+                    reason: message,
+                    recommended_chain: refinements.recommended_chain,
+                })
             }
             Err(RouteRpcOutcome::BusinessLost) => {
                 warn!(
@@ -836,35 +1498,54 @@ impl FabricBridge {
                     "HarborFabric returned business_not_found during route register; re-registering business"
                 );
                 if !self.reregister_business_after_loss(deadline).await {
-                    return None;
+                    return Ok(None);
                 }
-                if self.state.read().await.hard_exhausted {
-                    return None;
-                }
+                let retry_epoch = {
+                    let st = self.state.read().await;
+                    if st.hard_exhausted {
+                        return Ok(None);
+                    }
+                    st.carrier_routing_epoch
+                };
                 match self.send_register_route(&req, deadline).await {
-                    Ok(resp) => {
-                        self.finish_route_registration(
+                    Ok(resp) => Ok(self
+                        .finish_route_registration(
                             effective_route_id,
                             resp.local_listen_addr,
                             target_node_id,
                             target_addr,
                             direction,
                             scope,
+                            &refinements,
+                            retry_epoch,
                             deadline,
                         )
-                        .await
+                        .await),
+                    Err(RouteRpcOutcome::CarrierPolicyRejected { message }) => {
+                        self.invalidate_route(&effective_route_id).await;
+                        warn!(
+                            route_id = %effective_route_id,
+                            target_node_id,
+                            target_addr,
+                            reason = %message,
+                            "HarborFabric explicitly rejected route registration (403 carrier_policy_rejected) after business re-register; refusing direct-dial bypass"
+                        );
+                        Err(FabricDialError::CarrierPolicyRejected {
+                            reason: message,
+                            recommended_chain: refinements.recommended_chain,
+                        })
                     }
                     Err(other) => {
                         self.handle_route_failure(&effective_route_id, target_addr, other)
                             .await;
-                        None
+                        Ok(None)
                     }
                 }
             }
             Err(other) => {
                 self.handle_route_failure(&effective_route_id, target_addr, other)
                     .await;
-                None
+                Ok(None)
             }
         }
     }
@@ -878,6 +1559,8 @@ impl FabricBridge {
         target_addr: &str,
         direction: LinkDirection,
         scope: NetworkScope,
+        refinements: &LegRefinements,
+        carrier_epoch: u64,
         deadline: Instant,
     ) -> Option<ResolvedFabricRoute> {
         let (abort_cleanup, evicted) = {
@@ -894,6 +1577,8 @@ impl FabricBridge {
                     target_addr.to_owned(),
                     direction,
                     scope,
+                    refinements,
+                    carrier_epoch,
                 );
                 (false, evicted)
             }
@@ -1021,6 +1706,8 @@ impl FabricBridge {
         target_addr: String,
         direction: LinkDirection,
         scope: NetworkScope,
+        refinements: &LegRefinements,
+        carrier_epoch: u64,
     ) -> Vec<String> {
         let seq = self.next_lru_seq();
         st.routes.insert(
@@ -1031,6 +1718,12 @@ impl FabricBridge {
                 target_addr,
                 direction,
                 scope,
+                effective_scope: refinements.scope,
+                egress_if: refinements.egress_if.clone(),
+                resolved_next_hop_ip: refinements.resolved_next_hop_ip.clone(),
+                failover_active: refinements.failover_active,
+                carrier_epoch,
+                checked_at: Instant::now(),
                 last_used_seq: AtomicU64::new(seq),
             },
         );
@@ -1111,6 +1804,7 @@ impl FabricBridge {
         target_addr: &str,
         direction: LinkDirection,
         scope: NetworkScope,
+        egress_if: Option<String>,
     ) -> RegisterRouteRequest {
         let mut req = RegisterRouteRequest::tcp(
             self.business_req.business_id.clone(),
@@ -1122,6 +1816,13 @@ impl FabricBridge {
         req.link_direction = direction;
         req.stream_direction = StreamDirection::Bidirectional;
         req.network_scope = scope;
+        req.egress_if = egress_if;
+        req.operator_override = self.config.operator_override;
+        req.routing_mode = if self.config.operator_override {
+            RouteRoutingMode::ManualOverride
+        } else {
+            RouteRoutingMode::AutoCarrier
+        };
         if self.has_explicit_eligible_links {
             // Preserve the operator's business-level `eligible_links` hard filter in `fabricd`.
             req.source_node_id = if self.config.source_node_id.is_some()
@@ -1225,6 +1926,15 @@ impl FabricBridge {
                         .refresh_quota_status_with_timeout(self.rpc_timeout.min(status_rem))
                         .await;
                 }
+                if let Some(health_rem) = remaining_until(deadline) {
+                    let _ = self
+                        .refresh_carrier_routing_state_with_timeout(
+                            self.rpc_timeout
+                                .min(DEFAULT_CARRIER_RESOLVE_TIMEOUT)
+                                .min(health_rem),
+                        )
+                        .await;
+                }
                 true
             }
             Ok(Err(e)) => {
@@ -1236,6 +1946,9 @@ impl FabricBridge {
                 );
                 let mut st = self.state.write().await;
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes.clear();
                 st.degraded_until = Some(Instant::now() + self.degraded_backoff);
                 false
@@ -1249,6 +1962,9 @@ impl FabricBridge {
                 );
                 let mut st = self.state.write().await;
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes.clear();
                 st.degraded_until = Some(Instant::now() + self.degraded_backoff);
                 false
@@ -1260,7 +1976,7 @@ impl FabricBridge {
         &self,
         req: &RegisterRouteRequest,
         deadline: Instant,
-    ) -> Result<fabric_proto::RegisterRouteResponse, RouteRpcOutcome> {
+    ) -> Result<RegisterRouteResponse, RouteRpcOutcome> {
         let Some(rem) = remaining_until(deadline) else {
             return Err(RouteRpcOutcome::DeadlineExceeded);
         };
@@ -1274,6 +1990,8 @@ impl FabricBridge {
             })) => {
                 if code == "business_not_found" || code == "invalid_lease" {
                     Err(RouteRpcOutcome::BusinessLost)
+                } else if is_carrier_policy_rejected(status, &code) {
+                    Err(RouteRpcOutcome::CarrierPolicyRejected { message })
                 } else {
                     Err(RouteRpcOutcome::ApiRejected {
                         status,
@@ -1326,6 +2044,14 @@ impl FabricBridge {
                     "HarborFabric route registration exceeded caller dial budget; falling back to direct dialer"
                 );
             }
+            RouteRpcOutcome::CarrierPolicyRejected { message } => {
+                warn!(
+                    route_id,
+                    target_addr,
+                    reason = %message,
+                    "HarborFabric rejected route registration due to carrier policy"
+                );
+            }
             RouteRpcOutcome::BusinessLost => {
                 warn!(
                     route_id,
@@ -1334,6 +2060,9 @@ impl FabricBridge {
                 );
                 let mut st = self.state.write().await;
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes.clear();
                 st.degraded_until = Some(Instant::now() + self.degraded_backoff);
             }
@@ -1346,6 +2075,9 @@ impl FabricBridge {
                 );
                 let mut st = self.state.write().await;
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes.clear();
                 st.degraded_until = Some(Instant::now() + self.degraded_backoff);
             }
@@ -1363,6 +2095,9 @@ impl FabricBridge {
                     return;
                 }
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes
                     .drain()
                     .map(|(route_id, r)| RouteSnapshot {
@@ -1396,15 +2131,41 @@ impl FabricBridge {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
-                if self.state.read().await.shutting_down {
-                    return;
-                }
+                let observed_epoch = {
+                    let st = self.state.read().await;
+                    if st.shutting_down {
+                        return;
+                    }
+                    st.carrier_routing_epoch
+                };
+                let refinements = match self
+                    .resolve_leg_refinements(
+                        &prev.route_id,
+                        &prev.target_node_id,
+                        &prev.target_addr,
+                        prev.scope,
+                        restore_deadline,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(policy_err) => {
+                        warn!(
+                            route_id = %prev.route_id,
+                            target_addr = %prev.target_addr,
+                            error = %policy_err,
+                            "skipping HarborFabric route restore after daemon restart due to carrier policy rejection"
+                        );
+                        return;
+                    }
+                };
                 let req = self.build_route_request(
                     &prev.route_id,
                     &prev.target_node_id,
                     &prev.target_addr,
                     prev.direction,
-                    prev.scope,
+                    refinements.scope,
+                    refinements.egress_if.clone(),
                 );
                 match self.send_register_route(&req, restore_deadline).await {
                     Ok(resp) => {
@@ -1416,6 +2177,8 @@ impl FabricBridge {
                                 &prev.target_addr,
                                 prev.direction,
                                 prev.scope,
+                                &refinements,
+                                observed_epoch,
                                 restore_deadline,
                             )
                             .await;
@@ -1481,6 +2244,7 @@ impl FabricBridge {
                     st.degraded_until = None;
                 }
                 let _ = self.refresh_quota_status().await;
+                let _ = self.refresh_carrier_routing_state().await;
                 debug!(
                     business_id = %self.business_req.business_id,
                     lease_id = %resp.lease_id,
@@ -1512,6 +2276,9 @@ impl FabricBridge {
                 );
                 let mut st = self.state.write().await;
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes.clear();
                 st.degraded_until = Some(Instant::now() + self.degraded_backoff);
                 self.degraded_backoff
@@ -1523,6 +2290,9 @@ impl FabricBridge {
                 );
                 let mut st = self.state.write().await;
                 st.lease = None;
+                st.routing_resolve_supported = true;
+                st.routing_health_supported = true;
+                st.carrier_routing_snapshot = None;
                 st.routes.clear();
                 st.degraded_until = Some(Instant::now() + self.degraded_backoff);
                 self.degraded_backoff
@@ -1534,6 +2304,9 @@ impl FabricBridge {
 enum RouteRpcOutcome {
     BusinessLost,
     DeadlineExceeded,
+    CarrierPolicyRejected {
+        message: String,
+    },
     ApiRejected {
         status: u16,
         code: String,
@@ -1542,9 +2315,45 @@ enum RouteRpcOutcome {
     Transport(String),
 }
 
+fn is_carrier_policy_rejected(status: u16, code: &str) -> bool {
+    status == 403
+        && matches!(
+            code,
+            "carrier_policy_rejected" | "carrier_policy_forbidden"
+        )
+}
+
+fn backup_requires_different_next_hop(selected: &FibPath, dst_ip: Option<&str>) -> bool {
+    if selected.full_chain.len() > 2 {
+        return true;
+    }
+    let next_hop_ip = selected.next_hop_ip.trim();
+    if next_hop_ip.is_empty() {
+        return false;
+    }
+    let Some(dst) = dst_ip else {
+        return false;
+    };
+    match (next_hop_ip.parse::<IpAddr>(), dst.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => next_hop_ip != dst,
+    }
+}
+
 fn remaining_until(deadline: Instant) -> Option<Duration> {
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() { None } else { Some(rem) }
+}
+
+fn extract_ip_from_addr(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa.ip().to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    None
 }
 
 async fn unregister_route_once(
@@ -1633,6 +2442,7 @@ async fn run_heartbeat_loop(weak: Weak<FabricBridge>, mut shutdown_rx: watch::Re
                 } else {
                     if bridge.is_registered().await {
                         let _ = bridge.refresh_quota_status().await;
+                        let _ = bridge.refresh_carrier_routing_state().await;
                     }
                     next_status = Instant::now() + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
                 }
@@ -1833,8 +2643,13 @@ fn sanitize_component(raw: &str) -> String {
 
 /// Attempts to connect to a pre-validated TCP target via `FabricBridge`, transparently falling
 /// back to a direct `TcpStream::connect(direct_addr)` if `fabricd` is absent, unavailable,
-/// reports `hard_exhausted`, rejects registration, or fails to accept on the cached loopback
-/// listener.
+/// reports `hard_exhausted`, returns HTTP `404` for unsupported endpoints, or fails to accept on
+/// the cached loopback listener.
+///
+/// Explicit carrier policy rejections (`403 carrier_policy_rejected` or `Enforce` mode
+/// `!direct_allowed` / multi-hop backup detour without `operator_override`) are NEVER silently
+/// bypassed via direct dial; instead this returns `io::ErrorKind::PermissionDenied` wrapping
+/// [`FabricDialError::CarrierPolicyRejected`].
 ///
 /// Shares ONE absolute `Instant` deadline derived from `dial_timeout` across route registration,
 /// loopback connect, and direct fallback so total dial time never exceeds `dial_timeout`.
@@ -1861,8 +2676,8 @@ pub async fn dial_tcp_with_fallback(
             .min(dial_timeout);
         let fabric_deadline = now + fabric_budget;
 
-        if let Some(resolved) = fb
-            .ensure_tcp_route_until(
+        match fb
+            .try_ensure_tcp_route_until(
                 route_id,
                 target_node_id,
                 direct_addr,
@@ -1871,31 +2686,44 @@ pub async fn dial_tcp_with_fallback(
                 fabric_deadline,
             )
             .await
-            && let Some(loopback_rem) = remaining_until(fabric_deadline)
         {
-            match tokio::time::timeout(loopback_rem, TcpStream::connect(resolved.local_listen_addr))
-                .await
-            {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => {
-                    warn!(
-                        route_id = %resolved.route_id,
-                        local_addr = %resolved.local_listen_addr,
-                        direct_addr,
-                        error = %e,
-                        "HarborFabric local listener dial failed; invalidating cache and falling back to direct dial"
-                    );
-                    fb.invalidate_route(&resolved.route_id).await;
+            Ok(Some(resolved)) => {
+                if let Some(loopback_rem) = remaining_until(fabric_deadline) {
+                    match tokio::time::timeout(
+                        loopback_rem,
+                        TcpStream::connect(resolved.local_listen_addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => return Ok(stream),
+                        Ok(Err(e)) => {
+                            warn!(
+                                route_id = %resolved.route_id,
+                                local_addr = %resolved.local_listen_addr,
+                                direct_addr,
+                                error = %e,
+                                "HarborFabric local listener dial failed; invalidating cache and falling back to direct dial"
+                            );
+                            fb.invalidate_route(&resolved.route_id).await;
+                        }
+                        Err(_) => {
+                            warn!(
+                                route_id = %resolved.route_id,
+                                local_addr = %resolved.local_listen_addr,
+                                direct_addr,
+                                "HarborFabric local listener dial timed out; invalidating cache and falling back to direct dial"
+                            );
+                            fb.invalidate_route(&resolved.route_id).await;
+                        }
+                    }
                 }
-                Err(_) => {
-                    warn!(
-                        route_id = %resolved.route_id,
-                        local_addr = %resolved.local_listen_addr,
-                        direct_addr,
-                        "HarborFabric local listener dial timed out; invalidating cache and falling back to direct dial"
-                    );
-                    fb.invalidate_route(&resolved.route_id).await;
-                }
+            }
+            Ok(None) => {
+                // Zero-SPOF transport/availability/quota fallback -> proceed to direct dial.
+            }
+            Err(policy_err) => {
+                // Explicit carrier policy rejection -> NEVER direct-dial the forbidden IP!
+                return Err(policy_err.into());
             }
         }
     }
@@ -1921,12 +2749,13 @@ pub async fn dial_tcp_with_fallback(
 mod tests {
     use super::*;
 
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use fabric_proto::{
-        ApiErrorResponse, CarrierBillingMode, HeartbeatResponse, HttpRequest, HttpResponse,
-        NodeQuotaStatusResponse, RegisterBusinessResponse, RegisterRouteResponse,
-        UnregisterRouteResponse, read_http_request, write_http_response,
+        ApiErrorResponse, CarrierBillingMode, CarrierTier, FibPath, HeartbeatResponse, HttpRequest,
+        HttpResponse, NeighborHealthState, NodeQuotaStatusResponse, RegisterBusinessResponse,
+        RoutingHealthResponse, UnregisterRouteResponse, read_http_request, write_http_response,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1942,6 +2771,9 @@ mod tests {
         lease_seq: usize,
         hard_exhausted: bool,
         reject_routes_with: Option<(u16, String, String)>,
+        enforce_carrier_block_without_override: bool,
+        resolve_response: Option<CarrierResolveResponse>,
+        routing_health: Option<RoutingHealthResponse>,
         route_delay_prefix: Option<(String, Duration)>,
         unregister_delay: Duration,
         businesses: HashMap<String, (RegisterBusinessRequest, String)>,
@@ -1949,10 +2781,14 @@ mod tests {
         register_business_calls: usize,
         heartbeat_calls: usize,
         status_calls: usize,
+        resolve_calls: usize,
+        routing_health_calls: usize,
         register_route_calls: usize,
         unregister_route_calls: Vec<String>,
         last_business_req: Option<RegisterBusinessRequest>,
+        last_resolve_req: Option<ResolveRouteRequest>,
         last_route_req: Option<RegisterRouteRequest>,
+        last_route_raw_json: Option<serde_json::Value>,
     }
 
     struct MockFabricServer {
@@ -2166,11 +3002,50 @@ mod tests {
                     },
                 )
             }
+            ("GET", "/v1/routing/health") => {
+                let mut st = state.lock().await;
+                if let Some(ref expected) = st.expected_token
+                    && auth.as_deref() != Some(expected.as_str())
+                {
+                    return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                st.routing_health_calls += 1;
+                if let Some(ref health) = st.routing_health {
+                    json_resp(200, health)
+                } else {
+                    err_resp(404, "not_found", "unknown route")
+                }
+            }
+            ("POST", "/v1/routing/resolve") => {
+                let body: ResolveRouteRequest = match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
+                let mut st = state.lock().await;
+                if let Some(ref expected) = st.expected_token
+                    && auth.as_deref() != Some(expected.as_str())
+                {
+                    return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                st.resolve_calls += 1;
+                st.last_resolve_req = Some(body);
+                if let Some(ref resp) = st.resolve_response {
+                    json_resp(200, resp)
+                } else {
+                    err_resp(404, "not_found", "unknown route")
+                }
+            }
             ("POST", "/v1/routes/register") => {
+                let raw_json: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
                 let body: RegisterRouteRequest = match serde_json::from_slice(&req.body) {
                     Ok(b) => b,
                     Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
                 };
+                let operator_override = body.operator_override;
+                let routing_mode = body.routing_mode;
                 let delay = {
                     let st = state.lock().await;
                     st.route_delay_prefix
@@ -2184,6 +3059,7 @@ mod tests {
                 let mut st = state.lock().await;
                 st.register_route_calls += 1;
                 st.last_route_req = Some(body.clone());
+                st.last_route_raw_json = Some(raw_json);
                 if let Some((status, code, msg)) = &st.reject_routes_with {
                     return err_resp(*status, code, msg);
                 }
@@ -2194,6 +3070,13 @@ mod tests {
                     && auth.as_deref() != Some(expected.as_str())
                 {
                     return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                if st.enforce_carrier_block_without_override && !operator_override {
+                    return err_resp(
+                        403,
+                        "carrier_policy_rejected",
+                        "route blocked by carrier graph unless operator_override=true",
+                    );
                 }
                 // Bind a real ephemeral loopback TCP proxy listener forwarding to `target_addr`.
                 // Mirrors real `fabricd` cancellation semantics: replacing a route cancels active relays.
@@ -2245,6 +3128,8 @@ mod tests {
                         kernel_fastpath: false,
                         direction: body.link_direction,
                         scope: body.network_scope,
+                        operator_override,
+                        routing_mode,
                     },
                 )
             }
@@ -3695,5 +4580,923 @@ mod tests {
         assert_eq!(server.state.lock().await.unregister_route_calls.len(), 16);
 
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn carrier_resolve_happy_path_applies_egress_if_and_scope() {
+        #[cfg(unix)]
+        let server = MockFabricServer::start_unix(Some("carrier-tok"), 60).await;
+        #[cfg(not(unix))]
+        let server = MockFabricServer::start_tcp(Some("carrier-tok"), 60).await;
+
+        let (echo_addr, hits, stop_echo) = spawn_echo_server().await;
+        let selected_path = FibPath {
+            next_hop_node_id: "po0-hk".into(),
+            next_hop_ip: "10.42.2.114".into(),
+            egress_if: Some("eth1".into()),
+            scope: NetworkScope::PrivateIntranet,
+            carrier_tier: CarrierTier::Tier1Cable,
+            carrier_name: "CCN-GD-HK".into(),
+            full_chain: vec!["po0-gz".into(), "po0-hk".into()],
+            est_rtt_ms: 7.1,
+            priority: 10,
+            backup_only: false,
+            healthy: true,
+        };
+        server.state.lock().await.resolve_response = Some(CarrierResolveResponse {
+            matched_dst_node_id: "po0-hk".into(),
+            used_default: false,
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            selected: Some(selected_path.clone()),
+            primary: Some(selected_path.clone()),
+            backups: Vec::new(),
+            failover_active: false,
+            direct_allowed: true,
+            recommended_chain: vec!["po0-gz".into(), "po0-hk".into()],
+            reason: "primary CCN intranet path healthy".into(),
+        });
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "carrier-tok".into(),
+                source_node_id: Some("po0-gz".into()),
+                ..Default::default()
+            },
+            1,
+            "PO0(GZ)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("bridge started");
+
+        // Direct `resolve_carrier_route` returns the exact contract v1 response.
+        let direct_resolved = bridge
+            .resolve_carrier_route(Some("po0-hk"), Some("10.42.2.114"))
+            .await
+            .expect("carrier FIB resolved");
+        assert_eq!(direct_resolved.matched_dst_node_id, "po0-hk");
+        assert_eq!(
+            direct_resolved.enforcement_mode,
+            RoutingEnforcementMode::Enforce
+        );
+        assert!(!direct_resolved.failover_active);
+        assert_eq!(direct_resolved.selected.as_ref(), Some(&selected_path));
+
+        // Verify snake_case wire serialization of enums against contract.md v1.
+        let encoded = serde_json::to_value(&direct_resolved).unwrap();
+        assert_eq!(encoded["enforcement_mode"], "enforce");
+        assert_eq!(encoded["selected"]["carrier_tier"], "tier1_cable");
+        assert_eq!(encoded["selected"]["scope"], "private_intranet");
+
+        // Registering a Berth inter-node tunnel leg refines PublicInternet -> PrivateIntranet
+        // and propagates `egress_if = Some("eth1")` onto `RegisterRouteRequest`.
+        let mut stream = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-1-to-3",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("dial via carrier-refined fabric route");
+        assert_ne!(stream.peer_addr().unwrap(), echo_addr);
+        stream.write_all(b"ccn-ok").await.unwrap();
+        let mut reply = [0u8; 6];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ccn-ok");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        {
+            let st = server.state.lock().await;
+            let resolve_req = st.last_resolve_req.as_ref().expect("resolve queried");
+            assert_eq!(resolve_req.dst_node_id.as_deref(), Some("po0-hk"));
+            assert_eq!(resolve_req.dst_ip.as_deref(), Some("127.0.0.1"));
+            assert_eq!(
+                resolve_req.business_id.as_deref(),
+                Some(DEFAULT_FABRIC_BUSINESS_ID)
+            );
+            assert!(!resolve_req.operator_override);
+            assert!(resolve_req.allow_backup_only);
+
+            let route_req = st.last_route_req.as_ref().expect("route registered");
+            assert_eq!(route_req.egress_if.as_deref(), Some("eth1"));
+            assert_eq!(route_req.network_scope, NetworkScope::PrivateIntranet);
+            assert!(!route_req.operator_override);
+            assert_eq!(route_req.routing_mode, RouteRoutingMode::AutoCarrier);
+            assert_eq!(
+                route_req.eligible_links[0].scope,
+                NetworkScope::PrivateIntranet
+            );
+
+            let raw = st.last_route_raw_json.as_ref().expect("raw JSON captured");
+            assert_eq!(raw["operator_override"], false);
+            assert_eq!(raw["routing_mode"], "auto_carrier");
+        }
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn carrier_resolve_failover_active_selects_backup_and_enforces_multihop_detour() {
+        #[cfg(unix)]
+        let server = MockFabricServer::start_unix(Some("failover-tok"), 60).await;
+        #[cfg(not(unix))]
+        let server = MockFabricServer::start_tcp(Some("failover-tok"), 60).await;
+
+        let (echo_addr, hits, stop_echo) = spawn_echo_server().await;
+        let unhealthy_primary = FibPath {
+            next_hop_node_id: "po0-hk".into(),
+            next_hop_ip: echo_addr.ip().to_string(),
+            egress_if: Some("eth1".into()),
+            scope: NetworkScope::PrivateIntranet,
+            carrier_tier: CarrierTier::Tier1Cable,
+            carrier_name: "CCN".into(),
+            full_chain: vec!["po0-gz".into(), "po0-hk".into()],
+            est_rtt_ms: 7.1,
+            priority: 10,
+            backup_only: false,
+            healthy: false,
+        };
+        let same_hop_backup = FibPath {
+            next_hop_node_id: "po0-hk".into(),
+            next_hop_ip: echo_addr.ip().to_string(),
+            egress_if: Some("eth2".into()),
+            scope: NetworkScope::PublicInternet,
+            carrier_tier: CarrierTier::Tier2LocalIx,
+            carrier_name: "Backup-Egress".into(),
+            full_chain: vec!["po0-gz".into(), "po0-hk".into()],
+            est_rtt_ms: 19.0,
+            priority: 20,
+            backup_only: false,
+            healthy: true,
+        };
+        server.state.lock().await.resolve_response = Some(CarrierResolveResponse {
+            matched_dst_node_id: "po0-hk".into(),
+            used_default: false,
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            selected: Some(same_hop_backup.clone()),
+            primary: Some(unhealthy_primary),
+            backups: vec![same_hop_backup.clone()],
+            failover_active: true,
+            direct_allowed: true,
+            recommended_chain: same_hop_backup.full_chain.clone(),
+            reason: "primary eth1 link unhealthy; failing over to backup interface eth2".into(),
+        });
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "failover-tok".into(),
+                source_node_id: Some("po0-gz".into()),
+                ..Default::default()
+            },
+            3,
+            "PO0(GZ)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("bridge started");
+
+        // 1. Same-hop backup failover (`direct_allowed: true`, same next_hop_ip): applies backup's
+        //    egress_if (`eth2`) and scope (`PublicInternet`) and keeps traffic flowing seamlessly!
+        let mut stream = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-3-to-15",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("same-hop failover backup dial must succeed seamlessly");
+        assert_ne!(stream.peer_addr().unwrap(), echo_addr);
+        stream.write_all(b"backup-ok").await.unwrap();
+        let mut reply = [0u8; 9];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"backup-ok");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        {
+            let st = server.state.lock().await;
+            let route_req = st.last_route_req.as_ref().expect("route registered");
+            assert_eq!(route_req.egress_if.as_deref(), Some("eth2"));
+            assert_eq!(route_req.network_scope, NetworkScope::PublicInternet);
+            assert_eq!(
+                route_req.eligible_links[0].scope,
+                NetworkScope::PublicInternet
+            );
+        }
+
+        // 2. Multi-hop detour failover under `Enforce` mode (`!direct_allowed` AND backup
+        //    `next_hop_ip` differs from target_addr IP): MUST NOT silently dial the forbidden
+        //    direct IP; returns PermissionDenied carrying `recommended_chain` for Berth replanning!
+        let multihop_backup = FibPath {
+            next_hop_node_id: "datawave-hk".into(),
+            next_hop_ip: "82.22.31.180".into(),
+            egress_if: Some("eth2".into()),
+            scope: NetworkScope::PublicInternet,
+            carrier_tier: CarrierTier::Tier2LocalIx,
+            carrier_name: "DataWave-HK".into(),
+            full_chain: vec!["po0-hk".into(), "datawave-hk".into(), "legend-sg".into()],
+            est_rtt_ms: 33.0,
+            priority: 20,
+            backup_only: false,
+            healthy: true,
+        };
+        server.state.lock().await.resolve_response = Some(CarrierResolveResponse {
+            matched_dst_node_id: "legend-sg".into(),
+            used_default: false,
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            selected: Some(multihop_backup.clone()),
+            primary: None,
+            backups: vec![multihop_backup.clone()],
+            failover_active: true,
+            direct_allowed: false,
+            recommended_chain: multihop_backup.full_chain.clone(),
+            reason: "primary next_hop hyonix-hk unhealthy; detour via datawave-hk required".into(),
+        });
+
+        let detour_err = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-3-to-19",
+            "legend-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("Enforce multi-hop detour must reject direct dial instead of bypassing");
+        assert_eq!(detour_err.kind(), std::io::ErrorKind::PermissionDenied);
+        let typed = detour_err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<FabricDialError>())
+            .expect("error must wrap FabricDialError");
+        match typed {
+            FabricDialError::CarrierPolicyRejected {
+                recommended_chain, ..
+            } => {
+                assert_eq!(
+                    recommended_chain,
+                    &vec!["po0-hk".to_owned(), "datawave-hk".to_owned(), "legend-sg".to_owned()]
+                );
+            }
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "forbidden direct IP must NOT be dialed on multi-hop detour rejection"
+        );
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn operator_override_propagates_to_register_route_and_bypasses_carrier_block() {
+        #[cfg(unix)]
+        let server = MockFabricServer::start_unix(Some("override-tok"), 60).await;
+        #[cfg(not(unix))]
+        let server = MockFabricServer::start_tcp(Some("override-tok"), 60).await;
+
+        let (echo_addr, hits, stop_echo) = spawn_echo_server().await;
+        server.state.lock().await.enforce_carrier_block_without_override = true;
+
+        // Verify YAML & env override helpers default to false and accept true cleanly.
+        let mut parsed_cfg: FabricIntegrationConfig =
+            serde_yaml::from_str("operator_override: true\n").unwrap();
+        assert!(parsed_cfg.operator_override);
+        parsed_cfg.apply_operator_override_env(Some("false"));
+        assert!(!parsed_cfg.operator_override);
+        parsed_cfg.apply_operator_override_env(Some("true"));
+        assert!(parsed_cfg.operator_override);
+
+        // 1. Default (`operator_override: false`) sends `auto_carrier` and receives HTTP 403
+        //    `carrier_policy_rejected`: `dial_tcp_with_fallback` MUST return PermissionDenied
+        //    and NEVER silently direct-dial `echo_addr`!
+        let auto_bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "override-tok".into(),
+                ..Default::default()
+            },
+            3,
+            "PO0(HK)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("auto bridge started");
+        assert!(!auto_bridge.operator_override_enabled());
+        let blocked = dial_tcp_with_fallback(
+            Some(&auto_bridge),
+            "berth-pinned-override",
+            "hyonix-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("403 carrier_policy_rejected must NOT silently direct-dial forbidden IP");
+        assert_eq!(blocked.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            blocked
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<FabricDialError>())
+                .is_some(),
+            "PermissionDenied must carry typed FabricDialError"
+        );
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "forbidden target must receive ZERO direct connections"
+        );
+        assert!(
+            auto_bridge.is_registered().await,
+            "carrier policy rejection must not tear down the business lease"
+        );
+        {
+            let st = server.state.lock().await;
+            let raw = st.last_route_raw_json.as_ref().expect("raw JSON captured");
+            assert_eq!(raw["operator_override"], false);
+            assert_eq!(raw["routing_mode"], "auto_carrier");
+        }
+        auto_bridge.shutdown().await;
+
+        // 2. Explicit `operator_override: true` propagates `operator_override: true` and
+        //    `routing_mode: "manual_override"` so operator-pinned links ALWAYS succeed!
+        let override_bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "override-tok".into(),
+                operator_override: true,
+                ..Default::default()
+            },
+            3,
+            "PO0(HK)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("override bridge started");
+        assert!(override_bridge.operator_override_enabled());
+
+        let mut stream = dial_tcp_with_fallback(
+            Some(&override_bridge),
+            "berth-pinned-override",
+            "hyonix-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("operator_override route must bypass carrier block and connect via fabricd");
+        assert_ne!(stream.peer_addr().unwrap(), echo_addr);
+        stream.write_all(b"override").await.unwrap();
+        let mut reply = [0u8; 8];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"override");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        {
+            let st = server.state.lock().await;
+            let route_req = st.last_route_req.as_ref().expect("route registered");
+            assert!(route_req.operator_override);
+            assert_eq!(route_req.routing_mode, RouteRoutingMode::ManualOverride);
+            let raw = st.last_route_raw_json.as_ref().expect("raw JSON captured");
+            assert_eq!(raw["operator_override"], true);
+            assert_eq!(raw["routing_mode"], "manual_override");
+        }
+
+        override_bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn carrier_policy_rejected_403_denies_direct_while_404_and_unreachable_fallback_zero_spof() {
+        #[cfg(unix)]
+        let server = MockFabricServer::start_unix(Some("p0-tok"), 60).await;
+        #[cfg(not(unix))]
+        let server = MockFabricServer::start_tcp(Some("p0-tok"), 60).await;
+
+        let (echo_addr, hits, stop_echo) = spawn_echo_server().await;
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "p0-tok".into(),
+                ..Default::default()
+            },
+            3,
+            "PO0(HK)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("bridge started");
+
+        // 1. Explicit `403 carrier_policy_rejected` on `POST /v1/routes/register`:
+        //    MUST return PermissionDenied and MUST NOT dial `echo_addr` directly!
+        server.state.lock().await.reject_routes_with = Some((
+            403,
+            "carrier_policy_rejected".into(),
+            "forbidden public IP; route via Hyonix(HK)".into(),
+        ));
+        let err = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-p0-403",
+            "hyonix-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("403 carrier_policy_rejected must return PermissionDenied");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "403 carrier_policy_rejected must never fall back to direct dial"
+        );
+
+        // 2. Explicit `404 not_found` on `POST /v1/routes/register` (unsupported endpoint):
+        //    retains Zero-SPOF direct fallback!
+        server.state.lock().await.reject_routes_with = Some((
+            404,
+            "not_found".into(),
+            "endpoint unsupported on legacy daemon".into(),
+        ));
+        let mut s_404 = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-p0-404",
+            "hyonix-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("404 unsupported endpoint must keep Zero-SPOF direct fallback");
+        assert_eq!(s_404.peer_addr().unwrap(), echo_addr);
+        s_404.write_all(b"z404").await.unwrap();
+        let mut buf = [0u8; 4];
+        s_404.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"z404");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 3. `fabricd` unreachable / stopped: retains Zero-SPOF direct fallback!
+        server.stop().await;
+        let mut s_down = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-p0-down",
+            "hyonix-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("unreachable fabricd must keep Zero-SPOF direct fallback");
+        assert_eq!(s_down.peer_addr().unwrap(), echo_addr);
+        s_down.write_all(b"down").await.unwrap();
+        s_down.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"down");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        bridge.shutdown().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn cached_route_invalidates_on_primary_drain_generation_bump_and_ttl_recheck() {
+        #[cfg(unix)]
+        let server = MockFabricServer::start_unix(Some("cache-tok"), 60).await;
+        #[cfg(not(unix))]
+        let server = MockFabricServer::start_tcp(Some("cache-tok"), 60).await;
+
+        let (echo_addr, hits, stop_echo) = spawn_echo_server().await;
+
+        let primary_path = FibPath {
+            next_hop_node_id: "po0-hk".into(),
+            next_hop_ip: echo_addr.ip().to_string(),
+            egress_if: Some("eth1".into()),
+            scope: NetworkScope::PrivateIntranet,
+            carrier_tier: CarrierTier::Tier1Cable,
+            carrier_name: "CCN-GD-HK".into(),
+            full_chain: vec!["po0-gz".into(), "po0-hk".into()],
+            est_rtt_ms: 7.0,
+            priority: 10,
+            backup_only: false,
+            healthy: true,
+        };
+        let mut neighbors_gen1 = BTreeMap::new();
+        neighbors_gen1.insert(
+            "po0-hk".to_owned(),
+            NeighborHealthState {
+                peer_node_id: "po0-hk".into(),
+                healthy: true,
+                consecutive_failures: 0,
+                consecutive_successes: 3,
+                last_rtt_ms: Some(7.0),
+                last_checked_unix: Some(1_700_000_000),
+                manual_drain: false,
+                probe_addr: Some(echo_addr.to_string()),
+                last_error: None,
+            },
+        );
+        {
+            let mut st = server.state.lock().await;
+            st.routing_health = Some(RoutingHealthResponse {
+                local_node_id: "po0-gz".into(),
+                table_configured: true,
+                generation: 1,
+                neighbors: neighbors_gen1,
+            });
+            st.resolve_response = Some(CarrierResolveResponse {
+                matched_dst_node_id: "po0-hk".into(),
+                used_default: false,
+                enforcement_mode: RoutingEnforcementMode::Enforce,
+                selected: Some(primary_path.clone()),
+                primary: Some(primary_path.clone()),
+                backups: Vec::new(),
+                failover_active: false,
+                direct_allowed: true,
+                recommended_chain: primary_path.full_chain.clone(),
+                reason: "primary healthy".into(),
+            });
+        }
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "cache-tok".into(),
+                source_node_id: Some("po0-gz".into()),
+                ..Default::default()
+            },
+            1,
+            "PO0(GZ)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("bridge started");
+
+        // 1. Cold dial registers and caches primary route (`eth1`, PrivateIntranet).
+        let mut s1 = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-1-to-3",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("initial primary dial via fabricd");
+        assert_ne!(s1.peer_addr().unwrap(), echo_addr);
+        s1.write_all(b"p1").await.unwrap();
+        let mut b2 = [0u8; 2];
+        s1.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b2, b"p1");
+        assert_eq!(bridge.active_route_count().await, 1);
+        assert_eq!(server.state.lock().await.register_route_calls, 1);
+
+        // Second dial hits cache cleanly without re-registering.
+        let mut s2 = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-1-to-3",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("cached primary dial via fabricd");
+        s2.write_all(b"p2").await.unwrap();
+        s2.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b2, b"p2");
+        assert_eq!(server.state.lock().await.register_route_calls, 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // 2. Drain primary neighbor (`manual_drain = true`) + bump routing table generation 1 -> 2,
+        //    and switch `resolve` to Enforce multi-hop detour via backup `yuntu-hk`.
+        let detour_backup = FibPath {
+            next_hop_node_id: "yuntu-hk".into(),
+            next_hop_ip: "149.104.6.127".into(),
+            egress_if: Some("eth0".into()),
+            scope: NetworkScope::PublicInternet,
+            carrier_tier: CarrierTier::Tier3Backup,
+            carrier_name: "Yuntu-HK".into(),
+            full_chain: vec!["po0-gz".into(), "yuntu-hk".into(), "po0-hk".into()],
+            est_rtt_ms: 28.0,
+            priority: 30,
+            backup_only: true,
+            healthy: true,
+        };
+        {
+            let mut st = server.state.lock().await;
+            let health = st.routing_health.as_mut().unwrap();
+            health.generation = 2;
+            health.neighbors.get_mut("po0-hk").unwrap().manual_drain = true;
+            st.resolve_response = Some(CarrierResolveResponse {
+                matched_dst_node_id: "po0-hk".into(),
+                used_default: false,
+                enforcement_mode: RoutingEnforcementMode::Enforce,
+                selected: Some(detour_backup.clone()),
+                primary: Some(FibPath {
+                    healthy: false,
+                    ..primary_path.clone()
+                }),
+                backups: vec![detour_backup.clone()],
+                failover_active: true,
+                direct_allowed: false,
+                recommended_chain: detour_backup.full_chain.clone(),
+                reason: "primary neighbor po0-hk drained; detour via yuntu-hk".into(),
+            });
+        }
+
+        // Health/generation refresh MUST invalidate & unregister the stale cached route immediately!
+        assert_eq!(bridge.refresh_carrier_routing_state().await, Some(true));
+        assert_eq!(
+            bridge.active_route_count().await,
+            0,
+            "draining primary / bumping generation must evict stale cached routes"
+        );
+        assert_eq!(
+            server.state.lock().await.unregister_route_calls.len(),
+            1,
+            "evicted stale route must be unregistered on fabricd"
+        );
+
+        // Next dial MUST NOT reuse the stale route or direct-dial the drained primary IP!
+        let err = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-1-to-3",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("drained primary requiring multi-hop detour must return PermissionDenied");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            2,
+            "stale/drained primary must receive zero direct connections"
+        );
+        match err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<FabricDialError>())
+            .expect("typed FabricDialError")
+        {
+            FabricDialError::CarrierPolicyRejected {
+                recommended_chain, ..
+            } => {
+                assert_eq!(
+                    recommended_chain,
+                    &vec!["po0-gz".to_owned(), "yuntu-hk".to_owned(), "po0-hk".to_owned()]
+                );
+            }
+        }
+
+        // 3. Per-route TTL recheck (even without `/v1/routing/health` generation bump):
+        //    re-establish primary, expire TTL, switch `resolve` to same-IP backup interface `eth2`
+        //    (`failover_active = true`, `direct_allowed = true`), and verify automatic re-register!
+        bridge.set_carrier_recheck_ttl_for_test(Duration::from_millis(40));
+        server.state.lock().await.resolve_response = Some(CarrierResolveResponse {
+            matched_dst_node_id: "po0-hk".into(),
+            used_default: false,
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            selected: Some(primary_path.clone()),
+            primary: Some(primary_path.clone()),
+            backups: Vec::new(),
+            failover_active: false,
+            direct_allowed: true,
+            recommended_chain: primary_path.full_chain.clone(),
+            reason: "primary recovered".into(),
+        });
+        let s3 = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-1-to-3",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("recovered primary route");
+        assert_ne!(s3.peer_addr().unwrap(), echo_addr);
+        let reg_calls_before_ttl = server.state.lock().await.register_route_calls;
+        assert_eq!(
+            server
+                .state
+                .lock()
+                .await
+                .last_route_req
+                .as_ref()
+                .unwrap()
+                .egress_if
+                .as_deref(),
+            Some("eth1")
+        );
+
+        // Switch `resolve` to backup interface `eth2` without changing routing_health generation.
+        let same_ip_backup = FibPath {
+            next_hop_node_id: "po0-hk".into(),
+            next_hop_ip: echo_addr.ip().to_string(),
+            egress_if: Some("eth2".into()),
+            scope: NetworkScope::PublicInternet,
+            carrier_tier: CarrierTier::Tier2LocalIx,
+            carrier_name: "Backup-Eth2".into(),
+            full_chain: vec!["po0-gz".into(), "po0-hk".into()],
+            est_rtt_ms: 15.0,
+            priority: 20,
+            backup_only: false,
+            healthy: true,
+        };
+        server.state.lock().await.resolve_response = Some(CarrierResolveResponse {
+            matched_dst_node_id: "po0-hk".into(),
+            used_default: false,
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            selected: Some(same_ip_backup.clone()),
+            primary: Some(FibPath {
+                healthy: false,
+                ..primary_path
+            }),
+            backups: vec![same_ip_backup.clone()],
+            failover_active: true,
+            direct_allowed: true,
+            recommended_chain: same_ip_backup.full_chain.clone(),
+            reason: "eth1 unhealthy; failover to eth2".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(65)).await;
+
+        let s4 = dial_tcp_with_fallback(
+            Some(&bridge),
+            "berth-hop-1-to-3",
+            "po0-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("TTL recheck must invalidate stale eth1 route and re-register eth2 backup");
+        assert_ne!(s4.peer_addr().unwrap(), echo_addr);
+        {
+            let st = server.state.lock().await;
+            assert_eq!(
+                st.register_route_calls,
+                reg_calls_before_ttl + 1,
+                "TTL recheck with changed failover egress_if must re-register route"
+            );
+            let req = st.last_route_req.as_ref().unwrap();
+            assert_eq!(req.egress_if.as_deref(), Some("eth2"));
+            assert_eq!(req.network_scope, NetworkScope::PublicInternet);
+        }
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn carrier_resolve_404_and_unconfigured_table_gracefully_fallback_zero_spof() {
+        #[cfg(unix)]
+        let server = MockFabricServer::start_unix(Some("legacy-tok"), 60).await;
+        #[cfg(not(unix))]
+        let server = MockFabricServer::start_tcp(Some("legacy-tok"), 60).await;
+
+        let (echo_addr, hits, stop_echo) = spawn_echo_server().await;
+
+        // 1. Older `fabricd`: `resolve_response == None` -> returns HTTP 404 (`not_found`).
+        let legacy_bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "legacy-tok".into(),
+                ..Default::default()
+            },
+            5,
+            "Hyonix(HK)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("legacy bridge started");
+
+        assert!(
+            legacy_bridge
+                .resolve_carrier_route(Some("hyonix-sg"), Some("178.173.239.234"))
+                .await
+                .is_none(),
+            "404 from older fabricd must cleanly return None"
+        );
+        assert_eq!(server.state.lock().await.resolve_calls, 1);
+
+        // Subsequent calls short-circuit without spamming 404s, and route registration succeeds!
+        let mut stream = dial_tcp_with_fallback(
+            Some(&legacy_bridge),
+            "berth-hop-5-to-7",
+            "hyonix-sg",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("dial via legacy fabricd must succeed with zero SPOF");
+        assert_ne!(stream.peer_addr().unwrap(), echo_addr);
+        stream.write_all(b"legacy").await.unwrap();
+        let mut reply = [0u8; 6];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"legacy");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        {
+            let st = server.state.lock().await;
+            assert_eq!(
+                st.resolve_calls, 1,
+                "after 404 not_found, subsequent routes must not spam /v1/routing/resolve"
+            );
+            let route_req = st.last_route_req.as_ref().expect("route registered");
+            assert_eq!(route_req.egress_if, None);
+            assert_eq!(route_req.network_scope, NetworkScope::PublicInternet);
+        }
+        legacy_bridge.shutdown().await;
+
+        // 2. Modern `fabricd` with unconfigured carrier table (`enforcement_mode: Disabled`,
+        //    `selected/primary: None`, `backups: []`, matching real `fabricd` reconcilers.rs):
+        //    returns `None` cleanly and keeps forwarding with caller defaults.
+        server.state.lock().await.resolve_response = Some(CarrierResolveResponse {
+            matched_dst_node_id: "hyonix-sg".into(),
+            used_default: false,
+            enforcement_mode: RoutingEnforcementMode::Disabled,
+            selected: None,
+            primary: None,
+            backups: Vec::new(),
+            failover_active: false,
+            direct_allowed: true,
+            recommended_chain: Vec::new(),
+            reason: "carrier routing table not configured; direct routing allowed".into(),
+        });
+        let unconfigured_bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "legacy-tok".into(),
+                ..Default::default()
+            },
+            5,
+            "Hyonix(HK)",
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("unconfigured bridge started");
+
+        assert!(
+            unconfigured_bridge
+                .resolve_carrier_route(Some("hyonix-sg"), Some("178.173.239.234"))
+                .await
+                .is_none(),
+            "table_configured == false must cleanly return None"
+        );
+        let listen = unconfigured_bridge
+            .ensure_tcp_route(
+                "berth-unconfigured-route",
+                "hyonix-sg",
+                &echo_addr.to_string(),
+                LinkDirection::Unidirectional,
+                NetworkScope::PublicInternet,
+            )
+            .await
+            .expect("route registration must succeed when table_configured == false");
+        assert_ne!(listen, echo_addr);
+
+        unconfigured_bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
     }
 }
