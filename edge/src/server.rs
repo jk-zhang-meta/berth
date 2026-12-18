@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -15,7 +16,6 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Status
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::Service;
-use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use rand::RngCore;
@@ -31,11 +31,13 @@ use crate::config::{
     Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT, normalize_listen_addr,
 };
 use crate::fabric::{
-    EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, FabricRouteInstance,
-    FabricStreamLease, dial_tcp_with_fallback_tracked, make_destination_route_id,
-    scope_for_link_class, tune_tcp_stream,
+    EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, FabricRouteInstance, FabricStream,
+    FabricStreamLease, FabricTransportIntent, dial_stream_with_intent_tracked,
+    make_intent_route_id, scope_for_link_class, tune_tcp_stream,
 };
-use fabric_proto::{LinkDirection, NetworkScope};
+use fabric_proto::{
+    LinkDirection, RegisterTrunkServiceRequest, TrunkLocalTarget, TrunkProtectionMode,
+};
 use crate::identity::{
     AntigravityBridgeMode, AntigravitySseUnwrapper, is_blocked_upstream_response_header,
     normalize_codex_ws_client_frame, prepare_landing_http_request, prepare_landing_ws_session,
@@ -418,14 +420,24 @@ struct CachedCred {
     expires_at: Instant,
 }
 
-const MAX_TRANSIT_HOP_META_ENTRIES: usize = 512;
+const MAX_H2C_POOL_ENTRIES: usize = 512;
 
-#[derive(Debug, Clone)]
-struct TransitHopMeta {
-    role_prefix: String,
-    target_node_id: String,
-    scope: NetworkScope,
-    recorded_at: Instant,
+/// Mode-isolated connection pool key for inter-node HTTP/2 cleartext (H2C) transit hops.
+///
+/// Includes the exact [`FabricTransportIntent`] (protection mode + peer node ID + service tag)
+/// alongside the logical `dial_addr` so an HTTP/2 pool can NEVER reuse a cleartext `ExistingRoute`
+/// connection when a hop requires `TrunkAuthenticatedTls`, nor can a fallback cleartext connection
+/// pollute a `TrunkAuthenticatedTls` pool bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct H2cPoolKey {
+    pub(crate) dial_addr: String,
+    pub(crate) intent: FabricTransportIntent,
+}
+
+struct PooledH2cEntry {
+    sender: hyper::client::conn::http2::SendRequest<EdgeBody>,
+    generation: u64,
+    last_used: Instant,
 }
 
 /// Thin zero-copy TCP stream wrapper that observes immediate post-connect upstream EOFs
@@ -433,7 +445,7 @@ struct TransitHopMeta {
 /// sockets and feeds them back into [`FabricBridge`] strictly scoped to this socket's exact
 /// [`FabricRouteInstance`] — with zero cross-request shared mutable state.
 struct FabricTrackedStream {
-    inner: tokio::net::TcpStream,
+    inner: FabricStream,
     fabric: Option<Arc<FabricBridge>>,
     fabric_route: Option<FabricRouteInstance>,
     _stream_lease: Option<FabricStreamLease>,
@@ -447,7 +459,7 @@ struct FabricTrackedStream {
 
 impl FabricTrackedStream {
     fn new(
-        inner: tokio::net::TcpStream,
+        inner: FabricStream,
         fabric: Option<Arc<FabricBridge>>,
         fabric_route: Option<FabricRouteInstance>,
         stream_lease: Option<FabricStreamLease>,
@@ -466,7 +478,7 @@ impl FabricTrackedStream {
     }
 
     fn new_probe_observer(
-        inner: tokio::net::TcpStream,
+        inner: FabricStream,
         stream_lease: Option<FabricStreamLease>,
         connected_at: Instant,
         received_flag: Arc<AtomicBool>,
@@ -499,12 +511,6 @@ impl FabricTrackedStream {
                 let _ = fb.report_early_upstream_drop(&instance).await;
             });
         }
-    }
-}
-
-impl hyper_util::client::legacy::connect::Connection for FabricTrackedStream {
-    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-        self.inner.connected()
     }
 }
 
@@ -584,18 +590,6 @@ impl tokio::io::AsyncWrite for FabricTrackedStream {
     }
 }
 
-/// Custom HTTP/2 cleartext TCP connector for Berth inter-node transit hops.
-///
-/// Preserves the original logical next-hop URI / `:authority` / `Host` header end-to-end while
-/// performing physical L4 loopback substitution through `FabricBridge` and falling back cleanly
-/// to direct TCP connect BEFORE hyper sends any HTTP/2 headers or request body.
-#[derive(Clone)]
-struct FabricH2cConnector {
-    fabric: Option<Arc<FabricBridge>>,
-    hop_routes: Arc<RwLock<HashMap<String, TransitHopMeta>>>,
-    connect_timeout: Duration,
-}
-
 fn uri_to_dial_addr(uri: &Uri) -> std::io::Result<String> {
     let host = uri.host().ok_or_else(|| {
         std::io::Error::new(
@@ -617,68 +611,21 @@ fn uri_to_dial_addr(uri: &Uri) -> std::io::Result<String> {
     }
 }
 
-impl tower_service::Service<Uri> for FabricH2cConnector {
-    type Response = TokioIo<FabricTrackedStream>;
-    type Error = std::io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+fn strict_loopback_target_for_listener(bound_addr: SocketAddr) -> Option<SocketAddr> {
+    if bound_addr.port() == 0 {
+        return None;
     }
-
-    fn call(&mut self, dst: Uri) -> Self::Future {
-        let fabric = self.fabric.clone();
-        let hop_routes = Arc::clone(&self.hop_routes);
-        let connect_timeout = self.connect_timeout;
-        Box::pin(async move {
-            let direct_addr = uri_to_dial_addr(&dst)?;
-            let meta = {
-                let guard = hop_routes.read().unwrap_or_else(|e| e.into_inner());
-                guard.get(&direct_addr).cloned()
-            };
-
-            let tracked = if let (Some(fb), Some(meta)) = (fabric.as_deref(), meta) {
-                let route_id = make_destination_route_id(
-                    &meta.role_prefix,
-                    &meta.target_node_id,
-                    &direct_addr,
-                    LinkDirection::Unidirectional,
-                    meta.scope,
-                );
-                let dialed = dial_tcp_with_fallback_tracked(
-                    Some(fb),
-                    &route_id,
-                    &meta.target_node_id,
-                    &direct_addr,
-                    LinkDirection::Unidirectional,
-                    meta.scope,
-                    connect_timeout,
-                )
-                .await?;
-                FabricTrackedStream::new(
-                    dialed.stream,
-                    fabric.clone(),
-                    dialed.fabric_route,
-                    dialed.stream_lease,
-                    dialed.connected_at,
-                )
-            } else {
-                let stream = tokio::time::timeout(
-                    connect_timeout,
-                    tokio::net::TcpStream::connect(&direct_addr),
-                )
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("connect timeout to {direct_addr}"),
-                    )
-                })??;
-                tune_tcp_stream(&stream);
-                FabricTrackedStream::new(stream, None, None, None, Instant::now())
-            };
-            Ok(TokioIo::new(tracked))
-        })
+    if bound_addr.ip().is_loopback() {
+        Some(bound_addr)
+    } else if bound_addr.ip().is_unspecified() {
+        let ip = if bound_addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        Some(SocketAddr::new(ip, bound_addr.port()))
+    } else {
+        None
     }
 }
 
@@ -691,8 +638,8 @@ pub struct EdgeServer {
     upstream: Arc<LandingCageExecutor>,
     ssrf_guard: Arc<CompatSsrfGuard>,
     fabric: Option<Arc<FabricBridge>>,
-    transit_hop_routes: Arc<RwLock<HashMap<String, TransitHopMeta>>>,
-    h2c_client: LegacyClient<FabricH2cConnector, EdgeBody>,
+    h2c_pools: Arc<tokio::sync::Mutex<HashMap<H2cPoolKey, PooledH2cEntry>>>,
+    h2c_pool_gen: AtomicU64,
     roles: RwLock<Vec<String>>,
     creds: RwLock<HashMap<String, CachedCred>>,
     account_queues: Mutex<HashMap<i64, Arc<AccountWaitQueue>>>,
@@ -729,19 +676,6 @@ impl EdgeServer {
         ssrf_guard: Arc<CompatSsrfGuard>,
         fabric: Option<Arc<FabricBridge>>,
     ) -> Arc<Self> {
-        let transit_hop_routes = Arc::new(RwLock::new(HashMap::new()));
-        let connector = FabricH2cConnector {
-            fabric: fabric.clone(),
-            hop_routes: Arc::clone(&transit_hop_routes),
-            connect_timeout: Duration::from_secs(10),
-        };
-        let h2c_client = LegacyClient::builder(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .http2_only(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .build(connector);
         let initial_roles = cfg.roles.clone();
         let conn_limit = (cfg.max_concurrent_streams as usize).saturating_mul(4).max(256);
         let probe_http = reqwest::Client::builder()
@@ -760,8 +694,8 @@ impl EdgeServer {
             upstream,
             ssrf_guard,
             fabric,
-            transit_hop_routes,
-            h2c_client,
+            h2c_pools: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            h2c_pool_gen: AtomicU64::new(1),
             roles: RwLock::new(initial_roles),
             creds: RwLock::new(HashMap::new()),
             account_queues: Mutex::new(HashMap::new()),
@@ -773,6 +707,11 @@ impl EdgeServer {
             probe_http,
             outbox_write_failures: AtomicI64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn h2c_pool_keys_for_test(&self) -> Vec<H2cPoolKey> {
+        self.h2c_pools.lock().await.keys().cloned().collect()
     }
 
     pub fn outbox_write_failures(&self) -> i64 {
@@ -841,17 +780,82 @@ impl EdgeServer {
         self.serve_listener(listener, shutdown).await
     }
 
+    async fn register_trunk_h2c_service_for_listener(&self, bound_addr: SocketAddr) {
+        let Some(fb) = self.fabric.as_deref() else {
+            return;
+        };
+        if !fb.trunk_enabled() {
+            return;
+        }
+        let Some(loopback_target) = strict_loopback_target_for_listener(bound_addr) else {
+            warn!(
+                %bound_addr,
+                "berth-edge H2C listener is not loopback/unspecified; skipping fabricd trunk loopback service registration"
+            );
+            return;
+        };
+        let req = RegisterTrunkServiceRequest {
+            business_id: fb.business_id().to_owned(),
+            tenant_id: String::new(),
+            service_tag: fb.trunk_h2c_service_tag().to_owned(),
+            local_target: TrunkLocalTarget::LoopbackTcp {
+                addr: loopback_target,
+            },
+            permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+            max_lanes: 1,
+            one_shot: false,
+            ttl_secs: 60,
+            authorization_ref: None,
+        };
+        // Durably record desired service BEFORE any bounded network wait so initial `fabricd`
+        // unavailability or startup timeout never drops `berth.h2c` registration recovery.
+        if let Err(e) = fb.record_desired_trunk_service(&req).await {
+            warn!(
+                %loopback_target,
+                error = %e,
+                "berth-edge H2C trunk service validation rejected; skipping registration"
+            );
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(2), fb.register_trunk_service(&req)).await {
+            Ok(Ok(resp)) => {
+                info!(
+                    service_id = %resp.service_id,
+                    service_tag = %resp.service_tag,
+                    %loopback_target,
+                    ttl_secs = resp.ttl_secs,
+                    "berth-edge registered H2C e2e_tls13 trunk service with fabricd"
+                );
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    %loopback_target,
+                    error = %e,
+                    "berth-edge H2C trunk service registration unavailable; listener continues with direct/legacy routes"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    %loopback_target,
+                    "berth-edge H2C trunk service registration timed out; listener continues with direct/legacy routes"
+                );
+            }
+        }
+    }
+
     pub async fn serve_listener(
         self: Arc<Self>,
         listener: TcpListener,
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
+        let bound_addr = listener.local_addr()?;
         info!(
             "berth-edge[{}] data-plane listening on {} roles={:?} (pure Rust HTTP/1.1+h2c)",
             self.cfg.node_name,
-            listener.local_addr()?,
+            bound_addr,
             self.roles()
         );
+        self.register_trunk_h2c_service_for_listener(bound_addr).await;
         let max_streams = self.cfg.max_concurrent_streams;
         loop {
             tokio::select! {
@@ -1126,7 +1130,6 @@ impl EdgeServer {
                     );
                 }
             };
-            self.record_transit_hop_meta(&uri, next_hop);
             let build_probe_req = || {
                 Request::builder()
                     .method(Method::POST)
@@ -2230,35 +2233,169 @@ impl EdgeServer {
 
     // ---------- Multi-Hop Tunnel Dispatch ----------
 
-    fn record_transit_hop_meta(&self, uri: &Uri, next_hop: &RouteHop) {
-        if self.fabric.is_none() || next_hop.link_class == "reverse_tunnel" {
-            return;
+    fn resolve_h2c_intent(&self, next_hop: &RouteHop, dial_addr: &str) -> FabricTransportIntent {
+        self.fabric
+            .as_deref()
+            .map(|fb| fb.resolve_trunk_h2c_intent(next_hop.node_id, &next_hop.node_name, dial_addr))
+            .unwrap_or(FabricTransportIntent::ExistingRoute)
+    }
+
+    async fn evict_h2c_pool_entry(&self, key: &H2cPoolKey, generation: u64) {
+        let mut pool = self.h2c_pools.lock().await;
+        if pool.get(key).is_some_and(|e| e.generation == generation) {
+            pool.remove(key);
         }
-        let Ok(dial_addr) = uri_to_dial_addr(uri) else {
-            return;
-        };
-        let mut guard = self
-            .transit_hop_routes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_TRANSIT_HOP_META_ENTRIES
-            && !guard.contains_key(&dial_addr)
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.recorded_at)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
-        }
-        guard.insert(
-            dial_addr,
-            TransitHopMeta {
-                role_prefix: format!("berth-hop-{}", self.cfg.node_id),
-                target_node_id: format!("berth-node-{}", next_hop.node_id),
-                scope: scope_for_link_class(&next_hop.link_class),
-                recorded_at: Instant::now(),
-            },
+    }
+
+    async fn send_h2c_request_pooled(
+        &self,
+        next_hop: &RouteHop,
+        uri: &Uri,
+        req: Request<EdgeBody>,
+    ) -> anyhow::Result<Response<Incoming>> {
+        let dial_addr = uri_to_dial_addr(uri)?;
+        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr);
+        // Defense in depth: inter-VPS cleartext H2C MUST NEVER use opaque passthrough_splice.
+        debug_assert!(
+            !matches!(desired_intent, FabricTransportIntent::TrunkOpaque { .. }),
+            "inter-VPS cleartext H2C must never request TrunkOpaque"
         );
+        let desired_key = H2cPoolKey {
+            dial_addr: dial_addr.clone(),
+            intent: desired_intent.clone(),
+        };
+
+        // 1. Check the mode-isolated pool for an active H2 sender matching the EXACT desired intent.
+        //    A cleartext `ExistingRoute` connection can NEVER satisfy `TrunkAuthenticatedTls`.
+        let cached = {
+            let mut pool = self.h2c_pools.lock().await;
+            if let Some(entry) = pool.get_mut(&desired_key) {
+                if entry.sender.is_closed() {
+                    pool.remove(&desired_key);
+                    None
+                } else {
+                    entry.last_used = Instant::now();
+                    Some((entry.sender.clone(), entry.generation))
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((mut sender, generation)) = cached {
+            if sender.ready().await.is_ok() {
+                // Request is transmitted once; NEVER replay non-idempotent requests on error.
+                return match sender.send_request(req).await {
+                    Ok(resp) => Ok(resp),
+                    Err(e) => {
+                        self.evict_h2c_pool_entry(&desired_key, generation).await;
+                        Err(e.into())
+                    }
+                };
+            }
+            // Connection became unready before consuming `req`; evict and dial cleanly below.
+            self.evict_h2c_pool_entry(&desired_key, generation).await;
+        }
+
+        // 2. Dial a fresh TCP stream via FabricBridge with typed protection intent BEFORE consuming `req`.
+        let target_node_id = desired_intent
+            .peer_and_service()
+            .map(|(peer, _)| peer.to_owned())
+            .unwrap_or_else(|| format!("berth-node-{}", next_hop.node_id));
+        let scope = scope_for_link_class(&next_hop.link_class);
+        let route_id = make_intent_route_id(
+            &format!("berth-hop-{}", self.cfg.node_id),
+            &target_node_id,
+            &dial_addr,
+            LinkDirection::Unidirectional,
+            scope,
+            &desired_intent,
+        );
+        let dialed = dial_stream_with_intent_tracked(
+            self.fabric.as_deref(),
+            &route_id,
+            &target_node_id,
+            &dial_addr,
+            LinkDirection::Unidirectional,
+            scope,
+            &desired_intent,
+            None,
+            Duration::from_secs(10),
+        )
+        .await?;
+
+        // CRITICAL POOL ISOLATION: key the pooled sender by the ACTUAL achieved protection intent!
+        // If `TrunkAuthenticatedTls` fell back to an authorized `ExistingRoute`/direct stream due to
+        // `trunk_unavailable`, store it ONLY under `ExistingRoute` so it NEVER pollutes the
+        // `TrunkAuthenticatedTls` pool bucket or blocks upgrade once trunk recovers.
+        let actual_key = H2cPoolKey {
+            dial_addr,
+            intent: dialed.actual_transport_intent(),
+        };
+        let tracked = FabricTrackedStream::new(
+            dialed.stream,
+            self.fabric.clone(),
+            dialed.fabric_route,
+            dialed.stream_lease,
+            dialed.connected_at,
+        );
+
+        let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        h2_builder
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Some(Duration::from_secs(20)))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true);
+
+        let (mut sender, h2_conn) = h2_builder.handshake(TokioIo::new(tracked)).await?;
+        let generation = self.h2c_pool_gen.fetch_add(1, Ordering::Relaxed);
+        let pools_for_task = Arc::clone(&self.h2c_pools);
+        let key_for_task = actual_key.clone();
+        tokio::spawn(async move {
+            let _ = h2_conn.await;
+            let mut pool = pools_for_task.lock().await;
+            if pool
+                .get(&key_for_task)
+                .is_some_and(|e| e.generation == generation)
+            {
+                pool.remove(&key_for_task);
+            }
+        });
+
+        {
+            let mut pool = self.h2c_pools.lock().await;
+            if pool.len() >= MAX_H2C_POOL_ENTRIES && !pool.contains_key(&actual_key) {
+                pool.retain(|_, entry| !entry.sender.is_closed());
+                if pool.len() >= MAX_H2C_POOL_ENTRIES
+                    && let Some(oldest_key) = pool
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                        .map(|(k, _)| k.clone())
+                {
+                    pool.remove(&oldest_key);
+                }
+            }
+            pool.insert(
+                actual_key.clone(),
+                PooledH2cEntry {
+                    sender: sender.clone(),
+                    generation,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+
+        if let Err(e) = sender.ready().await {
+            self.evict_h2c_pool_entry(&actual_key, generation).await;
+            return Err(e.into());
+        }
+        match sender.send_request(req).await {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                self.evict_h2c_pool_entry(&actual_key, generation).await;
+                Err(e.into())
+            }
+        }
     }
 
     async fn send_idempotent_probe_h2c_once(
@@ -2268,22 +2405,29 @@ impl EdgeServer {
         req: Request<EdgeBody>,
     ) -> Result<Response<Incoming>, (anyhow::Error, Option<FabricRouteInstance>)> {
         let dial_addr = uri_to_dial_addr(uri).map_err(|e| (e.into(), None))?;
-        let target_node_id = format!("berth-node-{}", next_hop.node_id);
+        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr);
+        let target_node_id = desired_intent
+            .peer_and_service()
+            .map(|(peer, _)| peer.to_owned())
+            .unwrap_or_else(|| format!("berth-node-{}", next_hop.node_id));
         let scope = scope_for_link_class(&next_hop.link_class);
-        let route_id = make_destination_route_id(
+        let route_id = make_intent_route_id(
             &format!("berth-hop-{}", self.cfg.node_id),
             &target_node_id,
             &dial_addr,
             LinkDirection::Unidirectional,
             scope,
+            &desired_intent,
         );
-        let dialed = dial_tcp_with_fallback_tracked(
+        let dialed = dial_stream_with_intent_tracked(
             self.fabric.as_deref(),
             &route_id,
             &target_node_id,
             &dial_addr,
             LinkDirection::Unidirectional,
             scope,
+            &desired_intent,
+            None,
             Duration::from_secs(5),
         )
         .await
@@ -2347,9 +2491,8 @@ impl EdgeServer {
             format!("http://{}{path}", next_hop.addr)
         };
         let uri: Uri = req_uri_str.parse()?;
-        self.record_transit_hop_meta(&uri, next_hop);
 
-        let mut builder = Request::builder().method(Method::POST).uri(uri);
+        let mut builder = Request::builder().method(Method::POST).uri(uri.clone());
         let conn_nominated = connection_nominated_headers(orig_headers);
         for (k, v) in orig_headers {
             let lk = k.as_str().to_ascii_lowercase();
@@ -2384,7 +2527,7 @@ impl EdgeServer {
                 .ok_or_else(|| anyhow::anyhow!("reverse tunnel hub unavailable"))?;
             Ok(hub.round_trip(next_hop.node_id, fwd_req).await?)
         } else {
-            Ok(self.h2c_client.request(fwd_req).await?)
+            self.send_h2c_request_pooled(next_hop, &uri, fwd_req).await
         }
     }
 

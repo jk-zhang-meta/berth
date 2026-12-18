@@ -13,7 +13,7 @@
 //!   propagate `FabricDialError::CarrierPolicyRejected` (`io::ErrorKind::PermissionDenied`) so
 //!   Berth never silently bypasses carrier enforcement by direct-dialing a forbidden IP.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
@@ -25,18 +25,26 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use fabric_proto::{
-    DEFAULT_SOCKET_PATH, EligibleLink, FabricClient, FabricClientError, FibPath, HeartbeatRequest,
-    LinkDirection, MAX_ROUTE_ID_LEN, NetworkScope, RegisterBusinessRequest, RegisterRouteRequest,
-    RegisterRouteResponse, ResolveRouteRequest, ResolveRouteResponse, RouteRoutingMode,
-    RoutingEnforcementMode, RoutingHealthResponse, StreamDirection, TrafficClass,
-    UnregisterRouteRequest, is_valid_route_id,
+    AcceptTrunkRequest, AcceptTrunkResponse, DEFAULT_SOCKET_PATH, DialTrunkRequest,
+    DialTrunkResponse, EligibleLink, FabricClient, FabricClientError, FibPath, HeartbeatRequest,
+    LinkDirection, MAX_ROUTE_ID_LEN, NetworkScope, PlanTrunkRequest, PlanTrunkResponse,
+    RegisterBusinessRequest, RegisterRouteRequest, RegisterRouteResponse,
+    RegisterTrunkServiceRequest, RegisterTrunkServiceResponse, ResolveRouteRequest,
+    ResolveRouteResponse, RouteRoutingMode, RoutingEnforcementMode, RoutingHealthResponse,
+    StreamDirection, TrafficClass, TrunkCapabilityResponse, TrunkCipherDto, TrunkErrorCode,
+    TrunkLocalTarget, TrunkProtectionMode, TrunkServiceHeartbeatRequest,
+    TrunkServiceHeartbeatResponse, UnregisterRouteRequest, is_valid_hex_128, is_valid_hex_256,
+    is_valid_resource_id, is_valid_route_id, is_valid_service_tag,
 };
 use futures_util::future::join_all;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -59,6 +67,30 @@ pub const ENV_FABRIC_ENABLED: &str = "BERTH_FABRIC_ENABLED";
 pub const ENV_FABRIC_TOKEN: &str = "BERTH_FABRIC_TOKEN";
 pub const ENV_FABRIC_PROXY_EGRESS: &str = "BERTH_FABRIC_PROXY_EGRESS";
 pub const ENV_FABRIC_OPERATOR_OVERRIDE: &str = "BERTH_FABRIC_OPERATOR_OVERRIDE";
+pub const ENV_FABRIC_TRUNK_ENABLED: &str = "BERTH_FABRIC_TRUNK_ENABLED";
+pub const ENV_FABRIC_TRUNK_H2C_SERVICE_TAG: &str = "BERTH_FABRIC_TRUNK_H2C_SERVICE_TAG";
+pub const ENV_FABRIC_TRUNK_BRT2_SERVICE_TAG: &str = "BERTH_FABRIC_TRUNK_BRT2_SERVICE_TAG";
+pub const ENV_FABRIC_TRUNK_MGMT_SERVICE_TAG: &str = "BERTH_FABRIC_TRUNK_MGMT_SERVICE_TAG";
+pub const ENV_FABRIC_TRUNK_PEER_MAP: &str = "BERTH_FABRIC_TRUNK_PEER_MAP";
+pub const ENV_FABRIC_TRUNK_HUB_PEER_NODE_ID: &str = "BERTH_FABRIC_TRUNK_HUB_PEER_NODE_ID";
+pub const ENV_FABRIC_TRUNK_MGMT_PEER_NODE_ID: &str = "BERTH_FABRIC_TRUNK_MGMT_PEER_NODE_ID";
+pub const ENV_FABRIC_TRUNK_LOOPBACK_ATTACH_ADDR: &str = "BERTH_FABRIC_TRUNK_LOOPBACK_ATTACH_ADDR";
+pub const ENV_FABRIC_TRUNK_REQUIRE_CHANNEL_BINDING: &str =
+    "BERTH_FABRIC_TRUNK_REQUIRE_CHANNEL_BINDING";
+pub const ENV_FABRIC_TRUNK_AUTHORIZATION_REF: &str = "BERTH_FABRIC_TRUNK_AUTHORIZATION_REF";
+
+pub const DEFAULT_TRUNK_H2C_SERVICE_TAG: &str = "berth.h2c";
+pub const DEFAULT_TRUNK_BRT2_SERVICE_TAG: &str = "berth.brt2";
+pub const DEFAULT_TRUNK_MGMT_SERVICE_TAG: &str = "berth.bhe1";
+
+const LOOPBACK_KEY_DOMAIN: &[u8] = b"HFT1-LOOPBACK-KEY-V1\0";
+const LOOPBACK_CLIENT_DOMAIN: &[u8] = b"HFT1-LOOPBACK-CLIENT-V1\0";
+const LOOPBACK_SERVER_DOMAIN: &[u8] = b"HFT1-LOOPBACK-SERVER-V1\0";
+const UDS_ATTACH_PREFIX: &str = "HFT1-ATTACH ";
+const UDS_ATTACH_OK: &[u8] = b"OK\n";
+const DEFAULT_TRUNK_ATTACH_TIMEOUT_MS: u64 = 3_000;
+const MAX_TRUNK_ATTACH_TIMEOUT_MS: u64 = 10_000;
+const MAX_UNIX_ATTACH_PATH_LEN: usize = 104;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_CARRIER_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -103,6 +135,18 @@ const fn default_quota_share_pct() -> u8 {
 
 const fn default_max_cached_routes() -> usize {
     DEFAULT_MAX_CACHED_ROUTES
+}
+
+fn default_trunk_h2c_service_tag() -> String {
+    DEFAULT_TRUNK_H2C_SERVICE_TAG.to_owned()
+}
+
+fn default_trunk_brt2_service_tag() -> String {
+    DEFAULT_TRUNK_BRT2_SERVICE_TAG.to_owned()
+}
+
+fn default_trunk_mgmt_service_tag() -> String {
+    DEFAULT_TRUNK_MGMT_SERVICE_TAG.to_owned()
 }
 
 /// Resolved Carrier FIB response returned by `fabricd`'s `POST /v1/routing/resolve`.
@@ -171,6 +215,45 @@ pub struct FabricIntegrationConfig {
     /// enforcement rules. Defaults to `false`.
     #[serde(default)]
     pub operator_override: bool,
+    /// Opt-in gate for HarborFabric SOTA authenticated split-TCP trunk transport (§5).
+    /// Defaults to `false` so existing deployments continue using `ExistingRoute` seamlessly
+    /// until explicitly enabled on upgraded fleets (`BERTH_FABRIC_TRUNK_ENABLED=1`).
+    #[serde(default)]
+    pub trunk_enabled: bool,
+    /// Terminal service tag used for inter-VPS cleartext H2C over `e2e_tls13` trunk
+    /// (defaults to `"berth.h2c"`).
+    #[serde(default = "default_trunk_h2c_service_tag")]
+    pub trunk_h2c_service_tag: String,
+    /// Terminal service tag used for BRT2 reverse tunnels over `passthrough_splice` trunk
+    /// (defaults to `"berth.brt2"`).
+    #[serde(default = "default_trunk_brt2_service_tag")]
+    pub trunk_brt2_service_tag: String,
+    /// Terminal service tag used for management BHE1 over `e2e_tls13` trunk
+    /// (defaults to `"berth.bhe1"`).
+    #[serde(default = "default_trunk_mgmt_service_tag")]
+    pub trunk_mgmt_service_tag: String,
+    /// Mapping from Berth node ID / node name / target address / logical alias to canonical
+    /// HarborFabric `peer_node_id` (e.g. `"15" -> "hyonix-la"`, `"berth-rev-hub" -> "hyonix-hk"`).
+    #[serde(default)]
+    pub trunk_peer_map: BTreeMap<String, String>,
+    /// Optional explicit remote HarborFabric peer node ID for outbound BRT2 reverse-tunnel hub.
+    #[serde(default)]
+    pub trunk_hub_peer_node_id: Option<String>,
+    /// Optional explicit remote HarborFabric peer node ID for outbound BHE1 management central target.
+    #[serde(default)]
+    pub trunk_mgmt_peer_node_id: Option<String>,
+    /// Optional validated loopback TCP data-adapter override (`127.0.0.1:<port>` or `[::1]:<port>`)
+    /// used when `fabricd` advertises `unix://...` alongside its loopback adapter.
+    #[serde(default)]
+    pub trunk_loopback_attach_addr: Option<SocketAddr>,
+    /// When `true` on a BRT2 reverse-tunnel hub, requires every incoming connection to establish
+    /// and verify the authenticated Fabric channel binding `C`. Defaults to `false` (trunk-accepted
+    /// connections ALWAYS verify `C` regardless of this flag).
+    #[serde(default)]
+    pub trunk_require_channel_binding: bool,
+    /// Optional explicit business authorization reference supplied in `DialTrunkRequest`.
+    #[serde(default)]
+    pub trunk_authorization_ref: String,
 }
 
 impl Default for FabricIntegrationConfig {
@@ -190,19 +273,40 @@ impl Default for FabricIntegrationConfig {
             proxy_egress: false,
             max_cached_routes: default_max_cached_routes(),
             operator_override: false,
+            trunk_enabled: false,
+            trunk_h2c_service_tag: default_trunk_h2c_service_tag(),
+            trunk_brt2_service_tag: default_trunk_brt2_service_tag(),
+            trunk_mgmt_service_tag: default_trunk_mgmt_service_tag(),
+            trunk_peer_map: BTreeMap::new(),
+            trunk_hub_peer_node_id: None,
+            trunk_mgmt_peer_node_id: None,
+            trunk_loopback_attach_addr: None,
+            trunk_require_channel_binding: false,
+            trunk_authorization_ref: String::new(),
         }
     }
 }
 
 impl FabricIntegrationConfig {
     /// Applies environment variable overrides (`BERTH_FABRIC_ENABLED`, `BERTH_FABRIC_SOCKET`,
-    /// `BERTH_FABRIC_TOKEN`, `BERTH_FABRIC_PROXY_EGRESS`, `BERTH_FABRIC_OPERATOR_OVERRIDE`).
+    /// `BERTH_FABRIC_TOKEN`, `BERTH_FABRIC_PROXY_EGRESS`, `BERTH_FABRIC_OPERATOR_OVERRIDE`,
+    /// and `BERTH_FABRIC_TRUNK_*`).
     pub fn apply_env_overrides(&mut self) {
         let env_enabled = std::env::var(ENV_FABRIC_ENABLED).ok();
         let env_socket = std::env::var(ENV_FABRIC_SOCKET).ok();
         let env_token = std::env::var(ENV_FABRIC_TOKEN).ok();
         let env_proxy_egress = std::env::var(ENV_FABRIC_PROXY_EGRESS).ok();
         let env_operator_override = std::env::var(ENV_FABRIC_OPERATOR_OVERRIDE).ok();
+        let env_trunk_enabled = std::env::var(ENV_FABRIC_TRUNK_ENABLED).ok();
+        let env_trunk_h2c_tag = std::env::var(ENV_FABRIC_TRUNK_H2C_SERVICE_TAG).ok();
+        let env_trunk_brt2_tag = std::env::var(ENV_FABRIC_TRUNK_BRT2_SERVICE_TAG).ok();
+        let env_trunk_mgmt_tag = std::env::var(ENV_FABRIC_TRUNK_MGMT_SERVICE_TAG).ok();
+        let env_trunk_peer_map = std::env::var(ENV_FABRIC_TRUNK_PEER_MAP).ok();
+        let env_trunk_hub_peer = std::env::var(ENV_FABRIC_TRUNK_HUB_PEER_NODE_ID).ok();
+        let env_trunk_mgmt_peer = std::env::var(ENV_FABRIC_TRUNK_MGMT_PEER_NODE_ID).ok();
+        let env_trunk_loopback_addr = std::env::var(ENV_FABRIC_TRUNK_LOOPBACK_ATTACH_ADDR).ok();
+        let env_trunk_req_cb = std::env::var(ENV_FABRIC_TRUNK_REQUIRE_CHANNEL_BINDING).ok();
+        let env_trunk_auth_ref = std::env::var(ENV_FABRIC_TRUNK_AUTHORIZATION_REF).ok();
         self.apply_env_values(
             env_enabled.as_deref(),
             env_socket.as_deref(),
@@ -210,6 +314,18 @@ impl FabricIntegrationConfig {
         );
         self.apply_proxy_egress_env(env_proxy_egress.as_deref());
         self.apply_operator_override_env(env_operator_override.as_deref());
+        self.apply_trunk_env_values(
+            env_trunk_enabled.as_deref(),
+            env_trunk_h2c_tag.as_deref(),
+            env_trunk_brt2_tag.as_deref(),
+            env_trunk_mgmt_tag.as_deref(),
+            env_trunk_peer_map.as_deref(),
+            env_trunk_hub_peer.as_deref(),
+            env_trunk_mgmt_peer.as_deref(),
+            env_trunk_loopback_addr.as_deref(),
+            env_trunk_req_cb.as_deref(),
+            env_trunk_auth_ref.as_deref(),
+        );
     }
 
     /// Deterministic helper applying optional string env overrides without touching process env.
@@ -287,6 +403,102 @@ impl FabricIntegrationConfig {
         }
     }
 
+    /// Deterministic helper applying optional `BERTH_FABRIC_TRUNK_*` overrides without touching
+    /// process environment state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_trunk_env_values(
+        &mut self,
+        trunk_enabled: Option<&str>,
+        h2c_tag: Option<&str>,
+        brt2_tag: Option<&str>,
+        mgmt_tag: Option<&str>,
+        peer_map: Option<&str>,
+        hub_peer_node_id: Option<&str>,
+        mgmt_peer_node_id: Option<&str>,
+        loopback_attach_addr: Option<&str>,
+        require_channel_binding: Option<&str>,
+        authorization_ref: Option<&str>,
+    ) {
+        if let Some(val) = trunk_enabled {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "1" | "true" | "yes" | "on" => self.trunk_enabled = true,
+                "0" | "false" | "no" | "off" => self.trunk_enabled = false,
+                other => {
+                    warn!(
+                        env = ENV_FABRIC_TRUNK_ENABLED,
+                        value = other,
+                        "ignoring unrecognized boolean value; keeping existing trunk_enabled setting"
+                    );
+                }
+            }
+        }
+        if let Some(tag) = h2c_tag.map(str::trim).filter(|s| !s.is_empty()) {
+            self.trunk_h2c_service_tag = tag.to_owned();
+        }
+        if let Some(tag) = brt2_tag.map(str::trim).filter(|s| !s.is_empty()) {
+            self.trunk_brt2_service_tag = tag.to_owned();
+        }
+        if let Some(tag) = mgmt_tag.map(str::trim).filter(|s| !s.is_empty()) {
+            self.trunk_mgmt_service_tag = tag.to_owned();
+        }
+        if let Some(raw_map) = peer_map.map(str::trim).filter(|s| !s.is_empty()) {
+            for entry in raw_map.split(',') {
+                if let Some((k, v)) = entry.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() && is_valid_resource_id(v) {
+                        self.trunk_peer_map.insert(k.to_owned(), v.to_owned());
+                    } else if !k.is_empty() || !v.is_empty() {
+                        warn!(
+                            env = ENV_FABRIC_TRUNK_PEER_MAP,
+                            entry = entry.trim(),
+                            "ignoring invalid trunk peer mapping entry"
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(peer) = hub_peer_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.trunk_hub_peer_node_id = Some(peer.to_owned());
+        }
+        if let Some(peer) = mgmt_peer_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.trunk_mgmt_peer_node_id = Some(peer.to_owned());
+        }
+        if let Some(raw_addr) = loopback_attach_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            let trimmed = raw_addr.strip_prefix("tcp://").unwrap_or(raw_addr);
+            match trimmed.parse::<SocketAddr>() {
+                Ok(sa) if is_strict_loopback_socket_addr(sa) => {
+                    self.trunk_loopback_attach_addr = Some(sa);
+                }
+                _ => {
+                    warn!(
+                        env = ENV_FABRIC_TRUNK_LOOPBACK_ATTACH_ADDR,
+                        value = raw_addr,
+                        "ignoring non-loopback or invalid trunk loopback attach address"
+                    );
+                }
+            }
+        }
+        if let Some(val) = require_channel_binding {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "1" | "true" | "yes" | "on" => self.trunk_require_channel_binding = true,
+                "0" | "false" | "no" | "off" => self.trunk_require_channel_binding = false,
+                other => {
+                    warn!(
+                        env = ENV_FABRIC_TRUNK_REQUIRE_CHANNEL_BINDING,
+                        value = other,
+                        "ignoring unrecognized boolean value; keeping existing trunk_require_channel_binding"
+                    );
+                }
+            }
+        }
+        if let Some(auth_ref) = authorization_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            self.trunk_authorization_ref = auth_ref.to_owned();
+        }
+    }
+
     /// Normalizes blank fields to safe defaults and clamps bounds.
     pub fn normalize(&mut self) {
         self.socket = self.socket.trim().to_owned();
@@ -312,12 +524,56 @@ impl FabricIntegrationConfig {
                 *src = trimmed;
             }
         }
+        self.trunk_h2c_service_tag = self.trunk_h2c_service_tag.trim().to_owned();
+        if !is_valid_service_tag(&self.trunk_h2c_service_tag) {
+            self.trunk_h2c_service_tag = default_trunk_h2c_service_tag();
+        }
+        self.trunk_brt2_service_tag = self.trunk_brt2_service_tag.trim().to_owned();
+        if !is_valid_service_tag(&self.trunk_brt2_service_tag) {
+            self.trunk_brt2_service_tag = default_trunk_brt2_service_tag();
+        }
+        self.trunk_mgmt_service_tag = self.trunk_mgmt_service_tag.trim().to_owned();
+        if !is_valid_service_tag(&self.trunk_mgmt_service_tag) {
+            self.trunk_mgmt_service_tag = default_trunk_mgmt_service_tag();
+        }
+        self.trunk_peer_map
+            .retain(|k, v| !k.trim().is_empty() && is_valid_resource_id(v.trim()));
+        if let Some(peer) = &mut self.trunk_hub_peer_node_id {
+            let trimmed = peer.trim().to_owned();
+            if !is_valid_resource_id(&trimmed) {
+                self.trunk_hub_peer_node_id = None;
+            } else {
+                *peer = trimmed;
+            }
+        }
+        if let Some(peer) = &mut self.trunk_mgmt_peer_node_id {
+            let trimmed = peer.trim().to_owned();
+            if !is_valid_resource_id(&trimmed) {
+                self.trunk_mgmt_peer_node_id = None;
+            } else {
+                *peer = trimmed;
+            }
+        }
+        if let Some(addr) = self.trunk_loopback_attach_addr
+            && !is_strict_loopback_socket_addr(addr)
+        {
+            warn!(
+                addr = %addr,
+                "clearing non-loopback trunk_loopback_attach_addr from FabricIntegrationConfig"
+            );
+            self.trunk_loopback_attach_addr = None;
+        }
+        self.trunk_authorization_ref = self.trunk_authorization_ref.trim().to_owned();
     }
 
     /// Returns `true` if `berth-edge` should initialize `FabricBridge`.
     ///
-    /// In auto-detect mode (`enabled == None`), activates only when the configured Unix socket
-    /// path exists on disk (or an explicit `http://` control-plane URI was configured).
+    /// In auto-detect mode (`enabled == None`), activates when:
+    /// - `trunk_enabled == true` or `trunk_require_channel_binding == true` (even if the local
+    ///   Unix socket does not exist yet at startup, so background recovery, desired trunk service
+    ///   registration, and mandatory BRT2 channel binding remain active across startup outages),
+    /// - an explicit `http://` control-plane URI is configured, OR
+    /// - the configured Unix socket path already exists on disk.
     pub fn should_activate(&self) -> bool {
         match self.enabled {
             Some(false) => false,
@@ -326,6 +582,9 @@ impl FabricIntegrationConfig {
                 let sock = self.socket.trim();
                 if sock.is_empty() {
                     return false;
+                }
+                if self.trunk_enabled || self.trunk_require_channel_binding {
+                    return true;
                 }
                 if sock.starts_with("http://") {
                     return true;
@@ -426,10 +685,141 @@ fn format_recommended_chain(chain: &[String]) -> String {
     }
 }
 
-/// Typed error returned when `fabricd` explicitly rejects a route due to carrier policy.
+/// Typed transport-security intent for outbound `FabricBridge` dials (`CODEX_SOTA_SPEC.md` §5.2).
 ///
-/// Unlike transport/availability fallbacks (which return `Ok(None)` for Zero-SPOF direct dial),
-/// carrier policy rejections MUST NOT silently direct-dial the forbidden address.
+/// Explicitly separates Berth's distinct transport-security boundaries:
+/// - `ExistingRoute`: legacy L4 `fabricd` forwarding (and BoringSSL Cage upstream TLS).
+/// - `TrunkAuthenticatedTls`: HarborFabric endpoint TLS 1.3 (`mode = "e2e_tls13"`) for cleartext
+///   inter-VPS H2C and management BHE1 hops.
+/// - `TrunkOpaque`: HarborFabric `passthrough_splice` for protocols with independent end-to-end
+///   authenticated encryption and in-tunnel channel binding `C` verification (BRT2 reverse tunnel).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FabricTransportIntent {
+    ExistingRoute,
+    TrunkAuthenticatedTls {
+        peer_node_id: String,
+        service_tag: String,
+    },
+    TrunkOpaque {
+        peer_node_id: String,
+        service_tag: String,
+    },
+}
+
+impl FabricTransportIntent {
+    pub fn is_trunk(&self) -> bool {
+        !matches!(self, Self::ExistingRoute)
+    }
+
+    pub fn protection_mode(&self) -> Option<TrunkProtectionMode> {
+        match self {
+            Self::ExistingRoute => None,
+            Self::TrunkAuthenticatedTls { .. } => Some(TrunkProtectionMode::E2eTls13),
+            Self::TrunkOpaque { .. } => Some(TrunkProtectionMode::PassthroughSplice),
+        }
+    }
+
+    pub fn peer_and_service(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::ExistingRoute => None,
+            Self::TrunkAuthenticatedTls {
+                peer_node_id,
+                service_tag,
+            }
+            | Self::TrunkOpaque {
+                peer_node_id,
+                service_tag,
+            } => Some((peer_node_id.as_str(), service_tag.as_str())),
+        }
+    }
+
+    /// Deterministic tag encoding protection mode, peer node, and service tag for cache/pool
+    /// isolation so pools never reuse a connection across changed protection requirements.
+    pub fn cache_tag(&self) -> String {
+        match self {
+            Self::ExistingRoute => "existing_route".to_owned(),
+            Self::TrunkAuthenticatedTls {
+                peer_node_id,
+                service_tag,
+            } => format!("e2e_tls13:{peer_node_id}:{service_tag}"),
+            Self::TrunkOpaque {
+                peer_node_id,
+                service_tag,
+            } => format!("passthrough_splice:{peer_node_id}:{service_tag}"),
+        }
+    }
+}
+
+/// Authenticated trunk flow context retained on [`FabricRouteInstance`] / [`DialedTcp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FabricTrunkContext {
+    pub flow_id: String,
+    pub route_generation: u64,
+    pub channel_binding_hex: String,
+    pub mode: TrunkProtectionMode,
+    pub cipher: TrunkCipherDto,
+    pub peer_node_id: String,
+    pub service_tag: String,
+    pub effective_chain: Vec<String>,
+}
+
+impl FabricTrunkContext {
+    /// Decodes the 32-byte authenticated endpoint channel binding `C` (`channel_binding_hex`).
+    pub fn channel_binding_bytes(&self) -> Result<[u8; 32], String> {
+        decode_channel_binding_hex(&self.channel_binding_hex)
+    }
+
+    /// Reconstructs the concrete [`FabricTransportIntent`] satisfied by this trunk flow.
+    pub fn transport_intent(&self) -> FabricTransportIntent {
+        match self.mode {
+            TrunkProtectionMode::E2eTls13 => FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: self.peer_node_id.clone(),
+                service_tag: self.service_tag.clone(),
+            },
+            TrunkProtectionMode::PassthroughSplice => FabricTransportIntent::TrunkOpaque {
+                peer_node_id: self.peer_node_id.clone(),
+                service_tag: self.service_tag.clone(),
+            },
+        }
+    }
+}
+
+/// Typed trunk failure classification enforcing §3.9 / §5.2 hard-deny vs authorized-fallback rules.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FabricTrunkError {
+    #[error(
+        "HarborFabric trunk hard-denied ({}): {reason}{}",
+        .code.as_str(),
+        format_recommended_chain(.recommended_chain)
+    )]
+    HardDeny {
+        code: TrunkErrorCode,
+        reason: String,
+        recommended_chain: Vec<String>,
+    },
+    #[error("HarborFabric trunk security violation: {reason}")]
+    SecurityViolation { reason: String },
+    #[error("HarborFabric trunk stale generation: {reason}")]
+    StaleGeneration { reason: String },
+    #[error("HarborFabric trunk unavailable ({code:?}): {reason}")]
+    AuthorizedFallback {
+        code: Option<TrunkErrorCode>,
+        reason: String,
+    },
+}
+
+impl FabricTrunkError {
+    pub fn is_hard_deny(&self) -> bool {
+        matches!(self, Self::HardDeny { .. } | Self::SecurityViolation { .. })
+    }
+}
+
+/// Typed error returned when `fabricd` explicitly rejects a route or trunk flow due to carrier
+/// policy, authentication/authorization, quota, replay, stale generation, or attachment security
+/// violation.
+///
+/// Unlike transport/availability fallbacks (which permit independently authorized fallback),
+/// these errors MUST NEVER silently direct-dial the forbidden address.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FabricDialError {
     #[error(
@@ -440,11 +830,28 @@ pub enum FabricDialError {
         reason: String,
         recommended_chain: Vec<String>,
     },
+    #[error(
+        "HarborFabric trunk hard-denied ({}): {reason}{}",
+        .code.as_str(),
+        format_recommended_chain(.recommended_chain)
+    )]
+    TrunkHardDenied {
+        code: TrunkErrorCode,
+        reason: String,
+        recommended_chain: Vec<String>,
+    },
+    #[error("HarborFabric trunk security error: {reason}")]
+    TrunkSecurityViolation { reason: String },
+    #[error("HarborFabric trunk stale generation: {reason}")]
+    TrunkStaleGeneration { reason: String },
 }
 
 impl From<FabricDialError> for std::io::Error {
     fn from(err: FabricDialError) -> Self {
-        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err)
+        match &err {
+            FabricDialError::TrunkStaleGeneration { .. } => std::io::Error::other(err),
+            _ => std::io::Error::new(std::io::ErrorKind::PermissionDenied, err),
+        }
     }
 }
 
@@ -459,16 +866,112 @@ pub enum EarlyDropFeedback {
     NormalBackoff,
 }
 
-/// RAII stream lease tracking an active connection on a `fabricd` loopback listener.
+/// Deduplicated FIFO queue for pending `DELETE /v1/trunk/flows/{flow_id}` cancellations.
 ///
-/// Decrements the route's `active_streams` count on `Drop` and immediately wakes `FabricBridge`'s
-/// background reaper when the last stream on a retired route closes, ensuring zero premature
-/// stream cancellations and zero leaked daemon listeners.
+/// Tracks BOTH queued and currently `in_flight` IDs so unacknowledged drained IDs are ALWAYS
+/// restored unconditionally to the front of the queue (zero drop ceiling) AND `shutdown()`
+/// snapshots `pending ∪ in_flight` without ever losing an overlapping reclamation batch.
+#[derive(Debug, Default)]
+struct PendingTrunkFlowCancelQueue {
+    order: VecDeque<String>,
+    present: HashSet<String>,
+    in_flight: HashSet<String>,
+}
+
+impl PendingTrunkFlowCancelQueue {
+    fn push_back(&mut self, flow_id: String) {
+        if !self.in_flight.contains(&flow_id) && self.present.insert(flow_id.clone()) {
+            self.order.push_back(flow_id);
+        }
+    }
+
+    fn drain_batch(&mut self, max_batch: usize) -> Vec<String> {
+        let take_n = self.order.len().min(max_batch);
+        let mut out = Vec::with_capacity(take_n);
+        for _ in 0..take_n {
+            if let Some(fid) = self.order.pop_front() {
+                self.present.remove(&fid);
+                self.in_flight.insert(fid.clone());
+                out.push(fid);
+            }
+        }
+        out
+    }
+
+    fn finish_batch(&mut self, batch: Vec<String>, acked: &HashSet<String>, shutdown: bool) {
+        let mut unacked = Vec::new();
+        for fid in batch {
+            self.in_flight.remove(&fid);
+            if !acked.contains(&fid) {
+                unacked.push(fid);
+            }
+        }
+        if !shutdown {
+            for fid in unacked.into_iter().rev() {
+                if !self.in_flight.contains(&fid) && self.present.insert(fid.clone()) {
+                    self.order.push_front(fid);
+                }
+            }
+        }
+    }
+
+    fn drain_all_including_in_flight(&mut self) -> Vec<String> {
+        let mut seen = HashSet::with_capacity(self.order.len() + self.in_flight.len());
+        let mut out = Vec::with_capacity(self.order.len() + self.in_flight.len());
+        for fid in self.in_flight.drain() {
+            if seen.insert(fid.clone()) {
+                out.push(fid);
+            }
+        }
+        for fid in self.order.drain(..) {
+            if seen.insert(fid.clone()) {
+                out.push(fid);
+            }
+        }
+        self.present.clear();
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, flow_id: &str) -> bool {
+        self.present.contains(flow_id)
+    }
+}
+
+#[derive(Debug)]
+enum StreamLeaseKind {
+    LegacyRoute {
+        active_streams: Arc<AtomicUsize>,
+        retired: Arc<AtomicBool>,
+        reclaim_notify: Arc<Notify>,
+    },
+    TrunkFlow {
+        flow_id: String,
+        active_flows: Arc<std::sync::Mutex<HashSet<String>>>,
+        pending_cancels: Arc<std::sync::Mutex<PendingTrunkFlowCancelQueue>>,
+        reclaim_notify: Arc<Notify>,
+    },
+}
+
+/// RAII stream lease tracking an active connection on either a legacy `fabricd` loopback listener
+/// or an authenticated `fabric-trunk` flow.
+///
+/// - For legacy routes: decrements `active_streams` on `Drop` and wakes the reaper when the last
+///   stream on a retired route closes.
+/// - For trunk flows: queues `DELETE /v1/trunk/flows/{flow_id}` on `Drop` and immediately wakes
+///   the background reaper so cancelled/closed flows are cleanly torn down on `fabricd`.
 #[derive(Debug)]
 pub struct FabricStreamLease {
-    active_streams: Arc<AtomicUsize>,
-    retired: Arc<AtomicBool>,
-    reclaim_notify: Arc<Notify>,
+    kind: StreamLeaseKind,
 }
 
 impl FabricStreamLease {
@@ -479,19 +982,67 @@ impl FabricStreamLease {
     ) -> Self {
         active_streams.fetch_add(1, Ordering::SeqCst);
         Self {
-            active_streams: Arc::clone(active_streams),
-            retired: Arc::clone(retired),
-            reclaim_notify: Arc::clone(reclaim_notify),
+            kind: StreamLeaseKind::LegacyRoute {
+                active_streams: Arc::clone(active_streams),
+                retired: Arc::clone(retired),
+                reclaim_notify: Arc::clone(reclaim_notify),
+            },
+        }
+    }
+
+    fn for_trunk_flow(
+        flow_id: String,
+        active_flows: &Arc<std::sync::Mutex<HashSet<String>>>,
+        pending_cancels: &Arc<std::sync::Mutex<PendingTrunkFlowCancelQueue>>,
+        reclaim_notify: &Arc<Notify>,
+    ) -> Self {
+        active_flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(flow_id.clone());
+        Self {
+            kind: StreamLeaseKind::TrunkFlow {
+                flow_id,
+                active_flows: Arc::clone(active_flows),
+                pending_cancels: Arc::clone(pending_cancels),
+                reclaim_notify: Arc::clone(reclaim_notify),
+            },
         }
     }
 }
 
 impl Drop for FabricStreamLease {
     fn drop(&mut self) {
-        if self.active_streams.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.retired.load(Ordering::SeqCst)
-        {
-            self.reclaim_notify.notify_one();
+        match &self.kind {
+            StreamLeaseKind::LegacyRoute {
+                active_streams,
+                retired,
+                reclaim_notify,
+            } => {
+                if active_streams.fetch_sub(1, Ordering::SeqCst) == 1
+                    && retired.load(Ordering::SeqCst)
+                {
+                    reclaim_notify.notify_one();
+                }
+            }
+            StreamLeaseKind::TrunkFlow {
+                flow_id,
+                active_flows,
+                pending_cancels,
+                reclaim_notify,
+            } => {
+                let removed = active_flows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(flow_id);
+                if removed {
+                    pending_cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(flow_id.clone());
+                    reclaim_notify.notify_one();
+                }
+            }
         }
     }
 }
@@ -576,21 +1127,206 @@ pub struct FabricRouteInstance {
     pub route_id: String,
     pub local_listen_addr: SocketAddr,
     pub route_epoch: u64,
+    pub trunk: Option<FabricTrunkContext>,
+}
+
+/// Safe `#![forbid(unsafe_code)]` bidirectional byte stream backing `HarborFabric` trunk
+/// connections over BOTH default Unix Domain Socket (`unix:///run/harbor-fabric/trunk-data.sock`)
+/// and authenticated loopback TCP (`tcp://127.0.0.1:<port>`) attachment adapters.
+#[derive(Debug)]
+pub enum FabricStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl FabricStream {
+    pub fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+
+    pub fn is_unix(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self, Self::Unix(_))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn as_tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Tcp(s) => Some(s),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+
+    pub fn peer_socket_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(s) => s.peer_addr().ok(),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+
+    pub fn tune_if_tcp(&self) {
+        if let Self::Tcp(s) = self {
+            tune_tcp_stream(s);
+        }
+    }
+}
+
+impl From<TcpStream> for FabricStream {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+#[cfg(unix)]
+impl From<UnixStream> for FabricStream {
+    fn from(stream: UnixStream) -> Self {
+        Self::Unix(stream)
+    }
+}
+
+impl AsyncRead for FabricStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for FabricStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(s) => s.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
+/// Connected stream returned by [`dial_stream_with_intent_tracked`], [`FabricBridge::dial_trunk`],
+/// or [`FabricBridge::accept_trunk`], supporting both UDS (`unix://`) and loopback TCP (`tcp://`)
+/// trunk attachment as well as legacy TCP routes and authorized direct fallback.
+#[derive(Debug)]
+pub struct DialedStream {
+    pub stream: FabricStream,
+    /// Exact `fabricd` route or trunk flow identity iff this connection traversed `fabricd`.
+    pub fabric_route: Option<FabricRouteInstance>,
+    /// Active stream lease preventing premature reclamation of a retired `fabricd` listener (or
+    /// cancelling a trunk flow via `DELETE /v1/trunk/flows/{flow_id}`) on drop.
+    pub stream_lease: Option<FabricStreamLease>,
+    /// Timestamp when the connection completed.
+    pub connected_at: Instant,
+}
+
+impl DialedStream {
+    pub fn via_fabric(&self) -> bool {
+        self.fabric_route.is_some()
+    }
+
+    pub fn is_trunk(&self) -> bool {
+        self.fabric_route
+            .as_ref()
+            .is_some_and(|r| r.trunk.is_some())
+    }
+
+    pub fn trunk_context(&self) -> Option<&FabricTrunkContext> {
+        self.fabric_route.as_ref().and_then(|r| r.trunk.as_ref())
+    }
+
+    pub fn trunk_channel_binding_bytes(&self) -> Option<Result<[u8; 32], String>> {
+        self.trunk_context()
+            .map(FabricTrunkContext::channel_binding_bytes)
+    }
+
+    pub fn actual_transport_intent(&self) -> FabricTransportIntent {
+        self.trunk_context()
+            .map(FabricTrunkContext::transport_intent)
+            .unwrap_or(FabricTransportIntent::ExistingRoute)
+    }
+
+    pub fn fabric_route_id(&self) -> Option<&str> {
+        self.fabric_route.as_ref().map(|r| r.route_id.as_str())
+    }
+
+    pub fn is_within_early_drop_window(&self) -> bool {
+        self.connected_at.elapsed() < EARLY_UPSTREAM_DROP_WINDOW
+    }
+}
+
+impl From<DialedTcp> for DialedStream {
+    fn from(dialed: DialedTcp) -> Self {
+        Self {
+            stream: FabricStream::Tcp(dialed.stream),
+            fabric_route: dialed.fabric_route,
+            stream_lease: dialed.stream_lease,
+            connected_at: dialed.connected_at,
+        }
+    }
 }
 
 /// Connected TCP stream returned by [`dial_tcp_with_fallback_tracked`], preserving whether the
-/// connection traversed `fabricd`'s `127.0.0.1` loopback listener (and its exact route generation
-/// identity + RAII stream lease) so callers can keep retired listeners alive while streams drain
-/// and feed immediate post-connect upstream EOFs back into
-/// [`FabricBridge::report_early_upstream_drop`].
+/// connection traversed `fabricd`'s local loopback listener (including route generation and RAII
+/// stream lease).
 #[derive(Debug)]
 pub struct DialedTcp {
     pub stream: TcpStream,
-    /// Exact `fabricd` route generation identity iff this socket connected via `fabricd`'s local
-    /// `127.0.0.1` listener.
+    /// Exact `fabricd` route or trunk flow identity iff this socket traversed `fabricd`.
     pub fabric_route: Option<FabricRouteInstance>,
-    /// Active stream lease preventing premature reclamation of a retired `fabricd` listener while
-    /// this socket remains open.
+    /// Active stream lease preventing premature reclamation of a retired `fabricd` listener (or
+    /// cancelling a trunk flow via `DELETE /v1/trunk/flows/{flow_id}`) on drop.
     pub stream_lease: Option<FabricStreamLease>,
     /// Timestamp when the TCP connection completed.
     pub connected_at: Instant,
@@ -599,6 +1335,27 @@ pub struct DialedTcp {
 impl DialedTcp {
     pub fn via_fabric(&self) -> bool {
         self.fabric_route.is_some()
+    }
+
+    pub fn is_trunk(&self) -> bool {
+        self.fabric_route
+            .as_ref()
+            .is_some_and(|r| r.trunk.is_some())
+    }
+
+    pub fn trunk_context(&self) -> Option<&FabricTrunkContext> {
+        self.fabric_route.as_ref().and_then(|r| r.trunk.as_ref())
+    }
+
+    pub fn trunk_channel_binding_bytes(&self) -> Option<Result<[u8; 32], String>> {
+        self.trunk_context()
+            .map(FabricTrunkContext::channel_binding_bytes)
+    }
+
+    pub fn actual_transport_intent(&self) -> FabricTransportIntent {
+        self.trunk_context()
+            .map(FabricTrunkContext::transport_intent)
+            .unwrap_or(FabricTransportIntent::ExistingRoute)
     }
 
     pub fn fabric_route_id(&self) -> Option<&str> {
@@ -630,6 +1387,7 @@ impl ResolvedFabricRoute {
             route_id: self.route_id.clone(),
             local_listen_addr: self.local_listen_addr,
             route_epoch: self.route_epoch,
+            trunk: None,
         }
     }
 }
@@ -768,6 +1526,36 @@ struct LeaseState {
     ttl_secs: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TrunkPlanCacheKey {
+    peer_node_id: String,
+    service_tag: String,
+    mode: TrunkProtectionMode,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTrunkPlan {
+    manifest_hash_hex: Option<String>,
+    recommended_cipher: TrunkCipherDto,
+    route_generation: u64,
+    cached_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTrunkServiceLease {
+    service_id: String,
+    service_mapping_generation: u64,
+    ttl_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DesiredTrunkServiceState {
+    req: RegisterTrunkServiceRequest,
+    active: Option<ActiveTrunkServiceLease>,
+    next_retry_at: Option<Instant>,
+    retry_failures: u32,
+}
+
 struct BridgeState {
     lease: Option<LeaseState>,
     routes: HashMap<String, CachedRoute>,
@@ -777,9 +1565,13 @@ struct BridgeState {
     next_route_gen: HashMap<String, u64>,
     degraded_until: Option<Instant>,
     hard_exhausted: bool,
+    auth_rejected_reason: Option<String>,
     status_supported: bool,
     routing_resolve_404_until: Option<Instant>,
     routing_health_404_until: Option<Instant>,
+    trunk_404_until: Option<Instant>,
+    trunk_plans: HashMap<TrunkPlanCacheKey, CachedTrunkPlan>,
+    trunk_services: HashMap<String, DesiredTrunkServiceState>,
     carrier_routing_epoch: u64,
     carrier_routing_snapshot: Option<CarrierRoutingSnapshot>,
     carrier_routing_snapshot_updated_at: Option<Instant>,
@@ -789,8 +1581,8 @@ struct BridgeState {
 }
 
 /// Manages `berth-edge`'s optional registration, lease heartbeat, bounded LRU L4 TCP route cache,
-/// quota hard-exhaustion pre-bypass, and graceful teardown against a local `HarborFabric`
-/// (`fabricd`) daemon.
+/// authenticated `fabric-trunk` client, quota hard-exhaustion pre-bypass, and graceful teardown
+/// against a local `HarborFabric` (`fabricd`) daemon.
 pub struct FabricBridge {
     client: FabricClient,
     config: FabricIntegrationConfig,
@@ -807,9 +1599,13 @@ pub struct FabricBridge {
     route_epoch_clock: AtomicU64,
     replacement_gen_clock: AtomicU64,
     retired_reclaim_notify: Arc<Notify>,
+    auth_rejected: AtomicBool,
+    active_trunk_flows: Arc<std::sync::Mutex<HashSet<String>>>,
+    pending_trunk_flow_cancels: Arc<std::sync::Mutex<PendingTrunkFlowCancelQueue>>,
     state: Arc<RwLock<BridgeState>>,
     business_lock: Mutex<()>,
     early_drop_refresh_lock: Mutex<()>,
+    trunk_cancel_reclaim_lock: Mutex<()>,
     inflight_routes: std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>,
     shutdown_tx: watch::Sender<bool>,
     heartbeat_task: Mutex<Option<JoinHandle<()>>>,
@@ -950,6 +1746,11 @@ impl FabricBridge {
             route_epoch_clock: AtomicU64::new(0),
             replacement_gen_clock: AtomicU64::new(0),
             retired_reclaim_notify: Arc::clone(&retired_reclaim_notify),
+            auth_rejected: AtomicBool::new(false),
+            active_trunk_flows: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            pending_trunk_flow_cancels: Arc::new(std::sync::Mutex::new(
+                PendingTrunkFlowCancelQueue::default(),
+            )),
             state: Arc::new(RwLock::new(BridgeState {
                 lease: None,
                 routes: HashMap::new(),
@@ -957,9 +1758,13 @@ impl FabricBridge {
                 next_route_gen: HashMap::new(),
                 degraded_until: None,
                 hard_exhausted: false,
+                auth_rejected_reason: None,
                 status_supported: true,
                 routing_resolve_404_until: None,
                 routing_health_404_until: None,
+                trunk_404_until: None,
+                trunk_plans: HashMap::new(),
+                trunk_services: HashMap::new(),
                 carrier_routing_epoch: 0,
                 carrier_routing_snapshot: None,
                 carrier_routing_snapshot_updated_at: None,
@@ -969,6 +1774,7 @@ impl FabricBridge {
             })),
             business_lock: Mutex::new(()),
             early_drop_refresh_lock: Mutex::new(()),
+            trunk_cancel_reclaim_lock: Mutex::new(()),
             inflight_routes: std::sync::Mutex::new(HashMap::new()),
             shutdown_tx,
             heartbeat_task: Mutex::new(None),
@@ -1011,6 +1817,1155 @@ impl FabricBridge {
         self.config.operator_override
     }
 
+    pub fn trunk_enabled(&self) -> bool {
+        self.config.trunk_enabled
+    }
+
+    pub fn trunk_h2c_service_tag(&self) -> &str {
+        &self.config.trunk_h2c_service_tag
+    }
+
+    pub fn trunk_brt2_service_tag(&self) -> &str {
+        &self.config.trunk_brt2_service_tag
+    }
+
+    pub fn trunk_mgmt_service_tag(&self) -> &str {
+        &self.config.trunk_mgmt_service_tag
+    }
+
+    pub fn trunk_require_channel_binding(&self) -> bool {
+        self.config.trunk_require_channel_binding
+    }
+
+    /// Resolves the canonical HarborFabric peer `node_id` for a Berth peer from
+    /// `config.trunk_peer_map`, node metadata, or explicit overrides.
+    pub fn resolve_trunk_peer_node_id(
+        &self,
+        berth_node_id: Option<i64>,
+        node_name: Option<&str>,
+        fallback_key: &str,
+        addr: &str,
+    ) -> Option<String> {
+        let map = &self.config.trunk_peer_map;
+        if let Some(id) = berth_node_id {
+            if let Some(mapped) = map.get(&id.to_string()) {
+                return Some(mapped.clone());
+            }
+            if let Some(mapped) = map.get(&format!("berth-node-{id}")) {
+                return Some(mapped.clone());
+            }
+        }
+        if let Some(name) = node_name.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(mapped) = map.get(name)
+        {
+            return Some(mapped.clone());
+        }
+        if !fallback_key.trim().is_empty()
+            && let Some(mapped) = map.get(fallback_key.trim())
+        {
+            return Some(mapped.clone());
+        }
+        if !addr.trim().is_empty()
+            && let Some(mapped) = map.get(addr.trim())
+        {
+            return Some(mapped.clone());
+        }
+        if let Some(name) = node_name.map(str::trim).filter(|s| is_valid_resource_id(s)) {
+            return Some(name.to_owned());
+        }
+        if let Some(id) = berth_node_id {
+            let candidate = format!("berth-node-{id}");
+            if is_valid_resource_id(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Resolves the `FabricTransportIntent` for an inter-VPS cleartext H2C hop (`e2e_tls13` when
+    /// trunk is enabled, `ExistingRoute` otherwise — NEVER `passthrough_splice`).
+    pub fn resolve_trunk_h2c_intent(
+        &self,
+        berth_node_id: i64,
+        node_name: &str,
+        dial_addr: &str,
+    ) -> FabricTransportIntent {
+        if !self.config.trunk_enabled {
+            return FabricTransportIntent::ExistingRoute;
+        }
+        let fallback_key = format!("berth-node-{berth_node_id}");
+        match self.resolve_trunk_peer_node_id(
+            Some(berth_node_id),
+            Some(node_name),
+            &fallback_key,
+            dial_addr,
+        ) {
+            Some(peer_node_id) => FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id,
+                service_tag: self.config.trunk_h2c_service_tag.clone(),
+            },
+            None => FabricTransportIntent::ExistingRoute,
+        }
+    }
+
+    /// Resolves the `FabricTransportIntent` for an outbound BRT2 reverse-tunnel dial
+    /// (`TrunkOpaque` when trunk is enabled and a real remote hub `peer_node_id` is known).
+    pub fn resolve_trunk_brt2_intent(
+        &self,
+        explicit_hub_peer: Option<&str>,
+        hub_addr: &str,
+    ) -> FabricTransportIntent {
+        if !self.config.trunk_enabled {
+            return FabricTransportIntent::ExistingRoute;
+        }
+        let peer = explicit_hub_peer
+            .map(str::trim)
+            .filter(|s| is_valid_resource_id(s))
+            .map(ToOwned::to_owned)
+            .or_else(|| self.config.trunk_hub_peer_node_id.clone())
+            .or_else(|| {
+                self.resolve_trunk_peer_node_id(None, None, "berth-rev-hub", hub_addr)
+            });
+        match peer {
+            Some(peer_node_id) => FabricTransportIntent::TrunkOpaque {
+                peer_node_id,
+                service_tag: self.config.trunk_brt2_service_tag.clone(),
+            },
+            None => FabricTransportIntent::ExistingRoute,
+        }
+    }
+
+    /// Resolves the `FabricTransportIntent` for an outbound management BHE1 hop (`e2e_tls13` when
+    /// trunk is enabled and a real remote central `peer_node_id` is configured).
+    pub fn resolve_trunk_mgmt_intent(&self, central_target: &str) -> FabricTransportIntent {
+        if !self.config.trunk_enabled {
+            return FabricTransportIntent::ExistingRoute;
+        }
+        let peer = self
+            .config
+            .trunk_mgmt_peer_node_id
+            .clone()
+            .or_else(|| {
+                self.resolve_trunk_peer_node_id(None, None, "berth-central", central_target)
+            });
+        match peer {
+            Some(peer_node_id) => FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id,
+                service_tag: self.config.trunk_mgmt_service_tag.clone(),
+            },
+            None => FabricTransportIntent::ExistingRoute,
+        }
+    }
+
+    /// Queries `GET /v1/trunk/capabilities` on the local `fabricd` control socket (§3.9).
+    pub async fn trunk_capabilities(&self) -> Result<TrunkCapabilityResponse, FabricTrunkError> {
+        if self.is_local_socket_missing() {
+            self.mark_local_socket_unavailable().await;
+            return Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "local fabricd Unix socket missing".into(),
+            });
+        }
+        let timeout = self.rpc_timeout;
+        match tokio::time::timeout(timeout, self.client.trunk_capabilities()).await {
+            Ok(Ok(resp)) => {
+                if self.state.read().await.trunk_404_until.is_some() {
+                    self.state.write().await.trunk_404_until = None;
+                }
+                Ok(resp)
+            }
+            Ok(Err(e)) => Err(self.handle_trunk_client_error(e).await),
+            Err(_) => Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: format!("GET /v1/trunk/capabilities timed out after {}ms", timeout.as_millis()),
+            }),
+        }
+    }
+
+    /// Records a validated persistent trunk service specification (`one_shot == false`) in
+    /// `FabricBridge` desired state BEFORE attempting network registration so initial outages or
+    /// caller timeouts never drop the desired service; background reconnect/heartbeat ticks retry
+    /// with bounded backoff until registered.
+    pub async fn record_desired_trunk_service(
+        &self,
+        req: &RegisterTrunkServiceRequest,
+    ) -> Result<(), FabricTrunkError> {
+        req.validate()
+            .map_err(|reason| FabricTrunkError::SecurityViolation { reason })?;
+        if let TrunkLocalTarget::LoopbackTcp { addr } = req.local_target
+            && !is_strict_loopback_socket_addr(addr)
+        {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!("refusing non-loopback trunk service local_target `{addr}`"),
+            });
+        }
+        if !req.one_shot {
+            let mut st = self.state.write().await;
+            let preserve_active = st
+                .trunk_services
+                .get(&req.service_tag)
+                .filter(|cur| cur.req == *req)
+                .and_then(|cur| cur.active.clone());
+            st.trunk_services.insert(
+                req.service_tag.clone(),
+                DesiredTrunkServiceState {
+                    req: req.clone(),
+                    active: preserve_active,
+                    next_retry_at: None,
+                    retry_failures: 0,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns the currently active `service_id` assigned by `fabricd` for `service_tag`, if any.
+    pub async fn active_trunk_service_id(&self, service_tag: &str) -> Option<String> {
+        self.state
+            .read()
+            .await
+            .trunk_services
+            .get(service_tag)
+            .and_then(|s| s.active.as_ref())
+            .map(|a| a.service_id.clone())
+    }
+
+    fn trunk_service_retry_backoff(&self, failures: u32) -> Duration {
+        let base_ms = self.degraded_backoff.as_millis().clamp(50, 200) as u64;
+        let shift = failures.saturating_sub(1).min(5);
+        let ms = base_ms.saturating_mul(1u64 << shift).min(5_000);
+        Duration::from_millis(ms)
+    }
+
+    /// Registers a terminal-local trunk service via `POST /v1/trunk/services/register` (§3.9).
+    ///
+    /// Strictly validates `local_target` is loopback TCP (`127.0.0.1:<port>` / `[::1]:<port>`),
+    /// clean absolute `UnixSocket`, or `AcceptPull` BEFORE recording or issuing the RPC.
+    /// Persistent services (`one_shot == false`) are durably recorded as desired state BEFORE any
+    /// RPC so initial `fabricd` unavailability or expired service leases recover automatically!
+    pub async fn register_trunk_service(
+        &self,
+        req: &RegisterTrunkServiceRequest,
+    ) -> Result<RegisterTrunkServiceResponse, FabricTrunkError> {
+        self.record_desired_trunk_service(req).await?;
+        let deadline = Instant::now() + self.rpc_timeout;
+        if !self.is_registered().await && !self.ensure_business_registered(deadline).await {
+            if !req.one_shot {
+                let mut st = self.state.write().await;
+                if let Some(svc) = st.trunk_services.get_mut(&req.service_tag) {
+                    svc.active = None;
+                    svc.retry_failures = svc.retry_failures.saturating_add(1);
+                    svc.next_retry_at =
+                        Some(Instant::now() + self.trunk_service_retry_backoff(svc.retry_failures));
+                }
+            }
+            if self.auth_rejected.load(Ordering::Acquire) {
+                let reason = self
+                    .state
+                    .read()
+                    .await
+                    .auth_rejected_reason
+                    .clone()
+                    .unwrap_or_else(|| "HarborFabric business authentication rejected".into());
+                return Err(FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::AuthorizationRevoked,
+                    reason,
+                    recommended_chain: Vec::new(),
+                });
+            }
+            return Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "business lease unavailable for trunk service registration".into(),
+            });
+        }
+        let timeout = remaining_until(deadline).unwrap_or(self.rpc_timeout);
+        match tokio::time::timeout(timeout, self.client.register_trunk_service(req)).await {
+            Ok(Ok(resp)) => {
+                if !req.one_shot {
+                    let mut st = self.state.write().await;
+                    st.trunk_404_until = None;
+                    let entry = st
+                        .trunk_services
+                        .entry(req.service_tag.clone())
+                        .or_insert_with(|| DesiredTrunkServiceState {
+                            req: req.clone(),
+                            active: None,
+                            next_retry_at: None,
+                            retry_failures: 0,
+                        });
+                    entry.req = req.clone();
+                    entry.active = Some(ActiveTrunkServiceLease {
+                        service_id: resp.service_id.clone(),
+                        service_mapping_generation: resp.service_mapping_generation,
+                        ttl_secs: resp.ttl_secs.max(1),
+                    });
+                    entry.next_retry_at = None;
+                    entry.retry_failures = 0;
+                }
+                Ok(resp)
+            }
+            Ok(Err(e)) => {
+                if !req.one_shot {
+                    let mut st = self.state.write().await;
+                    if let Some(svc) = st.trunk_services.get_mut(&req.service_tag) {
+                        svc.active = None;
+                        svc.retry_failures = svc.retry_failures.saturating_add(1);
+                        svc.next_retry_at = Some(
+                            Instant::now() + self.trunk_service_retry_backoff(svc.retry_failures),
+                        );
+                    }
+                }
+                Err(self.handle_trunk_client_error(e).await)
+            }
+            Err(_) => {
+                if !req.one_shot {
+                    let mut st = self.state.write().await;
+                    if let Some(svc) = st.trunk_services.get_mut(&req.service_tag) {
+                        svc.active = None;
+                        svc.retry_failures = svc.retry_failures.saturating_add(1);
+                        svc.next_retry_at = Some(
+                            Instant::now() + self.trunk_service_retry_backoff(svc.retry_failures),
+                        );
+                    }
+                }
+                Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "POST /v1/trunk/services/register timed out".into(),
+                })
+            }
+        }
+    }
+
+    /// Renews a registered terminal-local trunk service lease via
+    /// `POST /v1/trunk/services/heartbeat` (§3.9).
+    pub async fn heartbeat_trunk_service(
+        &self,
+        req: &TrunkServiceHeartbeatRequest,
+    ) -> Result<TrunkServiceHeartbeatResponse, FabricTrunkError> {
+        req.validate()
+            .map_err(|reason| FabricTrunkError::SecurityViolation { reason })?;
+        match tokio::time::timeout(self.rpc_timeout, self.client.heartbeat_trunk_service(req)).await
+        {
+            Ok(Ok(resp)) => {
+                let mut st = self.state.write().await;
+                if let Some(svc) = st.trunk_services.get_mut(&resp.service_tag)
+                    && let Some(ref mut active) = svc.active
+                    && active.service_id == resp.service_id
+                {
+                    active.service_mapping_generation = resp.service_mapping_generation;
+                    active.ttl_secs = resp.ttl_secs.max(1);
+                }
+                Ok(resp)
+            }
+            Ok(Err(e)) => Err(self.handle_trunk_client_error(e).await),
+            Err(_) => Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "POST /v1/trunk/services/heartbeat timed out".into(),
+            }),
+        }
+    }
+
+    /// Queries authorized trunk paths & cipher recommendation via `POST /v1/trunk/plan` (§3.9).
+    pub async fn plan_trunk(
+        &self,
+        req: &PlanTrunkRequest,
+    ) -> Result<PlanTrunkResponse, FabricTrunkError> {
+        req.validate()
+            .map_err(|reason| FabricTrunkError::SecurityViolation { reason })?;
+        let timeout = self.rpc_timeout.min(DEFAULT_CARRIER_RESOLVE_TIMEOUT);
+        match tokio::time::timeout(timeout, self.client.plan_trunk(req)).await {
+            Ok(Ok(resp)) => {
+                if self.state.read().await.trunk_404_until.is_some() {
+                    self.state.write().await.trunk_404_until = None;
+                }
+                Ok(resp)
+            }
+            Ok(Err(e)) => Err(self.handle_trunk_client_error(e).await),
+            Err(_) => Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: format!("POST /v1/trunk/plan timed out after {}ms", timeout.as_millis()),
+            }),
+        }
+    }
+
+    /// Establishes an authenticated `fabric-trunk` flow via `POST /v1/trunk/dial` and completes
+    /// local data-plane attachment over EITHER HarborFabric's default UDS adapter
+    /// (`unix:///run/harbor-fabric/trunk-data.sock`, `HFT1-ATTACH <ticket>\n` -> `OK\n`) OR the
+    /// authenticated loopback TCP mutual HMAC-SHA256 challenge adapter (`tcp://127.0.0.1:<port>`)
+    /// (§3.9, §5.2).
+    ///
+    /// Security & failure classification invariants:
+    /// - NEVER dials a non-loopback `tcp://` or relative/`..` `unix://` `attach_endpoint`.
+    /// - Rejects any tampered/mismatched server HMAC-SHA256 challenge MAC in constant time.
+    /// - Rejects any mode downgrade (`resp.mode != requested_mode`).
+    /// - Classifies `carrier_policy_rejected`, `authorization_revoked`, `replay_rejected`, and
+    ///   `quota_exhausted` as `HardDeny` (NEVER falls back to direct dial).
+    /// - Handles `stale_generation` uniformly on BOTH `POST /v1/trunk/plan` and `POST /v1/trunk/dial`:
+    ///   invalidates cached plan/generation, refreshes state, retries ONCE, and if still stale
+    ///   returns explicit `FabricTrunkError::StaleGeneration` (NEVER silent `AuthorizedFallback`).
+    /// - Attaches an RAII [`FabricStreamLease`] that queues `DELETE /v1/trunk/flows/{flow_id}` on
+    ///   stream drop/cancel or bridge shutdown.
+    pub async fn dial_trunk(
+        &self,
+        peer_node_id: &str,
+        service_tag: &str,
+        mode: TrunkProtectionMode,
+        authorization_ref: Option<&str>,
+        deadline: Instant,
+    ) -> Result<DialedStream, FabricTrunkError> {
+        let peer_node_id = peer_node_id.trim();
+        let service_tag = service_tag.trim();
+        if !is_valid_resource_id(peer_node_id) {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!("invalid trunk peer_node_id `{peer_node_id}`"),
+            });
+        }
+        if !is_valid_service_tag(service_tag) {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!("invalid trunk service_tag `{service_tag}`"),
+            });
+        }
+        // Check security/quota hard-deny states BEFORE any missing-socket or degraded-cooldown
+        // availability fallback so neither socket disappearance after hard quota exhaustion nor
+        // HTTP 401/403 business auth rejection can ever silently bypass into direct TCP!
+        {
+            let st = self.state.read().await;
+            if st.shutting_down {
+                return Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "FabricBridge shutting down".into(),
+                });
+            }
+            if st.hard_exhausted {
+                return Err(FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::QuotaExhausted,
+                    reason: "HarborFabric VPS carrier quota hard-exhausted; trunk bypass denied"
+                        .into(),
+                    recommended_chain: Vec::new(),
+                });
+            }
+            if self.auth_rejected.load(Ordering::Acquire) {
+                let reason = st
+                    .auth_rejected_reason
+                    .clone()
+                    .unwrap_or_else(|| "HarborFabric business authentication rejected".into());
+                return Err(FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::AuthorizationRevoked,
+                    reason,
+                    recommended_chain: Vec::new(),
+                });
+            }
+        }
+        if self.is_local_socket_missing() {
+            self.mark_local_socket_unavailable().await;
+            return Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "local fabricd Unix socket missing".into(),
+            });
+        }
+        {
+            let st = self.state.read().await;
+            let now = Instant::now();
+            if st.degraded_until.is_some_and(|u| now < u) {
+                return Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "HarborFabric control plane temporarily degraded".into(),
+                });
+            }
+            if st.trunk_404_until.is_some_and(|u| now < u) {
+                return Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "local fabricd trunk API unavailable (404 cooldown)".into(),
+                });
+            }
+        }
+        if !self.is_registered().await && !self.ensure_business_registered(deadline).await {
+            if self.auth_rejected.load(Ordering::Acquire) {
+                let reason = self
+                    .state
+                    .read()
+                    .await
+                    .auth_rejected_reason
+                    .clone()
+                    .unwrap_or_else(|| "HarborFabric business authentication rejected".into());
+                return Err(FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::AuthorizationRevoked,
+                    reason,
+                    recommended_chain: Vec::new(),
+                });
+            }
+            return Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "business lease unavailable for trunk dial".into(),
+            });
+        }
+        if self.state.read().await.hard_exhausted {
+            return Err(FabricTrunkError::HardDeny {
+                code: TrunkErrorCode::QuotaExhausted,
+                reason: "HarborFabric VPS carrier quota hard-exhausted; trunk bypass denied"
+                    .into(),
+                recommended_chain: Vec::new(),
+            });
+        }
+
+        let plan_key = TrunkPlanCacheKey {
+            peer_node_id: peer_node_id.to_owned(),
+            service_tag: service_tag.to_owned(),
+            mode,
+        };
+        let mut last_stale_reason: Option<String> = None;
+
+        for attempt in 0..2u8 {
+            let Some(rem) = remaining_until(deadline) else {
+                if let Some(reason) = last_stale_reason {
+                    return Err(FabricTrunkError::StaleGeneration { reason });
+                }
+                return Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "trunk dial exceeded caller deadline".into(),
+                });
+            };
+
+            let (manifest_hash_hex, preferred_cipher) = match self
+                .get_or_refresh_trunk_plan(&plan_key, attempt > 0, rem)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(FabricTrunkError::StaleGeneration { reason }) => {
+                    self.state.write().await.trunk_plans.remove(&plan_key);
+                    if attempt == 0 {
+                        last_stale_reason = Some(reason);
+                        let _ = tokio::time::timeout(
+                            remaining_until(deadline)
+                                .unwrap_or(Duration::ZERO)
+                                .min(Duration::from_millis(250)),
+                            self.refresh_carrier_routing_state(),
+                        )
+                        .await;
+                        debug!(
+                            peer_node_id,
+                            service_tag,
+                            ?mode,
+                            "trunk plan returned stale_generation; refreshing generation and retrying once"
+                        );
+                        continue;
+                    }
+                    return Err(FabricTrunkError::StaleGeneration { reason });
+                }
+                Err(other) => return Err(other),
+            };
+
+            let auth_ref = self.resolve_trunk_auth_ref(authorization_ref).await;
+            let req = DialTrunkRequest {
+                business_id: self.business_req.business_id.clone(),
+                tenant_id: None,
+                dst_node_id: peer_node_id.to_owned(),
+                service_tag: service_tag.to_owned(),
+                mode,
+                cipher: preferred_cipher,
+                traffic_class: self.config.default_traffic_class,
+                bundle_id: random_hex_128(),
+                lane_index: 0,
+                lane_count: 1,
+                authorization_ref: auth_ref,
+                manifest_hash_hex,
+                allow_backup_only: true,
+                // Berth inter-VPS H2C, BRT2, and BHE1 streams are indefinite: keep `None` so
+                // endpoints stay on full-duplex userspace rustls with unlimited TLS 1.3 KeyUpdate.
+                bounded_transfer_bytes: None,
+            };
+            let rpc_budget = remaining_until(deadline)
+                .unwrap_or(Duration::ZERO)
+                .min(self.rpc_timeout);
+            if rpc_budget.is_zero() {
+                if let Some(reason) = last_stale_reason {
+                    return Err(FabricTrunkError::StaleGeneration { reason });
+                }
+                return Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "trunk dial RPC budget exhausted".into(),
+                });
+            }
+
+            let resp = match tokio::time::timeout(rpc_budget, self.client.dial_trunk(&req)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(FabricClientError::Api {
+                    code,
+                    message,
+                    status,
+                })) => {
+                    if TrunkErrorCode::from_api_code(&code) == Some(TrunkErrorCode::StaleGeneration)
+                    {
+                        self.state.write().await.trunk_plans.remove(&plan_key);
+                        if attempt == 0 {
+                            last_stale_reason = Some(message);
+                            let _ = tokio::time::timeout(
+                                remaining_until(deadline)
+                                    .unwrap_or(Duration::ZERO)
+                                    .min(Duration::from_millis(250)),
+                                self.refresh_carrier_routing_state(),
+                            )
+                            .await;
+                            debug!(
+                                peer_node_id,
+                                service_tag,
+                                ?mode,
+                                "trunk dial returned stale_generation; refreshing plan and retrying once"
+                            );
+                            continue;
+                        }
+                        return Err(FabricTrunkError::StaleGeneration { reason: message });
+                    }
+                    return Err(self
+                        .handle_trunk_client_error(FabricClientError::Api {
+                            status,
+                            code,
+                            message,
+                        })
+                        .await);
+                }
+                Ok(Err(e)) => return Err(self.handle_trunk_client_error(e).await),
+                Err(_) => {
+                    return Err(FabricTrunkError::AuthorizedFallback {
+                        code: Some(TrunkErrorCode::TrunkUnavailable),
+                        reason: "POST /v1/trunk/dial timed out".into(),
+                    });
+                }
+            };
+
+            return self
+                .attach_dialed_trunk_response(resp, mode, peer_node_id, service_tag, deadline)
+                .await;
+        }
+
+        Err(FabricTrunkError::StaleGeneration {
+            reason: last_stale_reason
+                .unwrap_or_else(|| "trunk dial failed after stale_generation refresh".into()),
+        })
+    }
+
+    /// Claims an incoming terminal `AcceptPull` trunk flow via `POST /v1/trunk/accept` and
+    /// attaches over EITHER default `unix://` UDS (`HFT1-ATTACH <ticket>\n` -> `OK\n`) OR
+    /// authenticated loopback TCP mutual HMAC-SHA256 (`tcp://127.0.0.1:<port>`) (§3.9, §5.2).
+    pub async fn accept_trunk(
+        &self,
+        req: &AcceptTrunkRequest,
+        deadline: Instant,
+    ) -> Result<(DialedStream, AcceptTrunkResponse), FabricTrunkError> {
+        req.validate()
+            .map_err(|reason| FabricTrunkError::SecurityViolation { reason })?;
+        let Some(rpc_budget) = remaining_until(deadline) else {
+            return Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "trunk accept deadline expired".into(),
+            });
+        };
+        let resp = match tokio::time::timeout(rpc_budget, self.client.accept_trunk(req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(self.handle_trunk_client_error(e).await),
+            Err(_) => {
+                return Err(FabricTrunkError::AuthorizedFallback {
+                    code: Some(TrunkErrorCode::TrunkUnavailable),
+                    reason: "POST /v1/trunk/accept timed out".into(),
+                });
+            }
+        };
+
+        let attach_timeout = remaining_until(deadline)
+            .unwrap_or(Duration::from_millis(DEFAULT_TRUNK_ATTACH_TIMEOUT_MS))
+            .min(Duration::from_millis(
+                resp.attach_timeout_ms
+                    .clamp(250, MAX_TRUNK_ATTACH_TIMEOUT_MS),
+            ));
+        let (stream, listen_addr) = match self
+            .attach_trunk_endpoint(
+                &resp.attach_endpoint,
+                &resp.flow_id,
+                &resp.attach_ticket,
+                attach_timeout,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.delete_trunk_flow(&resp.flow_id).await;
+                return Err(err);
+            }
+        };
+
+        let intent = match resp.mode {
+            TrunkProtectionMode::E2eTls13 => FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: resp.origin_node_id.clone(),
+                service_tag: resp.service_tag.clone(),
+            },
+            TrunkProtectionMode::PassthroughSplice => FabricTransportIntent::TrunkOpaque {
+                peer_node_id: resp.origin_node_id.clone(),
+                service_tag: resp.service_tag.clone(),
+            },
+        };
+        let lease = FabricStreamLease::for_trunk_flow(
+            resp.flow_id.clone(),
+            &self.active_trunk_flows,
+            &self.pending_trunk_flow_cancels,
+            &self.retired_reclaim_notify,
+        );
+        let dialed = DialedStream {
+            stream,
+            fabric_route: Some(FabricRouteInstance {
+                cache_key: format!("trunk-accept:{}", intent.cache_tag()),
+                route_id: resp.flow_id.clone(),
+                local_listen_addr: listen_addr,
+                route_epoch: resp.route_generation,
+                trunk: Some(FabricTrunkContext {
+                    flow_id: resp.flow_id.clone(),
+                    route_generation: resp.route_generation,
+                    channel_binding_hex: resp.channel_binding_hex.clone(),
+                    mode: resp.mode,
+                    cipher: resp.cipher,
+                    peer_node_id: resp.origin_node_id.clone(),
+                    service_tag: resp.service_tag.clone(),
+                    effective_chain: Vec::new(),
+                }),
+            }),
+            stream_lease: Some(lease),
+            connected_at: Instant::now(),
+        };
+        Ok((dialed, resp))
+    }
+
+    /// Cancels an active or pending trunk flow via `DELETE /v1/trunk/flows/{flow_id}` (§3.9).
+    /// Returns `true` when `fabricd` confirms removal or absence (`200` / `404`).
+    pub async fn delete_trunk_flow(&self, flow_id: &str) -> bool {
+        if !is_valid_resource_id(flow_id) || self.is_local_socket_missing() {
+            return false;
+        }
+        let timeout = self.rpc_timeout.min(EVICTION_UNREGISTER_TIMEOUT);
+        cancel_trunk_flow_once(&self.client, flow_id, timeout, "drop").await
+    }
+
+    async fn resolve_trunk_auth_ref(&self, explicit: Option<&str>) -> String {
+        if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
+        if !self.config.trunk_authorization_ref.is_empty() {
+            return self.config.trunk_authorization_ref.clone();
+        }
+        if let Some(ref lease) = self.state.read().await.lease {
+            return format!("berth-lease:{}", lease.lease_id);
+        }
+        format!("berth-biz:{}", self.business_req.business_id)
+    }
+
+    async fn get_or_refresh_trunk_plan(
+        &self,
+        key: &TrunkPlanCacheKey,
+        force_refresh: bool,
+        remaining: Duration,
+    ) -> Result<(Option<String>, TrunkCipherDto), FabricTrunkError> {
+        let recheck_ttl = self.carrier_recheck_ttl();
+        if !force_refresh {
+            let st = self.state.read().await;
+            if let Some(cached) = st.trunk_plans.get(key)
+                && cached.cached_at.elapsed() < recheck_ttl
+            {
+                return Ok((cached.manifest_hash_hex.clone(), cached.recommended_cipher));
+            }
+        }
+        let req = PlanTrunkRequest {
+            business_id: self.business_req.business_id.clone(),
+            tenant_id: None,
+            dst_node_id: key.peer_node_id.clone(),
+            service_tag: key.service_tag.clone(),
+            mode: key.mode,
+            preferred_cipher: TrunkCipherDto::Auto,
+            traffic_class: self.config.default_traffic_class,
+            requested_lanes: 1,
+            allow_backup_only: true,
+        };
+        let timeout = (remaining / 2)
+            .max(Duration::from_millis(50))
+            .min(self.rpc_timeout)
+            .min(DEFAULT_CARRIER_RESOLVE_TIMEOUT);
+        match tokio::time::timeout(timeout, self.client.plan_trunk(&req)).await {
+            Ok(Ok(resp)) => {
+                if !resp.eligible {
+                    let reason = if resp.reason.trim().is_empty() {
+                        format!(
+                            "trunk plan ineligible for peer `{}` service `{}`",
+                            key.peer_node_id, key.service_tag
+                        )
+                    } else {
+                        resp.reason
+                    };
+                    if resp.error_code == Some(TrunkErrorCode::StaleGeneration) {
+                        return Err(FabricTrunkError::StaleGeneration { reason });
+                    }
+                    if let Some(code) = resp.error_code
+                        && code.is_hard_deny()
+                    {
+                        return Err(FabricTrunkError::HardDeny {
+                            code,
+                            reason,
+                            recommended_chain: resp
+                                .alternates
+                                .first()
+                                .map(|a| a.effective_chain.clone())
+                                .unwrap_or_default(),
+                        });
+                    }
+                    if resp.error_code == Some(TrunkErrorCode::DeliveryUncertain) {
+                        return Err(FabricTrunkError::HardDeny {
+                            code: TrunkErrorCode::DeliveryUncertain,
+                            reason,
+                            recommended_chain: Vec::new(),
+                        });
+                    }
+                    return Err(FabricTrunkError::AuthorizedFallback {
+                        code: resp.error_code.or(Some(TrunkErrorCode::TrunkUnavailable)),
+                        reason,
+                    });
+                }
+                let (manifest_hash_hex, recommended_cipher, route_generation) =
+                    match resp.selected {
+                        Some(sel) => {
+                            let mh = is_valid_hex_256(&sel.manifest_hash_hex)
+                                .then_some(sel.manifest_hash_hex);
+                            (mh, sel.recommended_cipher, sel.route_generation)
+                        }
+                        None => (None, TrunkCipherDto::Auto, 0),
+                    };
+                let mut st = self.state.write().await;
+                st.trunk_404_until = None;
+                if st.trunk_plans.len() >= self.max_cached_routes.max(16)
+                    && !st.trunk_plans.contains_key(key)
+                    && let Some(oldest) = st
+                        .trunk_plans
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    st.trunk_plans.remove(&oldest);
+                }
+                st.trunk_plans.insert(
+                    key.clone(),
+                    CachedTrunkPlan {
+                        manifest_hash_hex: manifest_hash_hex.clone(),
+                        recommended_cipher,
+                        route_generation,
+                        cached_at: Instant::now(),
+                    },
+                );
+                Ok((manifest_hash_hex, recommended_cipher))
+            }
+            Ok(Err(e)) => Err(self.handle_trunk_client_error(e).await),
+            Err(_) => Err(FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "POST /v1/trunk/plan timed out".into(),
+            }),
+        }
+    }
+
+    async fn attach_dialed_trunk_response(
+        &self,
+        resp: DialTrunkResponse,
+        expected_mode: TrunkProtectionMode,
+        peer_node_id: &str,
+        service_tag: &str,
+        deadline: Instant,
+    ) -> Result<DialedStream, FabricTrunkError> {
+        if resp.mode != expected_mode {
+            let _ = self.delete_trunk_flow(&resp.flow_id).await;
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!(
+                    "fabricd trunk mode mismatch: requested {:?}, got {:?}",
+                    expected_mode, resp.mode
+                ),
+            });
+        }
+        let attach_timeout = remaining_until(deadline)
+            .unwrap_or(Duration::from_millis(DEFAULT_TRUNK_ATTACH_TIMEOUT_MS))
+            .min(Duration::from_millis(
+                resp.attach_timeout_ms
+                    .clamp(250, MAX_TRUNK_ATTACH_TIMEOUT_MS),
+            ));
+        let (stream, attach_addr) = match self
+            .attach_trunk_endpoint(
+                &resp.attach_endpoint,
+                &resp.flow_id,
+                &resp.attach_ticket,
+                attach_timeout,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.delete_trunk_flow(&resp.flow_id).await;
+                return Err(err);
+            }
+        };
+
+        let intent = match resp.mode {
+            TrunkProtectionMode::E2eTls13 => FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: peer_node_id.to_owned(),
+                service_tag: service_tag.to_owned(),
+            },
+            TrunkProtectionMode::PassthroughSplice => FabricTransportIntent::TrunkOpaque {
+                peer_node_id: peer_node_id.to_owned(),
+                service_tag: service_tag.to_owned(),
+            },
+        };
+        let lease = FabricStreamLease::for_trunk_flow(
+            resp.flow_id.clone(),
+            &self.active_trunk_flows,
+            &self.pending_trunk_flow_cancels,
+            &self.retired_reclaim_notify,
+        );
+        Ok(DialedStream {
+            stream,
+            fabric_route: Some(FabricRouteInstance {
+                cache_key: format!("trunk:{}", intent.cache_tag()),
+                route_id: resp.flow_id.clone(),
+                local_listen_addr: attach_addr,
+                route_epoch: resp.route_generation,
+                trunk: Some(FabricTrunkContext {
+                    flow_id: resp.flow_id,
+                    route_generation: resp.route_generation,
+                    channel_binding_hex: resp.channel_binding_hex,
+                    mode: resp.mode,
+                    cipher: resp.cipher,
+                    peer_node_id: peer_node_id.to_owned(),
+                    service_tag: service_tag.to_owned(),
+                    effective_chain: resp.effective_chain,
+                }),
+            }),
+            stream_lease: Some(lease),
+            connected_at: Instant::now(),
+        })
+    }
+
+    async fn attach_trunk_endpoint(
+        &self,
+        attach_endpoint: &str,
+        flow_id: &str,
+        attach_ticket: &str,
+        timeout: Duration,
+    ) -> Result<(FabricStream, SocketAddr), FabricTrunkError> {
+        let parsed = parse_and_validate_trunk_attach_endpoint(attach_endpoint)?;
+        match parsed {
+            ParsedTrunkAttachEndpoint::LoopbackTcp(sa) => {
+                let stream =
+                    attach_loopback_trunk_stream(sa, flow_id, attach_ticket, timeout).await?;
+                Ok((FabricStream::Tcp(stream), sa))
+            }
+            #[cfg(unix)]
+            ParsedTrunkAttachEndpoint::UnixSocket(path) => {
+                if let Some(sa) = self
+                    .config
+                    .trunk_loopback_attach_addr
+                    .filter(|a| is_strict_loopback_socket_addr(*a))
+                {
+                    let stream =
+                        attach_loopback_trunk_stream(sa, flow_id, attach_ticket, timeout).await?;
+                    Ok((FabricStream::Tcp(stream), sa))
+                } else {
+                    let stream = attach_uds_trunk_stream(&path, attach_ticket, timeout).await?;
+                    Ok((
+                        FabricStream::Unix(stream),
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn handle_trunk_client_error(&self, err: FabricClientError) -> FabricTrunkError {
+        if let FabricClientError::Api {
+            status: 404,
+            ref code,
+            ..
+        } = err
+            && (code == "not_found" || code == "http_error" || code.is_empty())
+        {
+            self.state.write().await.trunk_404_until =
+                Some(Instant::now() + self.carrier_recheck_ttl());
+        }
+        classify_trunk_client_error(err)
+    }
+
+    async fn reclaim_pending_trunk_flow_cancels(&self) {
+        const MAX_CANCEL_BATCH: usize = 32;
+        if *self.shutdown_tx.borrow() || self.is_local_socket_missing() {
+            return;
+        }
+        let _reclaim_guard = self.trunk_cancel_reclaim_lock.lock().await;
+        if *self.shutdown_tx.borrow() || self.is_local_socket_missing() {
+            return;
+        }
+        let batch_ids: Vec<String> = {
+            let mut q = self
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                return;
+            }
+            q.drain_batch(MAX_CANCEL_BATCH)
+        };
+        let acked = Arc::new(std::sync::Mutex::new(HashSet::with_capacity(batch_ids.len())));
+        let client = self.client.clone();
+        let per_rpc = self.rpc_timeout.min(EVICTION_UNREGISTER_TIMEOUT);
+        let sem = Arc::new(Semaphore::new(EVICTION_UNREGISTER_CONCURRENCY));
+        let futs = batch_ids.iter().cloned().map(|fid| {
+            let sem = Arc::clone(&sem);
+            let client = client.clone();
+            let acked = Arc::clone(&acked);
+            async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                if cancel_trunk_flow_once(&client, &fid, per_rpc, "reaper").await {
+                    acked.lock().unwrap_or_else(|e| e.into_inner()).insert(fid);
+                }
+            }
+        });
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
+            _ = tokio::time::timeout(EVICTION_UNREGISTER_TIMEOUT, join_all(futs)) => {}
+        }
+
+        // Restore EVERY unacknowledged drained flow ID unconditionally (zero drop ceiling!) and
+        // clear in-flight tracking; if shutdown is already taking ownership, restore any unacked
+        // IDs before releasing `trunk_cancel_reclaim_lock` so shutdown's drain sees 100% of them.
+        let acked_set = acked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut q = self
+            .pending_trunk_flow_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.finish_batch(batch_ids, &acked_set, false);
+    }
+
+    async fn reconcile_and_renew_trunk_services(&self) {
+        if self.is_local_socket_missing() {
+            return;
+        }
+        let services: Vec<DesiredTrunkServiceState> = {
+            let st = self.state.read().await;
+            if st.shutting_down || st.lease.is_none() || st.trunk_services.is_empty() {
+                return;
+            }
+            st.trunk_services.values().cloned().collect()
+        };
+        let now = Instant::now();
+        for svc in services {
+            let tag = svc.req.service_tag.clone();
+            let Some(active) = svc.active else {
+                if svc.next_retry_at.is_some_and(|t| now < t) {
+                    continue;
+                }
+                match self.register_trunk_service(&svc.req).await {
+                    Ok(resp) => {
+                        info!(
+                            service_tag = %resp.service_tag,
+                            service_id = %resp.service_id,
+                            "reconciled pending HarborFabric trunk service registration"
+                        );
+                    }
+                    Err(err) => {
+                        debug!(
+                            service_tag = %tag,
+                            error = %err,
+                            "pending HarborFabric trunk service registration retry deferred"
+                        );
+                    }
+                }
+                continue;
+            };
+
+            let hb_req = TrunkServiceHeartbeatRequest {
+                business_id: self.business_req.business_id.clone(),
+                service_id: active.service_id.clone(),
+                service_tag: tag.clone(),
+                service_mapping_generation: active.service_mapping_generation,
+            };
+            match tokio::time::timeout(
+                self.rpc_timeout,
+                self.client.heartbeat_trunk_service(&hb_req),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    let mut st = self.state.write().await;
+                    if let Some(entry) = st.trunk_services.get_mut(&tag)
+                        && let Some(ref mut cur) = entry.active
+                        && cur.service_id == resp.service_id
+                    {
+                        cur.service_mapping_generation = resp.service_mapping_generation;
+                        cur.ttl_secs = resp.ttl_secs.max(1);
+                    }
+                }
+                Ok(Err(FabricClientError::Api {
+                    status,
+                    code,
+                    message,
+                })) if status == 404
+                    || matches!(
+                        code.as_str(),
+                        "service_not_found"
+                            | "service_unavailable"
+                            | "invalid_service"
+                            | "stale_generation"
+                            | "business_not_found"
+                            | "invalid_lease"
+                    ) =>
+                {
+                    warn!(
+                        service_tag = %tag,
+                        old_service_id = %active.service_id,
+                        status,
+                        code,
+                        message,
+                        "HarborFabric trunk service missing/expired on heartbeat; re-registering"
+                    );
+                    {
+                        let mut st = self.state.write().await;
+                        if let Some(entry) = st.trunk_services.get_mut(&tag) {
+                            entry.active = None;
+                            entry.next_retry_at = None;
+                        }
+                    }
+                    if let Err(reg_err) = self.register_trunk_service(&svc.req).await {
+                        warn!(
+                            service_tag = %tag,
+                            error = %reg_err,
+                            "HarborFabric trunk service re-registration after expiry failed; will retry"
+                        );
+                    }
+                }
+                Ok(Err(err)) => {
+                    debug!(
+                        service_tag = %tag,
+                        error = %err,
+                        "HarborFabric trunk service heartbeat transient failure; will retry on next tick"
+                    );
+                }
+                Err(_) => {
+                    debug!(
+                        service_tag = %tag,
+                        "HarborFabric trunk service heartbeat timed out; will retry on next tick"
+                    );
+                }
+            }
+        }
+    }
+
     pub fn max_cached_routes(&self) -> usize {
         self.max_cached_routes
     }
@@ -1021,6 +2976,19 @@ impl FabricBridge {
 
     pub async fn is_hard_exhausted(&self) -> bool {
         self.state.read().await.hard_exhausted
+    }
+
+    pub fn is_auth_rejected(&self) -> bool {
+        self.auth_rejected.load(Ordering::Acquire)
+    }
+
+    async fn auth_rejected_reason(&self) -> String {
+        self.state
+            .read()
+            .await
+            .auth_rejected_reason
+            .clone()
+            .unwrap_or_else(|| "HarborFabric business authentication rejected".into())
     }
 
     pub async fn current_lease_id(&self) -> Option<String> {
@@ -2462,6 +4430,53 @@ impl FabricBridge {
         instance: &FabricRouteInstance,
     ) -> EarlyDropFeedback {
         let reported_at = Instant::now();
+        if let Some(ref trunk) = instance.trunk {
+            let plan_key = TrunkPlanCacheKey {
+                peer_node_id: trunk.peer_node_id.clone(),
+                service_tag: trunk.service_tag.clone(),
+                mode: trunk.mode,
+            };
+            {
+                let mut st = self.state.write().await;
+                if st.shutting_down {
+                    return EarlyDropFeedback::NormalBackoff;
+                }
+                if let Some(cached) = st.trunk_plans.get(&plan_key)
+                    && cached.route_generation <= trunk.route_generation
+                {
+                    st.trunk_plans.remove(&plan_key);
+                }
+            }
+            let _ = self.delete_trunk_flow(&trunk.flow_id).await;
+            if self.is_local_socket_missing() {
+                self.mark_local_socket_unavailable().await;
+                return EarlyDropFeedback::FastRetryRecommended;
+            }
+            let _refresh_guard = self.early_drop_refresh_lock.lock().await;
+            {
+                let st = self.state.read().await;
+                if st.shutting_down {
+                    return EarlyDropFeedback::NormalBackoff;
+                }
+                let now = Instant::now();
+                if st.last_early_drop_refresh_completed_at.is_some_and(|done_at| {
+                    done_at >= reported_at
+                        || now.saturating_duration_since(done_at) < EARLY_DROP_REFRESH_DEBOUNCE
+                }) {
+                    return EarlyDropFeedback::FastRetryRecommended;
+                }
+            }
+            let budget = self.rpc_timeout.min(DEFAULT_CARRIER_RESOLVE_TIMEOUT);
+            let _ = tokio::join!(
+                self.refresh_carrier_routing_state_with_timeout(budget, true),
+                self.refresh_quota_status_with_timeout(budget),
+            );
+            self.state
+                .write()
+                .await
+                .last_early_drop_refresh_completed_at = Some(Instant::now());
+            return EarlyDropFeedback::FastRetryRecommended;
+        }
         let to_unregister = {
             let mut st = self.state.write().await;
             if st.shutting_down {
@@ -2608,7 +4623,16 @@ impl FabricBridge {
             warn!("HarborFabric heartbeat task did not stop within timeout");
         }
 
-        let route_ids = {
+        // Synchronize with any overlapping trunk-flow reclamation pass before snapshotting
+        // `pending ∪ in_flight`, so shutdown NEVER misses an in-flight cancellation batch.
+        let _reclaim_guard = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.trunk_cancel_reclaim_lock.lock(),
+        )
+        .await
+        .ok();
+
+        let (route_ids, trunk_flow_ids) = {
             let mut st = self.state.write().await;
             let mut seen = HashSet::new();
             let mut ids = Vec::new();
@@ -2623,16 +4647,43 @@ impl FabricBridge {
                 }
             }
             st.next_route_gen.clear();
+            st.trunk_plans.clear();
+            st.trunk_services.clear();
             let _ = st.lease.take();
-            ids
+
+            let mut flow_seen = HashSet::new();
+            let mut flow_ids = Vec::new();
+            {
+                let mut active = self
+                    .active_trunk_flows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for fid in active.drain() {
+                    if flow_seen.insert(fid.clone()) {
+                        flow_ids.push(fid);
+                    }
+                }
+            }
+            {
+                let mut pending = self
+                    .pending_trunk_flow_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for fid in pending.drain_all_including_in_flight() {
+                    if flow_seen.insert(fid.clone()) {
+                        flow_ids.push(fid);
+                    }
+                }
+            }
+            (ids, flow_ids)
         };
 
-        if route_ids.is_empty() || self.is_local_socket_missing() {
+        if (route_ids.is_empty() && trunk_flow_ids.is_empty()) || self.is_local_socket_missing() {
             return;
         }
 
         let sem = Arc::new(Semaphore::new(SHUTDOWN_UNREGISTER_CONCURRENCY));
-        let futs = route_ids.into_iter().map(|route_id| {
+        let route_futs = route_ids.into_iter().map(|route_id| {
             let sem = Arc::clone(&sem);
             let client = self.client.clone();
             let business_id = self.business_req.business_id.clone();
@@ -2645,11 +4696,27 @@ impl FabricBridge {
                     .await;
             }
         });
-        if tokio::time::timeout(SHUTDOWN_UNREGISTER_DEADLINE, join_all(futs))
-            .await
-            .is_err()
+        let flow_futs = trunk_flow_ids.into_iter().map(|flow_id| {
+            let sem = Arc::clone(&sem);
+            let client = self.client.clone();
+            let per_rpc = self.rpc_timeout.min(SHUTDOWN_UNREGISTER_DEADLINE);
+            async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                let _ = cancel_trunk_flow_once(&client, &flow_id, per_rpc, "shutdown").await;
+            }
+        });
+        if tokio::time::timeout(
+            SHUTDOWN_UNREGISTER_DEADLINE,
+            async {
+                tokio::join!(join_all(route_futs), join_all(flow_futs));
+            },
+        )
+        .await
+        .is_err()
         {
-            warn!("HarborFabric shutdown route unregistration reached 2s global deadline");
+            warn!("HarborFabric shutdown route/trunk unregistration reached 2s global deadline");
         }
     }
 
@@ -2735,6 +4802,8 @@ impl FabricBridge {
         st.lease = None;
         st.routing_resolve_404_until = None;
         st.routing_health_404_until = None;
+        st.trunk_404_until = None;
+        st.trunk_plans.clear();
         st.carrier_routing_snapshot = None;
         st.carrier_routing_snapshot_updated_at = None;
         st.early_drop_penalties.clear();
@@ -2744,6 +4813,10 @@ impl FabricBridge {
         }
         for retired in &mut st.retired_routes {
             retired.deleting = false;
+        }
+        for svc in st.trunk_services.values_mut() {
+            svc.next_retry_at = None;
+            svc.retry_failures = 0;
         }
         st.degraded_until = Some(Instant::now() + self.degraded_backoff);
     }
@@ -2988,7 +5061,9 @@ impl FabricBridge {
                         ttl_secs: resp.ttl_secs.max(1),
                     });
                     st.degraded_until = None;
+                    st.auth_rejected_reason = None;
                 }
+                self.auth_rejected.store(false, Ordering::Release);
                 info!(
                     business_id = %self.business_req.business_id,
                     lease_id = %resp.lease_id,
@@ -3018,13 +5093,19 @@ impl FabricBridge {
                 true
             }
             Ok(Err(e)) => {
+                let auth_denied = is_business_register_auth_rejected(&e);
                 warn!(
                     business_id = %self.business_req.business_id,
                     endpoint = ?self.client.endpoint(),
+                    auth_denied,
                     error = %e,
-                    "HarborFabric business registration failed; falling back to direct dialer"
+                    "HarborFabric business registration failed"
                 );
                 let mut st = self.state.write().await;
+                if auth_denied {
+                    st.auth_rejected_reason = Some(e.to_string());
+                    self.auth_rejected.store(true, Ordering::Release);
+                }
                 self.degrade_after_transient_error_locked(&mut st);
                 false
             }
@@ -3097,6 +5178,19 @@ impl FabricBridge {
                 {
                     let mut st = self.state.write().await;
                     st.hard_exhausted = true;
+                } else if status == 401
+                    || (status == 403 && !is_carrier_policy_rejected(status, &code))
+                    || matches!(
+                        code.as_str(),
+                        "invalid_auth_token"
+                            | "unauthorized"
+                            | "forbidden"
+                            | "authorization_revoked"
+                    )
+                {
+                    let mut st = self.state.write().await;
+                    st.auth_rejected_reason = Some(format!("HTTP {status} ({code}): {message}"));
+                    self.auth_rejected.store(true, Ordering::Release);
                 }
                 warn!(
                     route_id,
@@ -3153,12 +5247,13 @@ impl FabricBridge {
         }
     }
 
-    /// Re-registers the business and best-effort restores previously active routes with bounded
-    /// concurrency after a `fabricd` restart (`business_not_found` / `invalid_lease`).
+    /// Re-registers the business and best-effort restores previously active routes and desired
+    /// trunk services with bounded concurrency after a `fabricd` restart (`business_not_found` /
+    /// `invalid_lease`).
     async fn recover_after_daemon_restart(&self) {
         let previous_routes: Vec<RouteSnapshot> = {
             let _guard = self.business_lock.lock().await;
-            let snapshot: Vec<RouteSnapshot> = {
+            let snapshot = {
                 let mut st = self.state.write().await;
                 if st.shutting_down {
                     return;
@@ -3166,11 +5261,20 @@ impl FabricBridge {
                 st.lease = None;
                 st.routing_resolve_404_until = None;
                 st.routing_health_404_until = None;
+                st.trunk_404_until = None;
+                st.trunk_plans.clear();
                 st.carrier_routing_snapshot = None;
                 st.carrier_routing_snapshot_updated_at = None;
                 st.early_drop_penalties.clear();
                 st.retired_routes.clear();
                 st.next_route_gen.clear();
+                // Preserve desired trunk service specs across restart; mark them pending so they
+                // re-register immediately on recovery (or on subsequent heartbeat ticks if still down).
+                for svc in st.trunk_services.values_mut() {
+                    svc.active = None;
+                    svc.next_retry_at = None;
+                    svc.retry_failures = 0;
+                }
                 st.routes
                     .drain()
                     .map(|(route_id, r)| RouteSnapshot {
@@ -3191,6 +5295,8 @@ impl FabricBridge {
             }
             snapshot
         };
+
+        self.reconcile_and_renew_trunk_services().await;
 
         if previous_routes.is_empty() || self.state.read().await.hard_exhausted {
             return;
@@ -3284,11 +5390,19 @@ impl FabricBridge {
         };
 
         let Some(lease) = current_lease else {
-            let _guard = self.business_lock.lock().await;
-            if self
-                .register_business_under_lock(Instant::now() + self.rpc_timeout)
-                .await
-            {
+            let registered = {
+                let _guard = self.business_lock.lock().await;
+                self.register_business_under_lock(Instant::now() + self.rpc_timeout)
+                    .await
+            };
+            if registered {
+                {
+                    let mut st = self.state.write().await;
+                    for svc in st.trunk_services.values_mut() {
+                        svc.next_retry_at = None;
+                    }
+                }
+                self.reconcile_and_renew_trunk_services().await;
                 let ttl = self
                     .state
                     .read()
@@ -3318,9 +5432,12 @@ impl FabricBridge {
                         cur.ttl_secs = ttl;
                     }
                     st.degraded_until = None;
+                    st.auth_rejected_reason = None;
                 }
+                self.auth_rejected.store(false, Ordering::Release);
                 let _ = self.refresh_quota_status().await;
                 let _ = self.refresh_carrier_routing_state().await;
+                self.reconcile_and_renew_trunk_services().await;
                 debug!(
                     business_id = %self.business_req.business_id,
                     lease_id = %resp.lease_id,
@@ -3345,12 +5462,18 @@ impl FabricBridge {
                     .unwrap_or(self.degraded_backoff)
             }
             Ok(Err(e)) => {
+                let auth_denied = is_business_heartbeat_auth_rejected(&e);
                 warn!(
                     business_id = %self.business_req.business_id,
+                    auth_denied,
                     error = %e,
-                    "HarborFabric heartbeat failed; degrading to direct dialer until reconnection"
+                    "HarborFabric heartbeat failed"
                 );
                 let mut st = self.state.write().await;
+                if auth_denied {
+                    st.auth_rejected_reason = Some(e.to_string());
+                    self.auth_rejected.store(true, Ordering::Release);
+                }
                 self.degrade_after_transient_error_locked(&mut st);
                 self.degraded_backoff
             }
@@ -3387,6 +5510,29 @@ fn is_carrier_policy_rejected(status: u16, code: &str) -> bool {
             code,
             "carrier_policy_rejected" | "carrier_policy_forbidden"
         )
+}
+
+fn is_business_register_auth_rejected(err: &FabricClientError) -> bool {
+    matches!(
+        err,
+        FabricClientError::Api { status, code, .. }
+            if *status == 401
+                || *status == 403
+                || matches!(
+                    code.as_str(),
+                    "invalid_auth_token" | "unauthorized" | "forbidden" | "authorization_revoked"
+                )
+    )
+}
+
+fn is_business_heartbeat_auth_rejected(err: &FabricClientError) -> bool {
+    matches!(
+        err,
+        FabricClientError::Api { status, code, .. }
+            if (*status == 401 || *status == 403)
+                && code != "invalid_lease"
+                && code != "business_not_found"
+    )
 }
 
 fn backup_requires_different_next_hop(selected: &FibPath, dst_ip: Option<&str>) -> bool {
@@ -3538,15 +5684,47 @@ async fn run_heartbeat_loop(
     let mut next_status = Instant::now() + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
 
     loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let Some(bridge) = weak.upgrade() else {
+            return;
+        };
         let now = Instant::now();
+        // Always prioritize due heartbeat / status ticks before any reclamation pass so
+        // continuous flow-drop pressure can NEVER starve business or trunk service lease renewal.
+        if now >= next_hb {
+            hb_wait = bridge.heartbeat_tick().await;
+            let after = Instant::now();
+            next_hb = after + hb_wait;
+            next_status = after + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
+            bridge.reclaim_drained_retired_routes().await;
+            bridge.reclaim_pending_trunk_flow_cancels().await;
+            continue;
+        }
+        if now >= next_status {
+            if bridge.is_registered().await {
+                let _ = bridge.refresh_quota_status().await;
+                let _ = bridge.refresh_carrier_routing_state().await;
+                bridge.reconcile_and_renew_trunk_services().await;
+            }
+            next_status = Instant::now() + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
+            continue;
+        }
+
         let next_wake = next_hb.min(next_status);
         let sleep_dur = next_wake.saturating_duration_since(now);
+        drop(bridge);
+
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return;
                 }
+            }
+            _ = tokio::time::sleep(sleep_dur) => {
+                // Top of loop services due next_hb / next_status immediately.
             }
             _ = reclaim_notify.notified() => {
                 if *shutdown_rx.borrow() {
@@ -3556,28 +5734,7 @@ async fn run_heartbeat_loop(
                     return;
                 };
                 bridge.reclaim_drained_retired_routes().await;
-            }
-            _ = tokio::time::sleep(sleep_dur) => {
-                if *shutdown_rx.borrow() {
-                    return;
-                }
-                let Some(bridge) = weak.upgrade() else {
-                    return;
-                };
-                bridge.reclaim_drained_retired_routes().await;
-                let tick_now = Instant::now();
-                if tick_now >= next_hb {
-                    hb_wait = bridge.heartbeat_tick().await;
-                    let after = Instant::now();
-                    next_hb = after + hb_wait;
-                    next_status = after + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
-                } else {
-                    if bridge.is_registered().await {
-                        let _ = bridge.refresh_quota_status().await;
-                        let _ = bridge.refresh_carrier_routing_state().await;
-                    }
-                    next_status = Instant::now() + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
-                }
+                bridge.reclaim_pending_trunk_flow_cancels().await;
             }
         }
     }
@@ -3666,6 +5823,44 @@ pub fn make_destination_route_id(
         (false, false) => format!("{clean_role}-{clean_node}"),
     };
     join_route_id_with_suffix(&head, &fp)
+}
+
+/// Produces a deterministic, immutable, destination-specific `fabric-proto`-valid `route_id`
+/// incorporating the role prefix, logical `target_node_id`, concrete `target_addr` (`ip:port`),
+/// link direction, network scope, AND explicit [`FabricTransportIntent`] (protection mode, peer,
+/// and service tag) so cache identity never aliases across distinct protection boundaries (§5.2).
+pub fn make_intent_route_id(
+    role: &str,
+    target_node_id: &str,
+    target_addr: &str,
+    direction: LinkDirection,
+    scope: NetworkScope,
+    intent: &FabricTransportIntent,
+) -> String {
+    if !intent.is_trunk() {
+        return make_destination_route_id(role, target_node_id, target_addr, direction, scope);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(target_node_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target_addr.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(direction_tag(direction).as_bytes());
+    hasher.update(b"\0");
+    hasher.update(scope_tag(scope).as_bytes());
+    hasher.update(b"\0");
+    hasher.update(intent.cache_tag().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let fp = digest.get(..16).unwrap_or(&digest);
+    let clean_role = sanitize_component(role);
+    let clean_node = sanitize_component(target_node_id);
+    let head = match (clean_role.is_empty(), clean_node.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => clean_node,
+        (false, true) => clean_role,
+        (false, false) => format!("{clean_role}-{clean_node}"),
+    };
+    join_route_id_with_suffix(&head, fp)
 }
 
 fn canonical_destination_route_id(
@@ -3797,6 +5992,436 @@ fn is_strict_ipv4_loopback_listener(addr: SocketAddr) -> bool {
     addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && addr.port() != 0
 }
 
+/// Validates that `addr` is strictly a loopback TCP address (`127.0.0.0/8` or `::1`, non-zero port).
+pub fn is_strict_loopback_socket_addr(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback()
+            } else {
+                v6.is_loopback()
+            }
+        }
+    }
+}
+
+/// Constant-time 32-byte equality comparison (100% safe Rust).
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Pure safe Rust RFC 2104 HMAC-SHA256 over `sha2::Sha256`.
+fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
+    const BLOCK_LEN: usize = 64;
+    let mut key_block = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        let hashed: [u8; 32] = Sha256::digest(key).into();
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    for chunk in chunks {
+        inner.update(chunk);
+    }
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Derives `LOOPBACK_KEY = SHA256("HFT1-LOOPBACK-KEY-V1\0" || ticket)` matching
+/// `HarborFabric/crates/fabric-trunk/src/service.rs`.
+pub(crate) fn derive_loopback_hmac_key(attach_ticket: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(LOOPBACK_KEY_DOMAIN);
+    h.update(attach_ticket.as_bytes());
+    h.finalize().into()
+}
+
+/// Computes loopback challenge HMAC-SHA256 matching `fabric-trunk/src/service.rs`.
+pub(crate) fn compute_loopback_challenge_mac(
+    key: &[u8; 32],
+    domain: &[u8],
+    flow_id: &str,
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+) -> [u8; 32] {
+    hmac_sha256(key, &[domain, flow_id.as_bytes(), server_nonce, client_nonce])
+}
+
+/// Decodes a 64-char hex-encoded 32-byte Fabric endpoint channel binding `C`.
+pub fn decode_channel_binding_hex(hex_str: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_str.trim();
+    if !is_valid_hex_256(trimmed) {
+        return Err(format!(
+            "invalid 32-byte channel_binding_hex (len={})",
+            trimmed.len()
+        ));
+    }
+    let bytes = hex::decode(trimmed).map_err(|e| format!("decode channel_binding_hex: {e}"))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn random_hex_128() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedTrunkAttachEndpoint {
+    LoopbackTcp(SocketAddr),
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+}
+
+/// Parses and strictly validates a `fabricd` trunk `attach_endpoint` URI.
+///
+/// Security invariant:
+/// - `tcp://<addr>` MUST be a strict loopback address with non-zero port (`127.0.0.0/8` or `::1`).
+///   NEVER permits dialing a non-loopback IP or wildcard bind address!
+/// - `unix://<path>` MUST be a clean absolute path without `..`, NUL, CR, or LF.
+pub fn parse_and_validate_trunk_attach_endpoint(
+    raw: &str,
+) -> Result<ParsedTrunkAttachEndpoint, FabricTrunkError> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("tcp://") {
+        let addr: SocketAddr = rest.parse().map_err(|_| FabricTrunkError::SecurityViolation {
+            reason: format!("malformed trunk TCP attach_endpoint `{raw}`"),
+        })?;
+        if !is_strict_loopback_socket_addr(addr) {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!("refusing non-loopback trunk attach_endpoint `{raw}`"),
+            });
+        }
+        return Ok(ParsedTrunkAttachEndpoint::LoopbackTcp(addr));
+    }
+    #[cfg(unix)]
+    if let Some(path) = trimmed.strip_prefix("unix://") {
+        if !path.starts_with('/')
+            || path.len() < 2
+            || path.len() > MAX_UNIX_ATTACH_PATH_LEN
+            || path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+            || path.split('/').any(|seg| seg == "..")
+        {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!("refusing unsafe trunk unix attach_endpoint `{raw}`"),
+            });
+        }
+        return Ok(ParsedTrunkAttachEndpoint::UnixSocket(PathBuf::from(path)));
+    }
+    Err(FabricTrunkError::SecurityViolation {
+        reason: format!("unsupported trunk attach_endpoint scheme `{raw}`"),
+    })
+}
+
+/// Connects to `fabricd`'s authenticated loopback TCP trunk data adapter and completes the
+/// one-time mutual HMAC-SHA256 challenge handshake matching
+/// `HarborFabric/crates/fabric-trunk/src/service.rs` (§3.9).
+pub async fn attach_loopback_trunk_stream(
+    addr: SocketAddr,
+    flow_id: &str,
+    attach_ticket: &str,
+    timeout: Duration,
+) -> Result<TcpStream, FabricTrunkError> {
+    if !is_strict_loopback_socket_addr(addr) {
+        return Err(FabricTrunkError::SecurityViolation {
+            reason: format!("refusing non-loopback trunk data adapter `{addr}`"),
+        });
+    }
+    if !is_valid_hex_128(flow_id) {
+        return Err(FabricTrunkError::SecurityViolation {
+            reason: format!("loopback trunk attach requires 32-char hex flow_id, got `{flow_id}`"),
+        });
+    }
+    if attach_ticket.trim().is_empty() {
+        return Err(FabricTrunkError::SecurityViolation {
+            reason: "loopback trunk attach requires non-empty attach_ticket".into(),
+        });
+    }
+
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+    let conn_rem = remaining_until(deadline).unwrap_or(Duration::from_millis(50));
+    let mut stream = tokio::time::timeout(conn_rem, TcpStream::connect(addr))
+        .await
+        .map_err(|_| FabricTrunkError::AuthorizedFallback {
+            code: Some(TrunkErrorCode::TrunkUnavailable),
+            reason: format!("loopback trunk data adapter `{addr}` connect timed out"),
+        })?
+        .map_err(|e| FabricTrunkError::AuthorizedFallback {
+            code: Some(TrunkErrorCode::TrunkUnavailable),
+            reason: format!("loopback trunk data adapter `{addr}` connect failed: {e}"),
+        })?;
+    tune_tcp_stream(&stream);
+
+    let hs_rem = remaining_until(deadline).unwrap_or(Duration::from_millis(50));
+    tokio::time::timeout(hs_rem, async {
+        let mut server_nonce = [0u8; 32];
+        stream
+            .read_exact(&mut server_nonce)
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("loopback trunk attach failed reading server_nonce: {e}"),
+            })?;
+
+        let mut client_nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut client_nonce);
+
+        let key = derive_loopback_hmac_key(attach_ticket);
+        let client_mac = compute_loopback_challenge_mac(
+            &key,
+            LOOPBACK_CLIENT_DOMAIN,
+            flow_id,
+            &server_nonce,
+            &client_nonce,
+        );
+
+        let mut req = [0u8; 96];
+        req[0..32].copy_from_slice(flow_id.as_bytes());
+        req[32..64].copy_from_slice(&client_nonce);
+        req[64..96].copy_from_slice(&client_mac);
+        stream
+            .write_all(&req)
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("loopback trunk attach failed writing client challenge: {e}"),
+            })?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("loopback trunk attach failed flushing client challenge: {e}"),
+            })?;
+
+        let mut server_mac = [0u8; 32];
+        stream
+            .read_exact(&mut server_mac)
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("loopback trunk attach failed reading server_mac: {e}"),
+            })?;
+
+        let expected_server_mac = compute_loopback_challenge_mac(
+            &key,
+            LOOPBACK_SERVER_DOMAIN,
+            flow_id,
+            &server_nonce,
+            &client_nonce,
+        );
+        if !ct_eq_32(&server_mac, &expected_server_mac) {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: "loopback trunk attach server HMAC-SHA256 verification failed".into(),
+            });
+        }
+        Ok::<(), FabricTrunkError>(())
+    })
+    .await
+    .map_err(|_| FabricTrunkError::SecurityViolation {
+        reason: "loopback trunk mutual HMAC-SHA256 handshake timed out".into(),
+    })??;
+
+    Ok(stream)
+}
+
+/// Connects to `fabricd`'s local Unix Domain Socket data adapter (`trunk-data.sock`) and claims
+/// a single-use 64-hex `attach_ticket` via `HFT1-ATTACH <ticket>\n` -> `OK\n` (§3.9).
+#[cfg(unix)]
+pub async fn attach_uds_trunk_stream(
+    socket_path: &Path,
+    attach_ticket: &str,
+    timeout: Duration,
+) -> Result<UnixStream, FabricTrunkError> {
+    if !is_valid_hex_256(attach_ticket) {
+        return Err(FabricTrunkError::SecurityViolation {
+            reason: "UDS trunk attach requires 64-char hex attach_ticket".into(),
+        });
+    }
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+    let conn_rem = remaining_until(deadline).unwrap_or(Duration::from_millis(50));
+    let mut stream = tokio::time::timeout(conn_rem, UnixStream::connect(socket_path))
+        .await
+        .map_err(|_| FabricTrunkError::AuthorizedFallback {
+            code: Some(TrunkErrorCode::TrunkUnavailable),
+            reason: format!("UDS trunk data adapter `{}` connect timed out", socket_path.display()),
+        })?
+        .map_err(|e| FabricTrunkError::AuthorizedFallback {
+            code: Some(TrunkErrorCode::TrunkUnavailable),
+            reason: format!("UDS trunk data adapter `{}` connect failed: {e}", socket_path.display()),
+        })?;
+
+    let hs_rem = remaining_until(deadline).unwrap_or(Duration::from_millis(50));
+    tokio::time::timeout(hs_rem, async {
+        let line = format!("{UDS_ATTACH_PREFIX}{attach_ticket}\n");
+        stream
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("UDS trunk attach write failed: {e}"),
+            })?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("UDS trunk attach flush failed: {e}"),
+            })?;
+        let mut ack = [0u8; 3];
+        stream
+            .read_exact(&mut ack)
+            .await
+            .map_err(|e| FabricTrunkError::SecurityViolation {
+                reason: format!("UDS trunk attach ack read failed: {e}"),
+            })?;
+        if ack != UDS_ATTACH_OK {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: "UDS trunk attach rejected by fabricd".into(),
+            });
+        }
+        Ok::<(), FabricTrunkError>(())
+    })
+    .await
+    .map_err(|_| FabricTrunkError::SecurityViolation {
+        reason: "UDS trunk attach handshake timed out".into(),
+    })??;
+
+    Ok(stream)
+}
+
+/// Classifies a `FabricClientError` from `/v1/trunk/*` endpoints into §3.9 / §5.2 hard-deny vs
+/// authorized-fallback categories.
+pub fn classify_trunk_client_error(err: FabricClientError) -> FabricTrunkError {
+    match err {
+        FabricClientError::Api {
+            status,
+            code,
+            message,
+        } => {
+            if let Some(tc) = TrunkErrorCode::from_api_code(&code) {
+                if tc.is_hard_deny() {
+                    return FabricTrunkError::HardDeny {
+                        code: tc,
+                        reason: message,
+                        recommended_chain: Vec::new(),
+                    };
+                }
+                if tc.allows_authorized_fallback() {
+                    return FabricTrunkError::AuthorizedFallback {
+                        code: Some(tc),
+                        reason: message,
+                    };
+                }
+                if tc == TrunkErrorCode::StaleGeneration {
+                    return FabricTrunkError::StaleGeneration { reason: message };
+                }
+                if tc == TrunkErrorCode::DeliveryUncertain {
+                    return FabricTrunkError::HardDeny {
+                        code: tc,
+                        reason: message,
+                        recommended_chain: Vec::new(),
+                    };
+                }
+                return FabricTrunkError::AuthorizedFallback {
+                    code: Some(tc),
+                    reason: message,
+                };
+            }
+            if is_carrier_policy_rejected(status, &code) {
+                return FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::CarrierPolicyRejected,
+                    reason: message,
+                    recommended_chain: Vec::new(),
+                };
+            }
+            if status == 401 || status == 403 {
+                return FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::AuthorizationRevoked,
+                    reason: message,
+                    recommended_chain: Vec::new(),
+                };
+            }
+            if status == 429 || code.contains("quota") || code.contains("exhausted") {
+                return FabricTrunkError::HardDeny {
+                    code: TrunkErrorCode::QuotaExhausted,
+                    reason: message,
+                    recommended_chain: Vec::new(),
+                };
+            }
+            FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: format!("HTTP {status} ({code}): {message}"),
+            }
+        }
+        FabricClientError::InvalidTrunkRequest(reason) => {
+            FabricTrunkError::SecurityViolation { reason }
+        }
+        FabricClientError::InvalidResourceId(id) => FabricTrunkError::SecurityViolation {
+            reason: format!("invalid resource identifier `{id}`"),
+        },
+        other => FabricTrunkError::AuthorizedFallback {
+            code: Some(TrunkErrorCode::TrunkUnavailable),
+            reason: other.to_string(),
+        },
+    }
+}
+
+async fn cancel_trunk_flow_once(
+    client: &FabricClient,
+    flow_id: &str,
+    timeout: Duration,
+    reason: &'static str,
+) -> bool {
+    match tokio::time::timeout(timeout, client.cancel_trunk_flow(flow_id)).await {
+        Ok(Ok(_)) => {
+            debug!(flow_id, reason, "cancelled HarborFabric trunk flow");
+            true
+        }
+        Ok(Err(FabricClientError::Api { status, code, .. }))
+            if status == 404 || code == "flow_not_found" || code == "business_not_found" =>
+        {
+            debug!(
+                flow_id,
+                status,
+                code,
+                reason,
+                "HarborFabric trunk flow already absent during cancel"
+            );
+            true
+        }
+        Ok(Err(e)) => {
+            warn!(
+                flow_id,
+                reason,
+                error = %e,
+                "failed to cancel HarborFabric trunk flow"
+            );
+            false
+        }
+        Err(_) => {
+            warn!(flow_id, reason, "timed out cancelling HarborFabric trunk flow");
+            false
+        }
+    }
+}
+
 fn is_cached_route_marked_unhealthy(
     cached: &CachedRoute,
     operator_override: bool,
@@ -3835,6 +6460,136 @@ pub fn tune_tcp_stream(stream: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
+/// Attempts to connect to a pre-validated target via `FabricBridge` respecting an explicit
+/// [`FabricTransportIntent`] (`CODEX_SOTA_SPEC.md` §5.2), returning a safe [`DialedStream`] that
+/// supports BOTH HarborFabric's default UDS (`unix://`) and loopback TCP (`tcp://127.0.0.1:<port>`)
+/// trunk adapters as well as legacy L4 TCP routes and authorized direct fallback:
+///
+/// - When `intent` is `TrunkAuthenticatedTls` or `TrunkOpaque` AND `fabric` has `trunk_enabled`,
+///   dials `POST /v1/trunk/dial` and completes the local UDS or loopback HMAC-SHA256 attachment:
+///   - `carrier_policy_rejected`, `authorization_revoked`, `replay_rejected`, `quota_exhausted`,
+///     and security violations are **HARD DENIED** (`io::ErrorKind::PermissionDenied`) — NEVER
+///     bypassed to direct dial!
+///   - Repeated `stale_generation` returns an explicit [`FabricDialError::TrunkStaleGeneration`]
+///     error (NEVER silently falls back to direct dial!).
+///   - `trunk_unavailable`, `unsupported_capability`, and `service_unavailable` fall back ONLY
+///     to the independently authorized `ExistingRoute` / authorized direct path.
+/// - When `intent` is `ExistingRoute` (or trunk is disabled), preserves the exact legacy route
+///   caching, generation failover, and Zero-SPOF direct fallback behavior.
+///
+/// SECURITY INVARIANT: Callers MUST complete all SSRF checks, DNS validation, and cryptographic
+/// route/peer authorization BEFORE calling this helper.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_stream_with_intent_tracked(
+    fabric: Option<&FabricBridge>,
+    route_id: &str,
+    target_node_id: &str,
+    direct_addr: &str,
+    direction: LinkDirection,
+    scope: NetworkScope,
+    intent: &FabricTransportIntent,
+    authorization_ref: Option<&str>,
+    dial_timeout: Duration,
+) -> std::io::Result<DialedStream> {
+    let now = Instant::now();
+    let total_deadline = now + dial_timeout;
+
+    let mut trunk_intent_active = false;
+    if let Some(fb) = fabric
+        && let (Some(mode), Some((peer_node_id, service_tag))) =
+            (intent.protection_mode(), intent.peer_and_service())
+        && fb.trunk_enabled()
+    {
+        trunk_intent_active = true;
+        let trunk_budget = (dial_timeout / 2)
+            .max(Duration::from_millis(100))
+            .min(dial_timeout);
+        let trunk_deadline = now + trunk_budget;
+        match fb
+            .dial_trunk(
+                peer_node_id,
+                service_tag,
+                mode,
+                authorization_ref,
+                trunk_deadline,
+            )
+            .await
+        {
+            Ok(dialed) => return Ok(dialed),
+            Err(FabricTrunkError::HardDeny {
+                code,
+                reason,
+                recommended_chain,
+            }) => {
+                warn!(
+                    peer_node_id,
+                    service_tag,
+                    ?mode,
+                    code = code.as_str(),
+                    reason = %reason,
+                    "HarborFabric trunk hard-denied flow; refusing fallback/direct bypass"
+                );
+                return Err(FabricDialError::TrunkHardDenied {
+                    code,
+                    reason,
+                    recommended_chain,
+                }
+                .into());
+            }
+            Err(FabricTrunkError::SecurityViolation { reason }) => {
+                warn!(
+                    peer_node_id,
+                    service_tag,
+                    ?mode,
+                    reason = %reason,
+                    "HarborFabric trunk security violation during attach; refusing fallback/direct bypass"
+                );
+                return Err(FabricDialError::TrunkSecurityViolation { reason }.into());
+            }
+            Err(FabricTrunkError::StaleGeneration { reason }) => {
+                warn!(
+                    peer_node_id,
+                    service_tag,
+                    ?mode,
+                    reason = %reason,
+                    "HarborFabric trunk dial failed with repeated stale_generation; returning explicit error without silent fallback"
+                );
+                return Err(FabricDialError::TrunkStaleGeneration { reason }.into());
+            }
+            Err(FabricTrunkError::AuthorizedFallback { code, reason }) => {
+                warn!(
+                    peer_node_id,
+                    service_tag,
+                    ?mode,
+                    ?code,
+                    reason = %reason,
+                    "HarborFabric trunk unavailable; falling back to independently authorized ExistingRoute/direct path"
+                );
+            }
+        }
+    }
+
+    let Some(remaining) = remaining_until(total_deadline) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("connect timeout to {direct_addr}"),
+        ));
+    };
+
+    dial_tcp_with_fallback_tracked_inner(
+        fabric,
+        route_id,
+        target_node_id,
+        direct_addr,
+        direction,
+        scope,
+        remaining,
+        trunk_intent_active,
+    )
+    .await
+    .map(DialedStream::from)
+}
+
 /// Attempts to connect to a pre-validated TCP target via `FabricBridge`, transparently falling
 /// back to a direct `TcpStream::connect(direct_addr)` if `fabricd` is absent, unavailable,
 /// reports `hard_exhausted`, returns HTTP `404` for unsupported endpoints, or fails to accept on
@@ -3861,6 +6616,30 @@ pub async fn dial_tcp_with_fallback_tracked(
     direction: LinkDirection,
     scope: NetworkScope,
     dial_timeout: Duration,
+) -> std::io::Result<DialedTcp> {
+    dial_tcp_with_fallback_tracked_inner(
+        fabric,
+        route_id,
+        target_node_id,
+        direct_addr,
+        direction,
+        scope,
+        dial_timeout,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_tcp_with_fallback_tracked_inner(
+    fabric: Option<&FabricBridge>,
+    route_id: &str,
+    target_node_id: &str,
+    direct_addr: &str,
+    direction: LinkDirection,
+    scope: NetworkScope,
+    dial_timeout: Duration,
+    deny_direct_on_auth_or_quota: bool,
 ) -> std::io::Result<DialedTcp> {
     let now = Instant::now();
     let total_deadline = now + dial_timeout;
@@ -3943,12 +6722,36 @@ pub async fn dial_tcp_with_fallback_tracked(
                 }
             }
             Ok(None) => {
-                // Zero-SPOF transport/availability/quota/health fallback -> proceed to direct dial.
+                // Zero-SPOF transport/availability fallback -> proceed to direct dial unless a
+                // trunk-intent fallback encountered explicit auth or hard-quota denial below.
             }
             Err(policy_err) => {
                 // Explicit carrier policy rejection -> NEVER direct-dial the forbidden IP!
                 return Err(policy_err.into());
             }
+        }
+    }
+
+    if deny_direct_on_auth_or_quota
+        && let Some(fb) = fabric
+    {
+        if fb.is_auth_rejected() {
+            let reason = fb.auth_rejected_reason().await;
+            return Err(FabricDialError::TrunkHardDenied {
+                code: TrunkErrorCode::AuthorizationRevoked,
+                reason,
+                recommended_chain: Vec::new(),
+            }
+            .into());
+        }
+        if fb.is_hard_exhausted().await {
+            return Err(FabricDialError::TrunkHardDenied {
+                code: TrunkErrorCode::QuotaExhausted,
+                reason: "HarborFabric VPS carrier quota hard-exhausted; trunk fallback direct bypass denied"
+                    .into(),
+                recommended_chain: Vec::new(),
+            }
+            .into());
         }
     }
 
@@ -4007,9 +6810,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use fabric_proto::{
-        ApiErrorResponse, CarrierBillingMode, CarrierTier, FibPath, HeartbeatResponse, HttpRequest,
-        HttpResponse, NeighborHealthState, NodeQuotaStatusResponse, RegisterBusinessResponse,
-        RoutingHealthResponse, UnregisterRouteResponse, read_http_request, write_http_response,
+        ApiErrorResponse, CarrierBillingMode, CarrierTier, DeleteResourceResponse, FibPath,
+        HeartbeatResponse, HttpRequest, HttpResponse, NeighborHealthState, NodeQuotaStatusResponse,
+        RegisterBusinessResponse, RoutingHealthResponse, TrunkCapability, TrunkPlannedPath,
+        UnregisterRouteResponse, read_http_request, write_http_response,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -4017,6 +6821,11 @@ mod tests {
     use tokio::net::UnixListener;
 
     use crate::ssrf::CompatSsrfGuard;
+
+    struct MockPendingAcceptFlow {
+        service_tag: String,
+        response: AcceptTrunkResponse,
+    }
 
     #[derive(Default)]
     struct MockFabricState {
@@ -4038,6 +6847,7 @@ mod tests {
         route_delay_prefix: Option<(String, Duration)>,
         unregister_delay: Duration,
         unregister_error: Option<(u16, String, String)>,
+        register_business_error: Option<(u16, String, String)>,
         heartbeat_error: Option<(u16, String, String)>,
         businesses: HashMap<String, (RegisterBusinessRequest, String)>,
         routes: HashMap<String, (SocketAddr, watch::Sender<bool>)>,
@@ -4052,6 +6862,36 @@ mod tests {
         last_resolve_req: Option<ResolveRouteRequest>,
         last_route_req: Option<RegisterRouteRequest>,
         last_route_raw_json: Option<serde_json::Value>,
+        // §5 Trunk mock control + data plane state
+        trunk_capabilities: Option<TrunkCapabilityResponse>,
+        trunk_services: HashMap<String, (String, RegisterTrunkServiceRequest)>,
+        trunk_service_seq: usize,
+        trunk_service_register_calls: usize,
+        trunk_service_heartbeats: usize,
+        trunk_service_heartbeat_error: Option<(u16, String, String)>,
+        trunk_plan_calls: usize,
+        trunk_plan_error: Option<(u16, String, String)>,
+        trunk_plan_override: Option<PlanTrunkResponse>,
+        trunk_plan_stale_once: bool,
+        trunk_dial_calls: usize,
+        trunk_dial_requests: Vec<DialTrunkRequest>,
+        trunk_dial_error: Option<(u16, String, String)>,
+        trunk_dial_stale_once: bool,
+        trunk_flow_seq: usize,
+        trunk_route_generation: u64,
+        trunk_cancel_delay: Duration,
+        trunk_cancel_error: Option<(u16, String, String)>,
+        trunk_cancelled_flows: Vec<String>,
+        trunk_active_flows: HashMap<String, watch::Sender<bool>>,
+        trunk_channel_binding_hex: Option<String>,
+        trunk_accept_channel_binding_hex: Option<String>,
+        trunk_override_attach_endpoint: Option<String>,
+        trunk_override_dial_mode: Option<TrunkProtectionMode>,
+        trunk_tamper_server_mac: bool,
+        trunk_use_uds_attach_dir: Option<PathBuf>,
+        trunk_upstream_targets: HashMap<String, SocketAddr>,
+        trunk_pending_accepts: Vec<MockPendingAcceptFlow>,
+        trunk_accept_notify: Arc<Notify>,
     }
 
     struct MockFabricServer {
@@ -4067,6 +6907,17 @@ mod tests {
         async fn start_unix(expected_token: Option<&str>, ttl_secs: u64) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let sock_path = dir.path().join("fabricd.sock");
+            let mut srv = Self::start_unix_at_path(sock_path, expected_token, ttl_secs).await;
+            srv._tempdir = Some(dir);
+            srv
+        }
+
+        #[cfg(unix)]
+        async fn start_unix_at_path(
+            sock_path: PathBuf,
+            expected_token: Option<&str>,
+            ttl_secs: u64,
+        ) -> Self {
             let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
             let state = Arc::new(Mutex::new(MockFabricState {
                 expected_token: expected_token.map(ToOwned::to_owned),
@@ -4097,7 +6948,7 @@ mod tests {
                 state,
                 shutdown_tx,
                 task,
-                _tempdir: Some(dir),
+                _tempdir: None,
             }
         }
 
@@ -4222,6 +7073,9 @@ mod tests {
                     Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
                 };
                 let mut st = state.lock().await;
+                if let Some((status, ref code, ref msg)) = st.register_business_error {
+                    return err_resp(status, code, msg);
+                }
                 if let Some(ref expected) = st.expected_token
                     && (auth.as_deref() != Some(expected.as_str())
                         || body.auth_token != *expected)
@@ -4455,8 +7309,549 @@ mod tests {
                     err_resp(404, "route_not_found", "not found")
                 }
             }
+            ("GET", "/v1/trunk/capabilities") => {
+                let st = state.lock().await;
+                if let Some(ref expected) = st.expected_token
+                    && auth.as_deref() != Some(expected.as_str())
+                {
+                    return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                if let Some(ref caps) = st.trunk_capabilities {
+                    json_resp(200, caps)
+                } else {
+                    json_resp(
+                        200,
+                        &TrunkCapabilityResponse {
+                            trunk_enabled: true,
+                            allow_transit: true,
+                            allow_passthrough: true,
+                            enable_ktls: false,
+                            enable_metered_ktls: false,
+                            trunk_port: 9444,
+                            data_attach_endpoint: "tcp://127.0.0.1:9445".into(),
+                            max_lanes: 4,
+                            max_hops: 4,
+                            snapshot_generation: 1,
+                            snapshot_complete: true,
+                            local: TrunkCapability {
+                                node_id: "mock-fabric".into(),
+                                kernel_release: "6.8.0".into(),
+                                cpu_model: "mock-cpu".into(),
+                                aes: true,
+                                vaes: false,
+                                avx512f: false,
+                                sha_ni: true,
+                                tx_checksum: true,
+                                ktls_aes_tx_rx: false,
+                                ktls_chacha_tx_rx: false,
+                                ktls_rekey: false,
+                                metered_ktls_qualified: false,
+                                capability_generation: 1,
+                            },
+                            supported_modes: vec![
+                                TrunkProtectionMode::E2eTls13,
+                                TrunkProtectionMode::PassthroughSplice,
+                            ],
+                            supported_ciphers: vec![
+                                TrunkCipherDto::Aes128Gcm,
+                                TrunkCipherDto::ChaCha20Poly1305,
+                            ],
+                        },
+                    )
+                }
+            }
+            ("POST", "/v1/trunk/services/register") => {
+                let body: RegisterTrunkServiceRequest = match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
+                if let Err(e) = body.validate() {
+                    return err_resp(400, "invalid_request", &e);
+                }
+                let mut st = state.lock().await;
+                if let Some(ref expected) = st.expected_token
+                    && auth.as_deref() != Some(expected.as_str())
+                {
+                    return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                st.trunk_service_register_calls += 1;
+                st.trunk_service_seq += 1;
+                let seq = st.trunk_service_seq;
+                let service_id = format!("svc-{}-{seq}", body.service_tag.replace('.', "-"));
+                let tag = body.service_tag.clone();
+                let one_shot = body.one_shot;
+                let ttl_secs = body.ttl_secs;
+                st.trunk_services.insert(tag.clone(), (service_id.clone(), body));
+                json_resp(
+                    200,
+                    &RegisterTrunkServiceResponse {
+                        service_id,
+                        service_tag: tag,
+                        service_mapping_generation: seq as u64,
+                        one_shot,
+                        ttl_secs,
+                        expires_at_ms: 1_900_000_000_000,
+                    },
+                )
+            }
+            ("POST", "/v1/trunk/services/heartbeat") => {
+                let body: TrunkServiceHeartbeatRequest = match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
+                let mut st = state.lock().await;
+                st.trunk_service_heartbeats += 1;
+                if let Some((status, ref code, ref msg)) = st.trunk_service_heartbeat_error {
+                    return err_resp(status, code, msg);
+                }
+                json_resp(
+                    200,
+                    &TrunkServiceHeartbeatResponse {
+                        service_id: body.service_id,
+                        service_tag: body.service_tag,
+                        service_mapping_generation: body.service_mapping_generation.max(1),
+                        ttl_secs: 60,
+                        expires_at_ms: 1_900_000_000_000,
+                        active_flows: st.trunk_active_flows.len() as u32,
+                    },
+                )
+            }
+            ("POST", "/v1/trunk/plan") => {
+                let body: PlanTrunkRequest = match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
+                let mut st = state.lock().await;
+                if let Some(ref expected) = st.expected_token
+                    && auth.as_deref() != Some(expected.as_str())
+                {
+                    return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                st.trunk_plan_calls += 1;
+                if st.trunk_plan_stale_once {
+                    st.trunk_plan_stale_once = false;
+                    st.trunk_route_generation = st.trunk_route_generation.max(1) + 1;
+                    return json_resp(
+                        200,
+                        &PlanTrunkResponse {
+                            eligible: false,
+                            dst_node_id: body.dst_node_id,
+                            service_tag: body.service_tag,
+                            mode: body.mode,
+                            selected: None,
+                            alternates: Vec::new(),
+                            error_code: Some(TrunkErrorCode::StaleGeneration),
+                            reason: "plan generation superseded".into(),
+                        },
+                    );
+                }
+                if let Some((status, ref code, ref msg)) = st.trunk_plan_error {
+                    return err_resp(status, code, msg);
+                }
+                if let Some(ref custom) = st.trunk_plan_override {
+                    return json_resp(200, custom);
+                }
+                let route_gen = st.trunk_route_generation.max(1);
+                json_resp(
+                    200,
+                    &PlanTrunkResponse {
+                        eligible: true,
+                        dst_node_id: body.dst_node_id.clone(),
+                        service_tag: body.service_tag.clone(),
+                        mode: body.mode,
+                        selected: Some(TrunkPlannedPath {
+                            manifest_id: format!("man-{route_gen}"),
+                            manifest_hash_hex: format!("{:064x}", route_gen),
+                            effective_chain: vec!["mock-local".into(), body.dst_node_id],
+                            hop_count: 1,
+                            recommended_cipher: TrunkCipherDto::Aes128Gcm,
+                            recommended_lanes: 1,
+                            max_lanes: 4,
+                            est_rtt_ms: 8.5,
+                            backup_only: false,
+                            route_generation: route_gen,
+                            graph_epoch: 1,
+                            expires_at_ms: 1_900_000_000_000,
+                        }),
+                        alternates: Vec::new(),
+                        error_code: None,
+                        reason: String::new(),
+                    },
+                )
+            }
+            ("POST", "/v1/trunk/dial") => {
+                let body: DialTrunkRequest = match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
+                if let Err(e) = body.validate() {
+                    return err_resp(400, "invalid_request", &e);
+                }
+                let mut st = state.lock().await;
+                if let Some(ref expected) = st.expected_token
+                    && auth.as_deref() != Some(expected.as_str())
+                {
+                    return err_resp(401, "invalid_auth_token", "token mismatch");
+                }
+                st.trunk_dial_calls += 1;
+                st.trunk_dial_requests.push(body.clone());
+                if st.trunk_dial_stale_once {
+                    st.trunk_dial_stale_once = false;
+                    st.trunk_route_generation = st.trunk_route_generation.max(1) + 1;
+                    return err_resp(409, "stale_generation", "manifest generation superseded");
+                }
+                if let Some((status, ref code, ref msg)) = st.trunk_dial_error {
+                    return err_resp(status, code, msg);
+                }
+
+                st.trunk_flow_seq += 1;
+                let seq = st.trunk_flow_seq;
+                let flow_id = format!("{seq:032x}");
+                let dial_ticket = format!("{:064x}", seq * 2 - 1);
+                let route_generation = st.trunk_route_generation.max(1);
+                let cb_hex = st
+                    .trunk_channel_binding_hex
+                    .clone()
+                    .unwrap_or_else(|| "ab".repeat(32));
+                let tamper_mac = st.trunk_tamper_server_mac;
+                let resp_mode = st.trunk_override_dial_mode.unwrap_or(body.mode);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                st.trunk_active_flows.insert(flow_id.clone(), cancel_tx);
+
+                let is_accept_pull = st
+                    .trunk_services
+                    .get(&body.service_tag)
+                    .is_some_and(|(_, reg)| matches!(reg.local_target, TrunkLocalTarget::AcceptPull));
+                let forward_target = st.trunk_upstream_targets.get(&body.service_tag).copied().or_else(|| {
+                    st.trunk_services.get(&body.service_tag).and_then(|(_, reg)| match reg.local_target {
+                        TrunkLocalTarget::LoopbackTcp { addr } => Some(addr),
+                        _ => None,
+                    })
+                });
+
+                let uds_dir = st.trunk_use_uds_attach_dir.clone();
+                let attach_endpoint = if let Some(ref overridden) = st.trunk_override_attach_endpoint {
+                    overridden.clone()
+                } else if let Some(dir) = uds_dir {
+                    #[cfg(unix)]
+                    {
+                        let dial_sock = dir.join(format!("dial-{seq}.sock"));
+                        let dial_ln = UnixListener::bind(&dial_sock).expect("bind mock dial UDS");
+                        if is_accept_pull {
+                            let accept_sock = dir.join(format!("accept-{seq}.sock"));
+                            let accept_ln =
+                                UnixListener::bind(&accept_sock).expect("bind mock accept UDS");
+                            let accept_ticket = format!("{:064x}", seq * 2);
+                            let accept_cb = st
+                                .trunk_accept_channel_binding_hex
+                                .clone()
+                                .unwrap_or_else(|| cb_hex.clone());
+                            let dt_bg = dial_ticket.clone();
+                            let at_bg = accept_ticket.clone();
+                            let mut rx_bg = cancel_rx.clone();
+                            tokio::spawn(async move {
+                                let dial_fut = mock_accept_uds_attach_stream(dial_ln, &dt_bg);
+                                let accept_fut = mock_accept_uds_attach_stream(accept_ln, &at_bg);
+                                if let (Ok(mut s_dial), Ok(mut s_accept)) =
+                                    tokio::join!(dial_fut, accept_fut)
+                                {
+                                    tokio::select! {
+                                        biased;
+                                        _ = rx_bg.changed() => {}
+                                        _ = tokio::io::copy_bidirectional(&mut s_dial, &mut s_accept) => {}
+                                    }
+                                }
+                            });
+                            st.trunk_pending_accepts.push(MockPendingAcceptFlow {
+                                service_tag: body.service_tag.clone(),
+                                response: AcceptTrunkResponse {
+                                    flow_id: flow_id.clone(),
+                                    bundle_id: body.bundle_id.clone(),
+                                    lane_index: body.lane_index,
+                                    lane_count: body.lane_count,
+                                    origin_node_id: "mock-local".into(),
+                                    service_tag: body.service_tag.clone(),
+                                    mode: resp_mode,
+                                    cipher: body.cipher,
+                                    channel_binding_hex: accept_cb,
+                                    attach_endpoint: format!("unix://{}", accept_sock.display()),
+                                    attach_ticket: accept_ticket,
+                                    attach_timeout_ms: 5_000,
+                                    route_generation,
+                                },
+                            });
+                            st.trunk_accept_notify.notify_waiters();
+                        } else {
+                            let dt_bg = dial_ticket.clone();
+                            let mut rx_bg = cancel_rx.clone();
+                            tokio::spawn(async move {
+                                if let Ok(mut s_dial) =
+                                    mock_accept_uds_attach_stream(dial_ln, &dt_bg).await
+                                    && let Some(target_addr) = forward_target
+                                    && let Ok(mut outbound) = TcpStream::connect(target_addr).await
+                                {
+                                    tokio::select! {
+                                        biased;
+                                        _ = rx_bg.changed() => {}
+                                        _ = tokio::io::copy_bidirectional(&mut s_dial, &mut outbound) => {}
+                                    }
+                                }
+                            });
+                        }
+                        format!("unix://{}", dial_sock.display())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = dir;
+                        unreachable!("UDS tests only run on unix")
+                    }
+                } else if is_accept_pull {
+                    let dial_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .await
+                        .expect("bind mock dial loopback adapter");
+                    let accept_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .await
+                        .expect("bind mock accept loopback adapter");
+                    let dial_addr = dial_ln.local_addr().unwrap();
+                    let accept_addr = accept_ln.local_addr().unwrap();
+                    let accept_ticket = format!("{:064x}", seq * 2);
+                    let accept_cb = st
+                        .trunk_accept_channel_binding_hex
+                        .clone()
+                        .unwrap_or_else(|| cb_hex.clone());
+                    let fid_bg = flow_id.clone();
+                    let dt_bg = dial_ticket.clone();
+                    let at_bg = accept_ticket.clone();
+                    let mut rx_bg = cancel_rx.clone();
+                    tokio::spawn(async move {
+                        let dial_fut = mock_accept_loopback_hmac_stream(
+                            dial_ln,
+                            &fid_bg,
+                            &dt_bg,
+                            tamper_mac,
+                        );
+                        let accept_fut = mock_accept_loopback_hmac_stream(
+                            accept_ln,
+                            &fid_bg,
+                            &at_bg,
+                            false,
+                        );
+                        if let (Ok(mut s_dial), Ok(mut s_accept)) = tokio::join!(dial_fut, accept_fut) {
+                            tokio::select! {
+                                biased;
+                                _ = rx_bg.changed() => {}
+                                _ = tokio::io::copy_bidirectional(&mut s_dial, &mut s_accept) => {}
+                            }
+                        }
+                    });
+                    st.trunk_pending_accepts.push(MockPendingAcceptFlow {
+                        service_tag: body.service_tag.clone(),
+                        response: AcceptTrunkResponse {
+                            flow_id: flow_id.clone(),
+                            bundle_id: body.bundle_id.clone(),
+                            lane_index: body.lane_index,
+                            lane_count: body.lane_count,
+                            origin_node_id: "mock-local".into(),
+                            service_tag: body.service_tag.clone(),
+                            mode: resp_mode,
+                            cipher: body.cipher,
+                            channel_binding_hex: accept_cb,
+                            attach_endpoint: format!("tcp://{accept_addr}"),
+                            attach_ticket: accept_ticket,
+                            attach_timeout_ms: 5_000,
+                            route_generation,
+                        },
+                    });
+                    st.trunk_accept_notify.notify_waiters();
+                    format!("tcp://{dial_addr}")
+                } else {
+                    let dial_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .await
+                        .expect("bind mock dial loopback adapter");
+                    let dial_addr = dial_ln.local_addr().unwrap();
+                    let fid_bg = flow_id.clone();
+                    let dt_bg = dial_ticket.clone();
+                    let mut rx_bg = cancel_rx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut s_dial) = mock_accept_loopback_hmac_stream(
+                            dial_ln,
+                            &fid_bg,
+                            &dt_bg,
+                            tamper_mac,
+                        )
+                        .await
+                            && let Some(target_addr) = forward_target
+                            && let Ok(mut outbound) = TcpStream::connect(target_addr).await
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = rx_bg.changed() => {}
+                                _ = tokio::io::copy_bidirectional(&mut s_dial, &mut outbound) => {}
+                            }
+                        }
+                    });
+                    format!("tcp://{dial_addr}")
+                };
+
+                json_resp(
+                    200,
+                    &DialTrunkResponse {
+                        flow_id,
+                        attach_endpoint,
+                        attach_ticket: dial_ticket,
+                        route_generation,
+                        effective_chain: vec!["mock-local".into(), body.dst_node_id],
+                        mode: resp_mode,
+                        cipher: body.cipher,
+                        channel_binding_hex: cb_hex,
+                        attach_timeout_ms: 5_000,
+                    },
+                )
+            }
+            ("POST", "/v1/trunk/accept") => {
+                let body: AcceptTrunkRequest = match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(400, "invalid_json", &e.to_string()),
+                };
+                let wait = Duration::from_millis(body.wait_timeout_ms.clamp(50, 5_000));
+                let deadline = Instant::now() + wait;
+                loop {
+                    let notify = {
+                        let mut st = state.lock().await;
+                        if let Some(pos) = st
+                            .trunk_pending_accepts
+                            .iter()
+                            .position(|p| p.service_tag == body.service_tag)
+                        {
+                            let pending = st.trunk_pending_accepts.remove(pos);
+                            return json_resp(200, &pending.response);
+                        }
+                        Arc::clone(&st.trunk_accept_notify)
+                    };
+                    let Some(rem) = remaining_until(deadline) else {
+                        return err_resp(408, "trunk_unavailable", "accept wait timed out");
+                    };
+                    let _ = tokio::time::timeout(rem, notify.notified()).await;
+                }
+            }
+            ("DELETE", path) if path.starts_with("/v1/trunk/flows/") => {
+                let flow_id = path["/v1/trunk/flows/".len()..].to_owned();
+                let delay = state.lock().await.trunk_cancel_delay;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut st = state.lock().await;
+                if let Some((status, ref code, ref msg)) = st.trunk_cancel_error {
+                    return err_resp(status, code, msg);
+                }
+                st.trunk_cancelled_flows.push(flow_id.clone());
+                let removed = if let Some(cancel) = st.trunk_active_flows.remove(&flow_id) {
+                    let _ = cancel.send(true);
+                    true
+                } else {
+                    false
+                };
+                if removed {
+                    json_resp(
+                        200,
+                        &DeleteResourceResponse {
+                            resource_id: flow_id,
+                            removed: true,
+                        },
+                    )
+                } else {
+                    err_resp(404, "flow_not_found", "flow not found")
+                }
+            }
             _ => err_resp(404, "not_found", "unknown route"),
         }
+    }
+
+    async fn mock_accept_loopback_hmac_stream(
+        listener: TcpListener,
+        expected_flow_id: &str,
+        attach_ticket: &str,
+        tamper_server_mac: bool,
+    ) -> Result<TcpStream, std::io::Error> {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "accept timeout"))??;
+        let mut server_nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut server_nonce);
+        stream.write_all(&server_nonce).await?;
+        stream.flush().await?;
+
+        let mut req = [0u8; 96];
+        stream.read_exact(&mut req).await?;
+        let flow_id = std::str::from_utf8(&req[0..32]).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 flow_id")
+        })?;
+        if flow_id != expected_flow_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "flow_id mismatch",
+            ));
+        }
+        let mut client_nonce = [0u8; 32];
+        client_nonce.copy_from_slice(&req[32..64]);
+        let mut client_mac = [0u8; 32];
+        client_mac.copy_from_slice(&req[64..96]);
+        let key = derive_loopback_hmac_key(attach_ticket);
+        let expected_client_mac = compute_loopback_challenge_mac(
+            &key,
+            LOOPBACK_CLIENT_DOMAIN,
+            flow_id,
+            &server_nonce,
+            &client_nonce,
+        );
+        if !ct_eq_32(&client_mac, &expected_client_mac) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "client mac mismatch",
+            ));
+        }
+        let mut server_mac = compute_loopback_challenge_mac(
+            &key,
+            LOOPBACK_SERVER_DOMAIN,
+            flow_id,
+            &server_nonce,
+            &client_nonce,
+        );
+        if tamper_server_mac {
+            server_mac[0] ^= 0x01;
+        }
+        stream.write_all(&server_mac).await?;
+        stream.flush().await?;
+        if tamper_server_mac {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected tampered server_mac",
+            ));
+        }
+        Ok(stream)
+    }
+
+    #[cfg(unix)]
+    async fn mock_accept_uds_attach_stream(
+        listener: UnixListener,
+        expected_ticket: &str,
+    ) -> Result<UnixStream, std::io::Error> {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "uds accept timeout"))??;
+        let expected = format!("{UDS_ATTACH_PREFIX}{expected_ticket}\n");
+        let mut buf = vec![0u8; expected.len()];
+        stream.read_exact(&mut buf).await?;
+        if buf != expected.as_bytes() {
+            let _ = stream.write_all(b"ERR").await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "uds ticket mismatch",
+            ));
+        }
+        stream.write_all(UDS_ATTACH_OK).await?;
+        stream.flush().await?;
+        Ok(stream)
     }
 
     async fn spawn_echo_server() -> (SocketAddr, Arc<AtomicUsize>, watch::Sender<bool>) {
@@ -6153,6 +9548,7 @@ mod tests {
                     &vec!["po0-hk".to_owned(), "datawave-hk".to_owned(), "legend-sg".to_owned()]
                 );
             }
+            other => panic!("expected CarrierPolicyRejected, got {other:?}"),
         }
         assert_eq!(
             hits.load(Ordering::Relaxed),
@@ -6584,6 +9980,7 @@ mod tests {
                     &vec!["po0-gz".to_owned(), "yuntu-hk".to_owned(), "po0-hk".to_owned()]
                 );
             }
+            other => panic!("expected CarrierPolicyRejected, got {other:?}"),
         }
 
         // 3. Per-route TTL recheck (even without `/v1/routing/health` generation bump):
@@ -9427,6 +12824,2615 @@ mod tests {
         bridge.shutdown().await;
         assert!(server.state.lock().await.routes.is_empty());
         server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    // ========================================================================
+    // CODEX_SOTA_SPEC §5: HarborFabric Trunk Integration Tests
+    // ========================================================================
+
+    #[test]
+    fn trunk_golden_json_wire_parity_and_config_env_overrides() {
+        // 1. Exact golden JSON wire parity against HarborFabric/crates/fabric-proto/src/trunk.rs
+        assert_eq!(
+            serde_json::to_string(&TrunkProtectionMode::E2eTls13).unwrap(),
+            "\"e2e_tls13\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TrunkProtectionMode::PassthroughSplice).unwrap(),
+            "\"passthrough_splice\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TrunkCipherDto::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TrunkCipherDto::Aes128Gcm).unwrap(),
+            "\"aes_128_gcm\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TrunkCipherDto::ChaCha20Poly1305).unwrap(),
+            "\"chacha20_poly1305\""
+        );
+        for (code, wire, hard_deny, fallback) in [
+            (TrunkErrorCode::CarrierPolicyRejected, "carrier_policy_rejected", true, false),
+            (TrunkErrorCode::AuthorizationRevoked, "authorization_revoked", true, false),
+            (TrunkErrorCode::ReplayRejected, "replay_rejected", true, false),
+            (TrunkErrorCode::QuotaExhausted, "quota_exhausted", true, false),
+            (TrunkErrorCode::TrunkUnavailable, "trunk_unavailable", false, true),
+            (TrunkErrorCode::UnsupportedCapability, "unsupported_capability", false, true),
+            (TrunkErrorCode::ServiceUnavailable, "service_unavailable", false, true),
+            (TrunkErrorCode::StaleGeneration, "stale_generation", false, false),
+            (TrunkErrorCode::DeliveryUncertain, "delivery_uncertain", false, false),
+        ] {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(TrunkErrorCode::from_api_code(wire), Some(code));
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
+            assert_eq!(code.is_hard_deny(), hard_deny);
+            assert_eq!(code.allows_authorized_fallback(), fallback);
+        }
+
+        let reg_req = RegisterTrunkServiceRequest {
+            business_id: "berth-edge-node-7".into(),
+            tenant_id: String::new(),
+            service_tag: "berth.h2c".into(),
+            local_target: TrunkLocalTarget::LoopbackTcp {
+                addr: SocketAddr::from(([127, 0, 0, 1], 19443)),
+            },
+            permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+            max_lanes: 1,
+            one_shot: false,
+            ttl_secs: 60,
+            authorization_ref: None,
+        };
+        let reg_val = serde_json::to_value(&reg_req).unwrap();
+        assert_eq!(reg_val["service_tag"], "berth.h2c");
+        assert_eq!(reg_val["local_target"]["kind"], "loopback_tcp");
+        assert_eq!(reg_val["local_target"]["addr"], "127.0.0.1:19443");
+        assert_eq!(reg_val["permitted_modes"], serde_json::json!(["e2e_tls13"]));
+        let reg_rt: RegisterTrunkServiceRequest = serde_json::from_value(reg_val).unwrap();
+        assert_eq!(reg_rt, reg_req);
+
+        let pull_val = serde_json::to_value(&TrunkLocalTarget::AcceptPull).unwrap();
+        assert_eq!(pull_val, serde_json::json!({ "kind": "accept_pull" }));
+
+        let dial_req = DialTrunkRequest {
+            business_id: "berth-edge-node-7".into(),
+            tenant_id: None,
+            dst_node_id: "hyonix-hk".into(),
+            service_tag: "berth.brt2".into(),
+            mode: TrunkProtectionMode::PassthroughSplice,
+            cipher: TrunkCipherDto::Aes128Gcm,
+            traffic_class: TrafficClass::Interactive,
+            bundle_id: "0123456789abcdef0123456789abcdef".into(),
+            lane_index: 0,
+            lane_count: 1,
+            authorization_ref: "secret-auth-ref-xyz".into(),
+            manifest_hash_hex: Some("aa".repeat(32)),
+            allow_backup_only: true,
+            bounded_transfer_bytes: None,
+        };
+        assert!(format!("{dial_req:?}").contains("[REDACTED]"));
+        assert!(!format!("{dial_req:?}").contains("secret-auth-ref-xyz"));
+        let dial_val = serde_json::to_value(&dial_req).unwrap();
+        assert_eq!(dial_val["mode"], "passthrough_splice");
+        assert_eq!(dial_val["cipher"], "aes_128_gcm");
+        assert_eq!(dial_val["traffic_class"], "interactive");
+        assert!(dial_val.get("bounded_transfer_bytes").is_none());
+        let dial_rt: DialTrunkRequest = serde_json::from_value(dial_val).unwrap();
+        assert_eq!(dial_rt, dial_req);
+
+        let dial_resp = DialTrunkResponse {
+            flow_id: "0123456789abcdef0123456789abcdef".into(),
+            attach_endpoint: "tcp://127.0.0.1:9445".into(),
+            attach_ticket: "super-secret-ticket-hex".into(),
+            route_generation: 7,
+            effective_chain: vec!["po0-gz".into(), "hyonix-hk".into()],
+            mode: TrunkProtectionMode::E2eTls13,
+            cipher: TrunkCipherDto::Aes128Gcm,
+            channel_binding_hex: "ab".repeat(32),
+            attach_timeout_ms: 5000,
+        };
+        assert!(format!("{dial_resp:?}").contains("[REDACTED]"));
+        assert!(!format!("{dial_resp:?}").contains("super-secret-ticket-hex"));
+        let dial_resp_rt: DialTrunkResponse =
+            serde_json::from_slice(&serde_json::to_vec(&dial_resp).unwrap()).unwrap();
+        assert_eq!(dial_resp_rt, dial_resp);
+
+        let accept_resp = AcceptTrunkResponse {
+            flow_id: "0123456789abcdef0123456789abcdef".into(),
+            bundle_id: "fedcba9876543210fedcba9876543210".into(),
+            lane_index: 0,
+            lane_count: 1,
+            origin_node_id: "po0-gz".into(),
+            service_tag: "berth.brt2".into(),
+            mode: TrunkProtectionMode::PassthroughSplice,
+            cipher: TrunkCipherDto::ChaCha20Poly1305,
+            channel_binding_hex: "cd".repeat(32),
+            attach_endpoint: "tcp://127.0.0.1:9446".into(),
+            attach_ticket: "accept-secret-ticket".into(),
+            attach_timeout_ms: 5000,
+            route_generation: 7,
+        };
+        assert!(format!("{accept_resp:?}").contains("[REDACTED]"));
+        assert!(!format!("{accept_resp:?}").contains("accept-secret-ticket"));
+        let accept_resp_rt: AcceptTrunkResponse =
+            serde_json::from_slice(&serde_json::to_vec(&accept_resp).unwrap()).unwrap();
+        assert_eq!(accept_resp_rt, accept_resp);
+
+        // 2. Opt-in config defaults, env parsing, and strict loopback validation
+        let mut cfg = FabricIntegrationConfig::default();
+        cfg.normalize();
+        assert!(!cfg.trunk_enabled, "trunk must be opt-in (default false)");
+        assert_eq!(cfg.trunk_h2c_service_tag, DEFAULT_TRUNK_H2C_SERVICE_TAG);
+        assert_eq!(cfg.trunk_brt2_service_tag, DEFAULT_TRUNK_BRT2_SERVICE_TAG);
+        assert_eq!(cfg.trunk_mgmt_service_tag, DEFAULT_TRUNK_MGMT_SERVICE_TAG);
+        assert!(!cfg.trunk_require_channel_binding);
+
+        cfg.apply_trunk_env_values(
+            Some("1"),
+            Some("berth.h2c.v2"),
+            Some("berth.brt2.v2"),
+            Some("berth.bhe1.v2"),
+            Some("15=landing-hk,hyonix-hk=hyonix-hk,10.0.0.2:19443=po0-hk"),
+            Some("hub-hk"),
+            Some("central-hk"),
+            Some("8.8.8.8:9445"), // non-loopback MUST be rejected!
+            Some("true"),
+            Some("op-auth-ref"),
+        );
+        cfg.normalize();
+        assert!(cfg.trunk_enabled);
+        assert_eq!(cfg.trunk_h2c_service_tag, "berth.h2c.v2");
+        assert_eq!(cfg.trunk_brt2_service_tag, "berth.brt2.v2");
+        assert_eq!(cfg.trunk_mgmt_service_tag, "berth.bhe1.v2");
+        assert_eq!(cfg.trunk_peer_map.get("15").map(String::as_str), Some("landing-hk"));
+        assert_eq!(cfg.trunk_hub_peer_node_id.as_deref(), Some("hub-hk"));
+        assert_eq!(cfg.trunk_mgmt_peer_node_id.as_deref(), Some("central-hk"));
+        assert_eq!(
+            cfg.trunk_loopback_attach_addr, None,
+            "non-loopback trunk_loopback_attach_addr must be rejected"
+        );
+        assert!(cfg.trunk_require_channel_binding);
+        assert_eq!(cfg.trunk_authorization_ref, "op-auth-ref");
+
+        cfg.apply_trunk_env_values(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("127.0.0.1:9445"),
+            None,
+            None,
+        );
+        assert_eq!(
+            cfg.trunk_loopback_attach_addr,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9445)))
+        );
+
+        // 3. Cache/route identity MUST separate protection modes, peers, and service tags
+        let r_legacy = make_intent_route_id(
+            "berth-hop-7",
+            "landing-hk",
+            "10.0.0.2:19443",
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::ExistingRoute,
+        );
+        let r_tls = make_intent_route_id(
+            "berth-hop-7",
+            "landing-hk",
+            "10.0.0.2:19443",
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+        );
+        let r_opaque = make_intent_route_id(
+            "berth-hop-7",
+            "landing-hk",
+            "10.0.0.2:19443",
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkOpaque {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+        );
+        let r_other_svc = make_intent_route_id(
+            "berth-hop-7",
+            "landing-hk",
+            "10.0.0.2:19443",
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.bhe1".into(),
+            },
+        );
+        let unique: HashSet<&str> = [
+            r_legacy.as_str(),
+            r_tls.as_str(),
+            r_opaque.as_str(),
+            r_other_svc.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(unique.len(), 4);
+        for id in unique {
+            assert!(is_valid_route_id(id), "invalid route id `{id}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn trunk_loopback_hmac_mutual_challenge_tampered_mac_non_loopback_reject_and_uds_attach() {
+        // 1. RFC 4231 Test Case 1 & 2 golden vectors for pure safe Rust `hmac_sha256`
+        assert_eq!(
+            hex::encode(hmac_sha256(&[0x0b; 20], &[b"Hi There"])),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex::encode(hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"])),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let a = [0x42u8; 32];
+        let mut b = a;
+        assert!(ct_eq_32(&a, &b));
+        b[31] ^= 0x01;
+        assert!(!ct_eq_32(&a, &b));
+
+        // 2. Endpoint parser MUST reject non-loopback / zero-port / path-traversal attach endpoints
+        assert!(matches!(
+            parse_and_validate_trunk_attach_endpoint("tcp://127.0.0.1:9445"),
+            Ok(ParsedTrunkAttachEndpoint::LoopbackTcp(sa)) if sa == SocketAddr::from(([127, 0, 0, 1], 9445))
+        ));
+        for bad in [
+            "tcp://8.8.8.8:9445",
+            "tcp://0.0.0.0:9445",
+            "tcp://127.0.0.1:0",
+            "tcp://[::]:9445",
+            "http://127.0.0.1:9445",
+            "unix://relative/path.sock",
+            "unix:///run/../etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    parse_and_validate_trunk_attach_endpoint(bad),
+                    Err(FabricTrunkError::SecurityViolation { .. })
+                ),
+                "expected SecurityViolation for `{bad}`"
+            );
+        }
+
+        // 3. Full loopback mutual HMAC-SHA256 happy path + TCP_NODELAY/Keepalive + DELETE on drop
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_tcp(Some("trunk-tok"), 60).await;
+        server
+            .state
+            .lock()
+            .await
+            .trunk_upstream_targets
+            .insert("berth.h2c".into(), echo_addr);
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "trunk-tok".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        let caps = bridge.trunk_capabilities().await.expect("trunk caps");
+        assert!(caps.trunk_enabled);
+        assert!(caps.supported_modes.contains(&TrunkProtectionMode::E2eTls13));
+
+        // Reject non-loopback service registration locally BEFORE hitting fabricd
+        let bad_svc = RegisterTrunkServiceRequest {
+            business_id: bridge.business_id().to_owned(),
+            tenant_id: String::new(),
+            service_tag: "berth.bad".into(),
+            local_target: TrunkLocalTarget::LoopbackTcp {
+                addr: SocketAddr::from(([8, 8, 8, 8], 19443)),
+            },
+            permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+            max_lanes: 1,
+            one_shot: false,
+            ttl_secs: 60,
+            authorization_ref: None,
+        };
+        assert!(matches!(
+            bridge.register_trunk_service(&bad_svc).await,
+            Err(FabricTrunkError::SecurityViolation { .. })
+        ));
+
+        let good_svc = RegisterTrunkServiceRequest {
+            business_id: bridge.business_id().to_owned(),
+            tenant_id: String::new(),
+            service_tag: "berth.h2c".into(),
+            local_target: TrunkLocalTarget::LoopbackTcp { addr: echo_addr },
+            permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+            max_lanes: 1,
+            one_shot: false,
+            ttl_secs: 60,
+            authorization_ref: None,
+        };
+        let reg_resp = bridge
+            .register_trunk_service(&good_svc)
+            .await
+            .expect("register loopback trunk service");
+        let hb_resp = bridge
+            .heartbeat_trunk_service(&TrunkServiceHeartbeatRequest {
+                business_id: bridge.business_id().to_owned(),
+                service_id: reg_resp.service_id.clone(),
+                service_tag: reg_resp.service_tag.clone(),
+                service_mapping_generation: reg_resp.service_mapping_generation,
+            })
+            .await
+            .expect("heartbeat trunk service");
+        assert_eq!(hb_resp.service_tag, "berth.h2c");
+
+        let mut dialed = bridge
+            .dial_trunk(
+                "landing-hk",
+                "berth.h2c",
+                TrunkProtectionMode::E2eTls13,
+                None,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .expect("trunk dial + loopback HMAC-SHA256 attach");
+        assert!(dialed.is_trunk());
+        assert_eq!(
+            dialed.actual_transport_intent(),
+            FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            }
+        );
+        assert!(dialed.stream.as_tcp().unwrap().nodelay().unwrap());
+        assert!(SockRef::from(dialed.stream.as_tcp().unwrap()).keepalive().unwrap());
+        let flow_id = dialed.trunk_context().unwrap().flow_id.clone();
+
+        dialed.stream.write_all(b"ping-trunk").await.unwrap();
+        let mut buf = [0u8; 10];
+        dialed.stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping-trunk");
+        assert_eq!(echo_hits.load(Ordering::Relaxed), 1);
+
+        // Dropping DialedTcp MUST queue and execute DELETE /v1/trunk/flows/{flow_id}
+        drop(dialed);
+        let wait_cancel = Instant::now() + Duration::from_secs(2);
+        loop {
+            if server
+                .state
+                .lock()
+                .await
+                .trunk_cancelled_flows
+                .contains(&flow_id)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_cancel,
+                "dropping trunk DialedTcp did not cancel flow via DELETE /v1/trunk/flows/{{id}}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 4. Tampered server HMAC-SHA256 -> SecurityViolation (PermissionDenied, NEVER falls back to direct!)
+        server.state.lock().await.trunk_tamper_server_mac = true;
+        let tampered_err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("tampered server_mac MUST be rejected");
+        assert_eq!(tampered_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            1,
+            "tampered server_mac MUST NOT fall back to direct dial"
+        );
+        server.state.lock().await.trunk_tamper_server_mac = false;
+
+        // 5. Non-loopback attach_endpoint -> SecurityViolation BEFORE dialing + cancels flow
+        server.state.lock().await.trunk_override_attach_endpoint =
+            Some("tcp://8.8.8.8:9445".into());
+        let non_loop_err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("non-loopback attach_endpoint MUST be rejected");
+        assert_eq!(non_loop_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(echo_hits.load(Ordering::Relaxed), 1);
+        server.state.lock().await.trunk_override_attach_endpoint = None;
+
+        // 6. Mode downgrade (fabricd returns PassthroughSplice for E2eTls13 request) -> SecurityViolation
+        server.state.lock().await.trunk_override_dial_mode =
+            Some(TrunkProtectionMode::PassthroughSplice);
+        let downgrade_err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("trunk mode downgrade MUST be rejected");
+        assert_eq!(downgrade_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(echo_hits.load(Ordering::Relaxed), 1);
+        server.state.lock().await.trunk_override_dial_mode = None;
+
+        // 7. Unix UDS attach helper (`HFT1-ATTACH <64-hex>\n` -> `OK\n`) + bad-ack rejection
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let uds_path = dir.path().join("trunk-data.sock");
+            let uds_ln = UnixListener::bind(&uds_path).unwrap();
+            let ticket = "11".repeat(32);
+            let ticket_bg = ticket.clone();
+            let uds_task = tokio::spawn(async move {
+                // First connection: valid ticket -> OK\n + echo 4 bytes
+                let (mut s1, _) = uds_ln.accept().await.unwrap();
+                let mut line = vec![0u8; UDS_ATTACH_PREFIX.len() + 65];
+                s1.read_exact(&mut line).await.unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&line).unwrap(),
+                    format!("HFT1-ATTACH {ticket_bg}\n")
+                );
+                s1.write_all(b"OK\n").await.unwrap();
+                let mut p = [0u8; 4];
+                s1.read_exact(&mut p).await.unwrap();
+                s1.write_all(&p).await.unwrap();
+
+                // Second connection: rejected ack -> ERR\n
+                let (mut s2, _) = uds_ln.accept().await.unwrap();
+                let mut line2 = vec![0u8; UDS_ATTACH_PREFIX.len() + 65];
+                s2.read_exact(&mut line2).await.unwrap();
+                s2.write_all(b"ERR").await.unwrap();
+            });
+            let mut u1 = attach_uds_trunk_stream(&uds_path, &ticket, Duration::from_secs(2))
+                .await
+                .expect("UDS attach OK");
+            u1.write_all(b"uds!").await.unwrap();
+            let mut ubuf = [0u8; 4];
+            u1.read_exact(&mut ubuf).await.unwrap();
+            assert_eq!(&ubuf, b"uds!");
+            drop(u1);
+
+            assert!(matches!(
+                attach_uds_trunk_stream(&uds_path, &ticket, Duration::from_secs(2)).await,
+                Err(FabricTrunkError::SecurityViolation { .. })
+            ));
+            let _ = uds_task.await;
+        }
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn trunk_error_classification_hard_deny_vs_authorized_fallback_and_stale_generation_retry()
+    {
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_tcp(Some("cls-tok"), 60).await;
+        server
+            .state
+            .lock()
+            .await
+            .trunk_upstream_targets
+            .insert("berth.h2c".into(), echo_addr);
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "cls-tok".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        let intent = FabricTransportIntent::TrunkAuthenticatedTls {
+            peer_node_id: "landing-hk".into(),
+            service_tag: "berth.h2c".into(),
+        };
+
+        // 1. Every HARD DENY error MUST fail with PermissionDenied and ZERO direct/legacy fallback!
+        for (status, code) in [
+            (403, "carrier_policy_rejected"),
+            (403, "authorization_revoked"),
+            (409, "replay_rejected"),
+            (429, "quota_exhausted"),
+        ] {
+            server.state.lock().await.trunk_dial_error =
+                Some((status, code.to_owned(), format!("denied by {code}")));
+            let err = dial_stream_with_intent_tracked(
+                Some(&bridge),
+                "berth-hop-7",
+                "landing-hk",
+                &echo_addr.to_string(),
+                LinkDirection::Unidirectional,
+                NetworkScope::PrivateIntranet,
+                &intent,
+                None,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect_err("hard-deny error MUST NOT fall back");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {code}"
+            );
+            assert_eq!(
+                echo_hits.load(Ordering::Relaxed),
+                0,
+                "hard-deny {code} must NEVER dial direct upstream"
+            );
+        }
+
+        // 2. Authorized fallback errors MUST cleanly fall back to ExistingRoute / authorized direct
+        let mut expected_hits = 0usize;
+        for (status, code) in [
+            (503, "trunk_unavailable"),
+            (501, "unsupported_capability"),
+            (503, "service_unavailable"),
+        ] {
+            server.state.lock().await.trunk_dial_error =
+                Some((status, code.to_owned(), format!("fallback for {code}")));
+            let mut dialed = dial_stream_with_intent_tracked(
+                Some(&bridge),
+                "berth-hop-7",
+                "landing-hk",
+                &echo_addr.to_string(),
+                LinkDirection::Unidirectional,
+                NetworkScope::PrivateIntranet,
+                &intent,
+                None,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("authorized fallback must succeed");
+            assert!(!dialed.is_trunk());
+            assert_eq!(
+                dialed.actual_transport_intent(),
+                FabricTransportIntent::ExistingRoute
+            );
+            dialed.stream.write_all(b"fb!!").await.unwrap();
+            let mut b4 = [0u8; 4];
+            dialed.stream.read_exact(&mut b4).await.unwrap();
+            assert_eq!(&b4, b"fb!!");
+            expected_hits += 1;
+            assert_eq!(echo_hits.load(Ordering::Relaxed), expected_hits);
+        }
+
+        // 3. `409 stale_generation` invalidates cached plan and retries ONCE cleanly!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_dial_error = None;
+            st.trunk_dial_stale_once = true;
+            st.trunk_plan_calls = 0;
+            st.trunk_dial_calls = 0;
+        }
+        let mut recovered = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("stale_generation should refresh plan and succeed on retry");
+        assert!(recovered.is_trunk());
+        assert_eq!(recovered.trunk_context().unwrap().route_generation, 2);
+        {
+            let st = server.state.lock().await;
+            assert_eq!(st.trunk_dial_calls, 2, "must retry dial once after stale_generation");
+            assert!(st.trunk_plan_calls >= 1, "must refresh trunk plan on stale_generation");
+        }
+        recovered.stream.write_all(b"gen2").await.unwrap();
+        let mut b4 = [0u8; 4];
+        recovered.stream.read_exact(&mut b4).await.unwrap();
+        assert_eq!(&b4, b"gen2");
+        drop(recovered);
+
+        // 4. Hard-exhausted FabricBridge quota MUST hard-deny trunk dial (no quota bypass!)
+        server.state.lock().await.hard_exhausted = true;
+        assert_eq!(bridge.refresh_quota_status().await, Some(true));
+        let quota_err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("hard_exhausted must hard-deny trunk dial");
+        assert_eq!(quota_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn brt2_trunk_opaque_channel_binding_match_mismatch_downgrade_and_legacy_compat() {
+        use crate::admission::AdmissionGate;
+        use crate::cage::LandingCageExecutor;
+        use crate::config::{Config, ROLE_LANDING};
+        use crate::reverse_tunnel::{EdgeBody, ReverseTunnelClient, ReverseTunnelHub};
+        use crate::server::EdgeServer;
+        use ed25519_dalek::SigningKey;
+        use http::{Method, Request};
+        use http_body_util::{BodyExt, Full};
+
+        let hub_sk = SigningKey::from_bytes(&[31u8; 32]);
+        let client_sk = SigningKey::from_bytes(&[32u8; 32]);
+        let mut hub_peers = HashMap::new();
+        hub_peers.insert(12i64, client_sk.verifying_key());
+        let mut client_peers = HashMap::new();
+        client_peers.insert(7i64, hub_sk.verifying_key());
+
+        let mut landing_cfg = Config {
+            node_id: 12,
+            node_name: "landing-12".into(),
+            roles: vec![ROLE_LANDING.into()],
+            ..Config::default()
+        };
+        landing_cfg.apply_defaults();
+        let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let landing_srv = EdgeServer::new(
+            landing_cfg,
+            None,
+            AdmissionGate::new(None, None, None, 0, 0),
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf)),
+            ssrf,
+        );
+
+        let server = MockFabricServer::start_tcp(Some("brt2-trunk"), 60).await;
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "brt2-trunk".into(),
+                trunk_enabled: true,
+                trunk_hub_peer_node_id: Some("hyonix-hk".into()),
+                ..Default::default()
+            },
+            12,
+            "landing-12",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        // 1. Happy path: TrunkOpaque + matching encrypted C channel-binding exchange -> H2 /healthz OK!
+        let hub = ReverseTunnelHub::new(7, hub_sk.clone(), hub_peers.clone());
+        hub.set_require_trunk_binding(true);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hub_accept_task = tokio::spawn({
+            let h = Arc::clone(&hub);
+            let fb = Arc::clone(&bridge);
+            let rx = stop_rx.clone();
+            async move {
+                h.run_trunk_accept_loop(fb, "berth.brt2".into(), rx).await;
+            }
+        });
+        // Wait until AcceptPull service is registered in mock fabricd.
+        let wait_reg = Instant::now() + Duration::from_secs(2);
+        while !server
+            .state
+            .lock()
+            .await
+            .trunk_services
+            .contains_key("berth.brt2")
+        {
+            assert!(Instant::now() < wait_reg, "hub did not register berth.brt2");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let client = ReverseTunnelClient::new_with_fabric_peer(
+            12,
+            client_sk.clone(),
+            "127.0.0.1:1".into(), // unreachable direct address: proves traffic went over TrunkOpaque!
+            Some("hyonix-hk".into()),
+            client_peers.clone(),
+            Some(Arc::clone(&bridge)),
+        );
+        let client_task = tokio::spawn({
+            let c = Arc::clone(&client);
+            let svc = landing_srv.service();
+            let rx = stop_rx.clone();
+            async move {
+                c.run(svc, rx).await;
+            }
+        });
+
+        let wait_conn = Instant::now() + Duration::from_secs(3);
+        while !hub.connected_node_ids().contains(&12) {
+            assert!(
+                Instant::now() < wait_conn,
+                "BRT2 TrunkOpaque client did not establish C-verified session"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Verify dial requested PassthroughSplice (TrunkOpaque) for real peer hyonix-hk
+        {
+            let st = server.state.lock().await;
+            let last = st.trunk_dial_requests.last().expect("trunk dial recorded");
+            assert_eq!(last.dst_node_id, "hyonix-hk");
+            assert_eq!(last.service_tag, "berth.brt2");
+            assert_eq!(last.mode, TrunkProtectionMode::PassthroughSplice);
+        }
+        let body: EdgeBody = Full::new(bytes::Bytes::new())
+            .map_err(|never| match never {})
+            .boxed();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://node-12.edge.internal/healthz")
+            .body(body)
+            .unwrap();
+        let resp = hub
+            .round_trip(12, req)
+            .await
+            .expect("H2 /healthz over C-bound BRT2 trunk");
+        assert_eq!(resp.status(), 200);
+
+        let _ = stop_tx.send(true);
+        let _ = client_task.await;
+        let _ = hub_accept_task.await;
+
+        // 2. Swapped-C mismatch: hub has C_hub != C_client -> aborts BEFORE H2, peer NOT registered!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_channel_binding_hex = Some("aa".repeat(32));
+            st.trunk_accept_channel_binding_hex = Some("bb".repeat(32));
+        }
+        let hub_mismatch = ReverseTunnelHub::new(7, hub_sk.clone(), hub_peers.clone());
+        let (stop_m_tx, stop_m_rx) = watch::channel(false);
+        let hub_m_task = tokio::spawn({
+            let h = Arc::clone(&hub_mismatch);
+            let fb = Arc::clone(&bridge);
+            let rx = stop_m_rx.clone();
+            async move {
+                h.run_trunk_accept_loop(fb, "berth.brt2".into(), rx).await;
+            }
+        });
+        let client_m = ReverseTunnelClient::new_with_fabric_peer(
+            12,
+            client_sk.clone(),
+            "127.0.0.1:1".into(),
+            Some("hyonix-hk".into()),
+            client_peers.clone(),
+            Some(Arc::clone(&bridge)),
+        );
+        let client_m_task = tokio::spawn({
+            let c = Arc::clone(&client_m);
+            let svc = landing_srv.service();
+            let rx = stop_m_rx.clone();
+            async move {
+                c.run(svc, rx).await;
+            }
+        });
+        // Wait for at least one dial attempt and confirm zero peers registered!
+        let dial_before = server.state.lock().await.trunk_dial_calls;
+        let wait_attempt = Instant::now() + Duration::from_secs(2);
+        while server.state.lock().await.trunk_dial_calls == dial_before {
+            assert!(Instant::now() < wait_attempt, "client never dialed");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            hub_mismatch.connected_node_ids().is_empty(),
+            "swapped-C mismatch MUST abort tunnel before registering peer or starting H2"
+        );
+        let _ = stop_m_tx.send(true);
+        let _ = client_m_task.await;
+        let _ = hub_m_task.await;
+
+        // 3. Anti-downgrade: legacy BRT2_VERSION=2 client MUST be rejected when hub requires binding!
+        let hub_strict = ReverseTunnelHub::new(7, hub_sk.clone(), hub_peers.clone());
+        hub_strict.set_require_trunk_binding(true);
+        let strict_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let strict_addr = strict_probe.local_addr().unwrap();
+        drop(strict_probe);
+        let (stop_d_tx, stop_d_rx) = watch::channel(false);
+        tokio::spawn({
+            let h = Arc::clone(&hub_strict);
+            let addr = strict_addr.to_string();
+            async move {
+                let _ = h.listen_and_serve(&addr, stop_d_rx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let legacy_client = ReverseTunnelClient::new(
+            12,
+            client_sk.clone(),
+            strict_addr.to_string(),
+            client_peers.clone(),
+        );
+        let legacy_task = tokio::spawn({
+            let c = Arc::clone(&legacy_client);
+            let svc = landing_srv.service();
+            let rx = stop_d_tx.subscribe();
+            async move {
+                c.run(svc, rx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            hub_strict.connected_node_ids().is_empty(),
+            "legacy v2 client MUST be rejected when hub requires trunk channel binding"
+        );
+        let _ = stop_d_tx.send(true);
+        let _ = legacy_task.await;
+
+        // 4. Backward compatibility: when trunk is disabled, legacy BRT2_VERSION=2 connects cleanly!
+        let hub_compat = ReverseTunnelHub::new(7, hub_sk, hub_peers);
+        let compat_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let compat_addr = compat_probe.local_addr().unwrap();
+        drop(compat_probe);
+        let (stop_c_tx, stop_c_rx) = watch::channel(false);
+        tokio::spawn({
+            let h = Arc::clone(&hub_compat);
+            let addr = compat_addr.to_string();
+            async move {
+                let _ = h.listen_and_serve(&addr, stop_c_rx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let compat_client = ReverseTunnelClient::new(
+            12,
+            client_sk,
+            compat_addr.to_string(),
+            client_peers,
+        );
+        let compat_task = tokio::spawn({
+            let c = Arc::clone(&compat_client);
+            let svc = landing_srv.service();
+            let rx = stop_c_tx.subscribe();
+            async move {
+                c.run(svc, rx).await;
+            }
+        });
+        let wait_compat = Instant::now() + Duration::from_secs(2);
+        while !hub_compat.connected_node_ids().contains(&12) {
+            assert!(
+                Instant::now() < wait_compat,
+                "legacy v2 client failed backward-compatible non-trunk connect"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let _ = stop_c_tx.send(true);
+        let _ = compat_task.await;
+
+        bridge.shutdown().await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn h2c_pool_isolates_protection_modes_uses_e2e_tls13_and_mgmt_bhe1_trunk() {
+        use crate::admission::AdmissionGate;
+        use crate::cage::LandingCageExecutor;
+        use crate::config::{Config, ROLE_INGRESS_RELAY};
+        use crate::mgmt_entry::MgmtEntryProxy;
+        use crate::proto::{
+            HEADER_LEASE, RevocationSnapshot, RouteHop, SessionLeaseClaims, TUNNEL_EXECUTE_PATH,
+            now_unix, sign_lease, sign_revocation_snapshot,
+        };
+        use crate::server::{EdgeServer, H2cPoolKey};
+        use ed25519_dalek::SigningKey;
+        use http::{Request, Response};
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        // 1. Spawn downstream H2C peer (tracks direct vs trunk connections!)
+        let peer_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let peer_addr = peer_ln.local_addr().unwrap();
+        let peer_hits = Arc::new(AtomicUsize::new(0));
+        let peer_hits_bg = Arc::clone(&peer_hits);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => { if *stop_rx.borrow() { break; } }
+                    res = peer_ln.accept() => {
+                        let Ok((stream, _)) = res else { break; };
+                        let hits_c = Arc::clone(&peer_hits_bg);
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let hits_inner = Arc::clone(&hits_c);
+                                async move {
+                                    assert_eq!(req.uri().path(), TUNNEL_EXECUTE_PATH);
+                                    hits_inner.fetch_add(1, Ordering::Relaxed);
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .body(Full::new(bytes::Bytes::from_static(b"ok")))
+                                            .unwrap(),
+                                    )
+                                }
+                            });
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let central_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let central_vk = central_sk.verifying_key();
+        let now = now_unix();
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 5,
+            valid_until: now + 300,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+
+        let route = vec![
+            RouteHop {
+                node_id: 7,
+                node_name: "ingress-7".into(),
+                role: ROLE_INGRESS_RELAY.into(),
+                addr: "127.0.0.1:19443".into(),
+                link_class: "direct".into(),
+            },
+            RouteHop {
+                node_id: 15,
+                node_name: "landing-15".into(),
+                role: "landing".into(),
+                addr: peer_addr.to_string(),
+                link_class: "iplc".into(),
+            },
+        ];
+        let claims = SessionLeaseClaims {
+            lease_id: "lease-h2c-pool".into(),
+            jti: "jti-h2c-pool".into(),
+            user_id: 1,
+            api_key_id: 1,
+            work_session_id: 1,
+            platform: "openai".into(),
+            account_id: 42,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 55,
+            ingress_node_id: 7,
+            landing_node_id: 15,
+            route_chain: route,
+            cohort_timezone: "Asia/Singapore".into(),
+            cohort_country_code: "SG".into(),
+            cohort_locale: "en-US".into(),
+            rev_seq: 1,
+            lease_epoch: 1,
+            iat: now - 5,
+            exp: now + 300,
+        };
+        let lease_tok = sign_lease(&central_sk, "k1", &claims).unwrap();
+
+        let server = MockFabricServer::start_tcp(Some("h2c-trunk"), 60).await;
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_upstream_targets.insert("berth.h2c".into(), peer_addr);
+            st.trunk_dial_error = Some((
+                503,
+                "trunk_unavailable".into(),
+                "peer trunk temporarily unavailable".into(),
+            ));
+        }
+
+        let mut peer_map = BTreeMap::new();
+        peer_map.insert("15".into(), "landing-hk".into());
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "h2c-trunk".into(),
+                trunk_enabled: true,
+                trunk_peer_map: peer_map,
+                trunk_mgmt_peer_node_id: Some("central-hk".into()),
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        let gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
+        gate.update_snapshot(snap.clone()).unwrap();
+        let mut ingress_cfg = Config {
+            node_id: 7,
+            node_name: "ingress-7".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+            ..Config::default()
+        };
+        ingress_cfg.apply_defaults();
+        let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let ingress_srv = EdgeServer::new_with_fabric(
+            ingress_cfg.clone(),
+            None,
+            gate,
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf)),
+            Arc::clone(&ssrf),
+            Some(Arc::clone(&bridge)),
+        );
+        let ingress_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let ingress_addr = ingress_ln.local_addr().unwrap();
+        tokio::spawn({
+            let s = Arc::clone(&ingress_srv);
+            let rx = stop_tx.subscribe();
+            async move {
+                let _ = s.serve_listener(ingress_ln, rx).await;
+            }
+        });
+
+        // Verify serve_listener registered strict loopback H2C e2e_tls13 trunk service!
+        let wait_h2c_svc = Instant::now() + Duration::from_secs(2);
+        while !server
+            .state
+            .lock()
+            .await
+            .trunk_services
+            .contains_key("berth.h2c")
+        {
+            assert!(Instant::now() < wait_h2c_svc, "serve_listener did not register berth.h2c");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let st = server.state.lock().await;
+            let (_, reg) = st.trunk_services.get("berth.h2c").unwrap();
+            assert_eq!(
+                reg.local_target,
+                TrunkLocalTarget::LoopbackTcp { addr: ingress_addr }
+            );
+            assert_eq!(reg.permitted_modes, vec![TrunkProtectionMode::E2eTls13]);
+        }
+
+        // 2. Request 1 while trunk_unavailable -> falls back to ExistingRoute and pools ONLY under
+        //    ExistingRoute (NEVER pollutes TrunkAuthenticatedTls pool!).
+        let (st1, b1) = send_local_http1_post(
+            ingress_addr,
+            "/v1/responses",
+            HEADER_LEASE,
+            &lease_tok,
+            b"{\"req\":1}",
+        )
+        .await;
+        assert_eq!(st1, 200);
+        assert_eq!(&b1[..], b"ok");
+        let keys_after_fallback = ingress_srv.h2c_pool_keys_for_test().await;
+        assert_eq!(
+            keys_after_fallback,
+            vec![H2cPoolKey {
+                dial_addr: peer_addr.to_string(),
+                intent: FabricTransportIntent::ExistingRoute,
+            }],
+            "cleartext fallback connection MUST be pooled strictly under ExistingRoute"
+        );
+
+        // 3. Trunk recovers! Request 2 MUST NOT reuse the pooled ExistingRoute cleartext H2 conn;
+        //    it MUST dial POST /v1/trunk/dial with mode=e2e_tls13 (NEVER passthrough_splice)!
+        server.state.lock().await.trunk_dial_error = None;
+        let dials_before = server.state.lock().await.trunk_dial_calls;
+        let (st2, b2) = send_local_http1_post(
+            ingress_addr,
+            "/v1/responses",
+            HEADER_LEASE,
+            &lease_tok,
+            b"{\"req\":2}",
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert_eq!(&b2[..], b"ok");
+        {
+            let st = server.state.lock().await;
+            assert_eq!(
+                st.trunk_dial_calls,
+                dials_before + 1,
+                "TrunkAuthenticatedTls request MUST NOT reuse ExistingRoute pooled connection"
+            );
+            let last = st.trunk_dial_requests.last().unwrap();
+            assert_eq!(last.dst_node_id, "landing-hk");
+            assert_eq!(last.service_tag, "berth.h2c");
+            assert_eq!(last.mode, TrunkProtectionMode::E2eTls13);
+        }
+        let expected_tls_key = H2cPoolKey {
+            dial_addr: peer_addr.to_string(),
+            intent: FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+        };
+        let keys_after_trunk = ingress_srv.h2c_pool_keys_for_test().await;
+        assert!(
+            keys_after_trunk.contains(&expected_tls_key),
+            "e2e_tls13 trunk connection must be pooled under its exact TrunkAuthenticatedTls key"
+        );
+
+        // 4. Request 3 reuses the pooled TrunkAuthenticatedTls H2 connection (0 new trunk dials!)
+        let dials_after_req2 = server.state.lock().await.trunk_dial_calls;
+        let (st3, b3) = send_local_http1_post(
+            ingress_addr,
+            "/v1/responses",
+            HEADER_LEASE,
+            &lease_tok,
+            b"{\"req\":3}",
+        )
+        .await;
+        assert_eq!(st3, 200);
+        assert_eq!(&b3[..], b"ok");
+        assert_eq!(
+            server.state.lock().await.trunk_dial_calls,
+            dials_after_req2,
+            "subsequent identical TrunkAuthenticatedTls request should reuse its pooled H2 connection"
+        );
+
+        // 5. Hard-deny (carrier_policy_rejected) on a fresh EdgeServer returns 502 with ZERO direct fallback!
+        server.state.lock().await.trunk_dial_error = Some((
+            403,
+            "carrier_policy_rejected".into(),
+            "forbidden carrier hop".into(),
+        ));
+        let gate_deny = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
+        gate_deny.update_snapshot(snap).unwrap();
+        let deny_srv = EdgeServer::new_with_fabric(
+            ingress_cfg,
+            None,
+            gate_deny,
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf)),
+            ssrf,
+            Some(Arc::clone(&bridge)),
+        );
+        let deny_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let deny_addr = deny_ln.local_addr().unwrap();
+        tokio::spawn({
+            let s = Arc::clone(&deny_srv);
+            let rx = stop_tx.subscribe();
+            async move {
+                let _ = s.serve_listener(deny_ln, rx).await;
+            }
+        });
+        let hits_before_deny = peer_hits.load(Ordering::Relaxed);
+        let (st_deny, _) = send_local_http1_post(
+            deny_addr,
+            "/v1/responses",
+            HEADER_LEASE,
+            &lease_tok,
+            b"{\"req\":4}",
+        )
+        .await;
+        assert_eq!(st_deny, 502);
+        assert_eq!(
+            peer_hits.load(Ordering::Relaxed),
+            hits_before_deny,
+            "HardDeny must NEVER fall back to direct H2C peer"
+        );
+
+        // 6. MgmtEntryProxy BHE1 uses TrunkAuthenticatedTls (e2e_tls13, berth.bhe1) when trunk enabled!
+        let bhe_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let bhe_target = bhe_ln.local_addr().unwrap();
+        let bhe_saw_magic = Arc::new(AtomicBool::new(false));
+        let bhe_saw_bg = Arc::clone(&bhe_saw_magic);
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = bhe_ln.accept().await {
+                let mut head = [0u8; 4];
+                if s.read_exact(&mut head).await.is_ok() && &head == b"BHE1" {
+                    bhe_saw_bg.store(true, Ordering::Release);
+                    let _ = s.write_all(b"OKB1").await;
+                }
+            }
+        });
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_dial_error = None;
+            st.trunk_upstream_targets
+                .insert("berth.bhe1".into(), bhe_target);
+        }
+        let mgmt_proxy = MgmtEntryProxy::new_with_fabric(
+            7,
+            SigningKey::from_bytes(&[92u8; 32]),
+            "127.0.0.1:1".into(), // unreachable direct addr: proves BHE1 went through TrunkAuthenticatedTls!
+            Some(Arc::clone(&bridge)),
+        );
+        let mgmt_probe_ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let mgmt_listen = mgmt_probe_ln.local_addr().unwrap();
+        drop(mgmt_probe_ln);
+        tokio::spawn({
+            let p = Arc::clone(&mgmt_proxy);
+            let rx = stop_tx.subscribe();
+            let addr = mgmt_listen.to_string();
+            async move {
+                let _ = p.listen_and_serve(&addr, rx).await;
+            }
+        });
+        let mut mgmt_client = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match TcpStream::connect(mgmt_listen).await {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(e) => panic!("connect mgmt_entry failed: {e}"),
+                }
+            }
+        };
+        let mut reply = [0u8; 4];
+        mgmt_client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"OKB1");
+        assert!(bhe_saw_magic.load(Ordering::Acquire));
+        {
+            let st = server.state.lock().await;
+            let last = st.trunk_dial_requests.last().unwrap();
+            assert_eq!(last.dst_node_id, "central-hk");
+            assert_eq!(last.service_tag, "berth.bhe1");
+            assert_eq!(last.mode, TrunkProtectionMode::E2eTls13);
+        }
+
+        let _ = stop_tx.send(true);
+        bridge.shutdown().await;
+        server.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trunk_uds_default_attach_end_to_end_dial_and_brt2_accept() {
+        use crate::admission::AdmissionGate;
+        use crate::cage::LandingCageExecutor;
+        use crate::config::{Config, ROLE_LANDING};
+        use crate::reverse_tunnel::{EdgeBody, ReverseTunnelClient, ReverseTunnelHub};
+        use crate::server::EdgeServer;
+        use ed25519_dalek::SigningKey;
+        use http::{Method, Request};
+        use http_body_util::{BodyExt, Full};
+
+        // 1. Mock fabricd advertises default `unix://.../trunk-data.sock` (NO loopback TCP adapter!)
+        let uds_dir = tempfile::tempdir().expect("uds tempdir");
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_unix(Some("uds-default"), 60).await;
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_use_uds_attach_dir = Some(uds_dir.path().to_path_buf());
+            st.trunk_upstream_targets.insert("berth.h2c".into(), echo_addr);
+        }
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "uds-default".into(),
+                trunk_enabled: true,
+                trunk_hub_peer_node_id: Some("hyonix-hk".into()),
+                trunk_loopback_attach_addr: None,
+                ..Default::default()
+            },
+            12,
+            "landing-12",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started over unix socket");
+
+        // 2. Dial path over default `unix://` attach endpoint (E2eTls13)
+        let mut dialed = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-12",
+            "landing-hk",
+            "127.0.0.1:1", // unreachable direct addr: proves UDS trunk path was used!
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("default UDS trunk dial must succeed");
+        assert!(dialed.is_trunk());
+        assert!(
+            dialed.stream.is_unix(),
+            "expected FabricStream::Unix for default unix:// attach_endpoint"
+        );
+        let uds_flow_id = dialed.trunk_context().unwrap().flow_id.clone();
+        dialed.stream.write_all(b"uds-dial").await.unwrap();
+        let mut buf8 = [0u8; 8];
+        dialed.stream.read_exact(&mut buf8).await.unwrap();
+        assert_eq!(&buf8, b"uds-dial");
+        assert_eq!(echo_hits.load(Ordering::Relaxed), 1);
+
+        // Verify DialTrunkRequest explicitly kept `bounded_transfer_bytes == None` (indefinite stream)
+        assert_eq!(
+            server
+                .state
+                .lock()
+                .await
+                .trunk_dial_requests
+                .last()
+                .unwrap()
+                .bounded_transfer_bytes,
+            None
+        );
+        drop(dialed);
+        let wait_cancel = Instant::now() + Duration::from_secs(2);
+        while !server
+            .state
+            .lock()
+            .await
+            .trunk_cancelled_flows
+            .contains(&uds_flow_id)
+        {
+            assert!(Instant::now() < wait_cancel, "UDS trunk flow not cancelled on drop");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3. Accept + Dial BRT2 path over default `unix://` attach on BOTH sides!
+        let hub_sk = SigningKey::from_bytes(&[41u8; 32]);
+        let client_sk = SigningKey::from_bytes(&[42u8; 32]);
+        let mut hub_peers = HashMap::new();
+        hub_peers.insert(12i64, client_sk.verifying_key());
+        let mut client_peers = HashMap::new();
+        client_peers.insert(7i64, hub_sk.verifying_key());
+
+        let mut landing_cfg = Config {
+            node_id: 12,
+            node_name: "landing-12".into(),
+            roles: vec![ROLE_LANDING.into()],
+            ..Config::default()
+        };
+        landing_cfg.apply_defaults();
+        let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let landing_srv = EdgeServer::new(
+            landing_cfg,
+            None,
+            AdmissionGate::new(None, None, None, 0, 0),
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf)),
+            ssrf,
+        );
+
+        let hub = ReverseTunnelHub::new(7, hub_sk, hub_peers);
+        hub.set_require_trunk_binding(true);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hub_task = tokio::spawn({
+            let h = Arc::clone(&hub);
+            let fb = Arc::clone(&bridge);
+            let rx = stop_rx.clone();
+            async move {
+                h.run_trunk_accept_loop(fb, "berth.brt2".into(), rx).await;
+            }
+        });
+        let wait_reg = Instant::now() + Duration::from_secs(2);
+        while !server
+            .state
+            .lock()
+            .await
+            .trunk_services
+            .contains_key("berth.brt2")
+        {
+            assert!(Instant::now() < wait_reg, "hub did not register berth.brt2");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let client = ReverseTunnelClient::new_with_fabric_peer(
+            12,
+            client_sk,
+            "127.0.0.1:1".into(),
+            Some("hyonix-hk".into()),
+            client_peers,
+            Some(Arc::clone(&bridge)),
+        );
+        let client_task = tokio::spawn({
+            let c = Arc::clone(&client);
+            let svc = landing_srv.service();
+            let rx = stop_rx.clone();
+            async move {
+                c.run(svc, rx).await;
+            }
+        });
+
+        let wait_conn = Instant::now() + Duration::from_secs(3);
+        while !hub.connected_node_ids().contains(&12) {
+            assert!(
+                Instant::now() < wait_conn,
+                "BRT2 TrunkOpaque did not connect over default unix:// attach"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let body: EdgeBody = Full::new(bytes::Bytes::new())
+            .map_err(|never| match never {})
+            .boxed();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://node-12.edge.internal/healthz")
+            .body(body)
+            .unwrap();
+        let resp = hub
+            .round_trip(12, req)
+            .await
+            .expect("H2 /healthz over default UDS-attached BRT2 trunk");
+        assert_eq!(resp.status(), 200);
+
+        let _ = stop_tx.send(true);
+        let _ = client_task.await;
+        let _ = hub_task.await;
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn trunk_stale_generation_plan_and_dial_refresh_once_and_never_fallback() {
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_tcp(Some("stale-tok"), 60).await;
+        server
+            .state
+            .lock()
+            .await
+            .trunk_upstream_targets
+            .insert("berth.h2c".into(), echo_addr);
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "stale-tok".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        let intent = FabricTransportIntent::TrunkAuthenticatedTls {
+            peer_node_id: "landing-hk".into(),
+            service_tag: "berth.h2c".into(),
+        };
+
+        // 1. Single ineligible-plan `stale_generation` -> refreshes and retries ONCE cleanly!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_plan_stale_once = true;
+            st.trunk_plan_calls = 0;
+            st.trunk_dial_calls = 0;
+        }
+        let mut recovered = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("single ineligible-plan stale_generation must refresh and succeed on retry");
+        assert!(recovered.is_trunk());
+        assert_eq!(recovered.trunk_context().unwrap().route_generation, 2);
+        {
+            let st = server.state.lock().await;
+            assert_eq!(st.trunk_plan_calls, 2, "must call plan twice (initial stale + 1 refresh)");
+            assert_eq!(st.trunk_dial_calls, 1);
+        }
+        recovered.stream.write_all(b"okp!").await.unwrap();
+        let mut b4 = [0u8; 4];
+        recovered.stream.read_exact(&mut b4).await.unwrap();
+        assert_eq!(&b4, b"okp!");
+        drop(recovered);
+        let hits_before = echo_hits.load(Ordering::Relaxed);
+
+        // 2. Persistent ineligible-plan `stale_generation` -> refreshes ONCE, then explicit error
+        //    (NEVER silently falls back to direct!)
+        bridge.state.write().await.trunk_plans.clear();
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_plan_calls = 0;
+            st.trunk_dial_calls = 0;
+            st.trunk_plan_override = Some(PlanTrunkResponse {
+                eligible: false,
+                dst_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+                mode: TrunkProtectionMode::E2eTls13,
+                selected: None,
+                alternates: Vec::new(),
+                error_code: Some(TrunkErrorCode::StaleGeneration),
+                reason: "carrier graph generation continuously rotating".into(),
+            });
+        }
+        let err_plan = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("repeated ineligible-plan stale_generation must fail explicitly");
+        assert!(
+            matches!(
+                err_plan
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<FabricDialError>()),
+                Some(FabricDialError::TrunkStaleGeneration { .. })
+            ),
+            "expected FabricDialError::TrunkStaleGeneration, got {err_plan:?}"
+        );
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            hits_before,
+            "repeated plan stale_generation must NEVER silently fall back to direct dial"
+        );
+        {
+            let st = server.state.lock().await;
+            assert_eq!(st.trunk_plan_calls, 2, "must retry plan strictly once");
+            assert_eq!(st.trunk_dial_calls, 0);
+        }
+
+        // 3. Persistent dial `409 stale_generation` -> refreshes plan + retries ONCE, then explicit
+        //    error (NEVER silently falls back to direct!)
+        bridge.state.write().await.trunk_plans.clear();
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_plan_override = None;
+            st.trunk_plan_calls = 0;
+            st.trunk_dial_calls = 0;
+            st.trunk_dial_error = Some((
+                409,
+                "stale_generation".into(),
+                "manifest hash persistently stale".into(),
+            ));
+        }
+        let err_dial = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("repeated dial stale_generation must fail explicitly");
+        assert!(
+            matches!(
+                err_dial
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<FabricDialError>()),
+                Some(FabricDialError::TrunkStaleGeneration { .. })
+            ),
+            "expected FabricDialError::TrunkStaleGeneration, got {err_dial:?}"
+        );
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            hits_before,
+            "repeated dial stale_generation must NEVER silently fall back to direct dial"
+        );
+        {
+            let st = server.state.lock().await;
+            assert_eq!(st.trunk_dial_calls, 2, "must retry dial strictly once");
+            assert_eq!(st.trunk_plan_calls, 2, "must re-plan before retry");
+        }
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn trunk_desired_service_survives_startup_outage_and_reregisters_on_heartbeat_expiry() {
+        use crate::admission::AdmissionGate;
+        use crate::cage::LandingCageExecutor;
+        use crate::config::{Config, ROLE_INGRESS_RELAY};
+        use crate::server::EdgeServer;
+
+        // 1. Start mock fabricd initially returning 503 on business registration (outage at startup!)
+        let server = MockFabricServer::start_tcp(Some("svc-rec"), 1).await;
+        server.state.lock().await.register_business_error = Some((
+            503,
+            "daemon_starting".into(),
+            "fabricd still booting".into(),
+        ));
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "svc-rec".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_millis(500),
+            Duration::from_millis(60),
+        )
+        .await
+        .expect("bridge starts in degraded mode during startup outage");
+        assert!(!bridge.is_registered().await);
+
+        // Start EdgeServer listener while fabricd is unavailable -> initial `berth.h2c` registration
+        // fails, but the desired service spec MUST be durably stored in FabricBridge!
+        let mut cfg = Config {
+            node_id: 7,
+            node_name: "ingress-7".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let srv = EdgeServer::new_with_fabric(
+            cfg,
+            None,
+            AdmissionGate::new(None, None, None, 0, 0),
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf)),
+            ssrf,
+            Some(Arc::clone(&bridge)),
+        );
+        let ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let bound_addr = ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&srv);
+            async move {
+                let _ = s.serve_listener(ln, stop_rx).await;
+            }
+        });
+        // Give serve_listener a brief moment to record desired `berth.h2c` while outage is active.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            bridge.active_trunk_service_id("berth.h2c").await.is_none(),
+            "service must not be active while fabricd is unavailable"
+        );
+
+        // 2. Fabricd comes online -> heartbeat reconnect MUST automatically register `berth.h2c`!
+        server.state.lock().await.register_business_error = None;
+        let wait_reg = Instant::now() + Duration::from_secs(3);
+        let initial_service_id = loop {
+            if let Some(sid) = bridge.active_trunk_service_id("berth.h2c").await {
+                break sid;
+            }
+            assert!(
+                Instant::now() < wait_reg,
+                "desired berth.h2c service did not auto-register once fabricd recovered"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        {
+            let st = server.state.lock().await;
+            let (recorded_sid, reg) = st
+                .trunk_services
+                .get("berth.h2c")
+                .expect("berth.h2c registered in mock fabricd");
+            assert_eq!(recorded_sid, &initial_service_id);
+            assert_eq!(
+                reg.local_target,
+                TrunkLocalTarget::LoopbackTcp { addr: bound_addr }
+            );
+        }
+
+        // 3. Simulate expired/missing service on heartbeat (`404 service_not_found`) ->
+        //    next heartbeat tick MUST automatically re-register and update `service_id`!
+        server.state.lock().await.trunk_service_heartbeat_error = Some((
+            404,
+            "service_not_found".into(),
+            "service lease expired".into(),
+        ));
+        let wait_rereg = Instant::now() + Duration::from_secs(3);
+        let refreshed_service_id = loop {
+            if let Some(sid) = bridge.active_trunk_service_id("berth.h2c").await
+                && sid != initial_service_id
+            {
+                break sid;
+            }
+            assert!(
+                Instant::now() < wait_rereg,
+                "expired berth.h2c service did not auto re-register with a new service_id"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_ne!(refreshed_service_id, initial_service_id);
+        assert!(
+            server.state.lock().await.trunk_service_register_calls >= 2,
+            "expected at least 2 register calls (initial recovery + post-expiry re-registration)"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = srv_task.await;
+        bridge.shutdown().await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trunk_flow_cancellation_batch_timeout_retries_and_never_starves_heartbeat() {
+        let (echo_addr, _echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_tcp(Some("hb-fair"), 1).await;
+        server
+            .state
+            .lock()
+            .await
+            .trunk_upstream_targets
+            .insert("berth.h2c".into(), echo_addr);
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "hb-fair".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("bridge started");
+
+        // 1. Batch cancellation timeout MUST NOT discard unacknowledged flow IDs!
+        //    Inject a 700ms cancel delay (> 500ms EVICTION_UNREGISTER_TIMEOUT) plus 503 on delayed
+        //    completion so the initial timed-out pass CANNOT mark flows cancelled on the server.
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::from_millis(700);
+            st.trunk_cancel_error = Some((503, "transient".into(), "slow cancel".into()));
+        }
+        let mut flow_ids = Vec::new();
+        for _ in 0..3 {
+            let dialed = bridge
+                .dial_trunk(
+                    "landing-hk",
+                    "berth.h2c",
+                    TrunkProtectionMode::E2eTls13,
+                    None,
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .await
+                .expect("dial trunk flow");
+            flow_ids.push(dialed.trunk_context().unwrap().flow_id.clone());
+            drop(dialed);
+        }
+        // Let the first reaper pass hit the 500ms batch timeout; zero flows cancelled yet.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            server.state.lock().await.trunk_cancelled_flows.is_empty(),
+            "no flow should have been cancelled while cancel endpoint is timing out"
+        );
+
+        // Clear delay/error -> trigger reclaim -> ALL 3 flow IDs MUST survive the timed-out batch
+        // and complete DELETE on retry!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::ZERO;
+            st.trunk_cancel_error = None;
+        }
+        bridge.retired_reclaim_notify.notify_one();
+        let wait_all = Instant::now() + Duration::from_secs(3);
+        loop {
+            let all_cancelled = {
+                let st = server.state.lock().await;
+                flow_ids
+                    .iter()
+                    .all(|fid| st.trunk_cancelled_flows.contains(fid))
+            };
+            if all_cancelled {
+                break;
+            }
+            bridge.retired_reclaim_notify.notify_one();
+            assert!(
+                Instant::now() < wait_all,
+                "unacknowledged trunk flow cancellations did not survive timed-out batch and complete on retry"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 2. Continuous flow-drop notification pressure MUST NOT starve business heartbeat renewal!
+        let hb_before = server.state.lock().await.heartbeat_calls;
+        let (spam_stop_tx, spam_stop_rx) = watch::channel(false);
+        let spam_notify = Arc::clone(&bridge.retired_reclaim_notify);
+        let spam_task = tokio::spawn(async move {
+            while !*spam_stop_rx.borrow() {
+                spam_notify.notify_one();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        // With ttl_secs = 1 (MIN_HEARTBEAT_INTERVAL = 1s), heartbeat MUST still fire promptly
+        // despite continuous reclaim_notify wakeups every 2ms!
+        let wait_hb = Instant::now() + Duration::from_secs(2);
+        loop {
+            if server.state.lock().await.heartbeat_calls > hb_before {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_hb,
+                "continuous flow-drop reclaim notifications starved business heartbeat renewal!"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = spam_stop_tx.send(true);
+        let _ = spam_task.await;
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trunk_enabled_activates_bridge_when_socket_absent_enforces_binding_and_recovers() {
+        use crate::admission::AdmissionGate;
+        use crate::cage::LandingCageExecutor;
+        use crate::config::{Config, ROLE_INGRESS_RELAY};
+        use crate::reverse_tunnel::{ReverseTunnelClient, ReverseTunnelHub};
+        use crate::server::EdgeServer;
+        use ed25519_dalek::SigningKey;
+
+        // 1. Auto-detect (`enabled: None`) + `trunk_enabled: true` + missing socket path at startup
+        let dir = tempfile::tempdir().expect("tempdir");
+        let late_sock = dir.path().join("late-fabricd.sock");
+        assert!(!late_sock.exists());
+
+        let mut cfg = Config {
+            node_id: 7,
+            node_name: "ingress-7".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+            fabric: FabricIntegrationConfig {
+                enabled: None,
+                socket: late_sock.to_string_lossy().into_owned(),
+                auth_token: "late-start".into(),
+                trunk_enabled: true,
+                trunk_require_channel_binding: true,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        assert!(
+            cfg.fabric.should_activate(),
+            "trunk_enabled=true MUST activate FabricBridge even when enabled=None and socket is absent"
+        );
+
+        // Prove production entrypoint `FabricBridge::start_if_enabled(&cfg)` creates the bridge!
+        let prod_bridge = FabricBridge::start_if_enabled(&cfg)
+            .await
+            .expect("start_if_enabled must construct FabricBridge when trunk_enabled=true even if socket is absent");
+        assert!(prod_bridge.trunk_enabled());
+        assert!(prod_bridge.trunk_require_channel_binding());
+        assert!(!prod_bridge.is_registered().await);
+
+        // Verify mandatory BRT2 channel binding is enforced while socket is still missing!
+        let hub_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let client_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let mut hub_peers = HashMap::new();
+        hub_peers.insert(12i64, client_sk.verifying_key());
+        let mut client_peers = HashMap::new();
+        client_peers.insert(7i64, hub_sk.verifying_key());
+        let hub = ReverseTunnelHub::new(7, hub_sk, hub_peers);
+        let hub_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_probe.local_addr().unwrap();
+        drop(hub_probe);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn({
+            let h = Arc::clone(&hub);
+            let addr = hub_addr.to_string();
+            let rx = stop_rx.clone();
+            async move {
+                let _ = h.listen_and_serve(&addr, rx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ssrf_tmp = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let dummy_srv = EdgeServer::new(
+            cfg.clone(),
+            None,
+            AdmissionGate::new(None, None, None, 0, 0),
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf_tmp)),
+            ssrf_tmp,
+        );
+        let rev_client = ReverseTunnelClient::new_with_fabric_peer(
+            12,
+            client_sk,
+            hub_addr.to_string(),
+            Some("hyonix-hk".into()),
+            client_peers,
+            Some(Arc::clone(&prod_bridge)),
+        );
+        let rev_task = tokio::spawn({
+            let c = Arc::clone(&rev_client);
+            let svc = dummy_srv.service();
+            let rx = stop_rx.clone();
+            async move {
+                c.run(svc, rx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            hub.connected_node_ids().is_empty(),
+            "mandatory channel binding must refuse legacy v2 fallback while fabricd socket is absent"
+        );
+        let _ = stop_tx.send(true);
+        let _ = rev_task.await;
+        prod_bridge.shutdown().await;
+
+        // 2. Start EdgeServer with fast-backoff bridge while socket is absent -> once socket
+        //    appears later, `berth.h2c` MUST register automatically!
+        let fast_bridge = FabricBridge::start_with_timing(
+            cfg.fabric.clone(),
+            7,
+            "ingress-7",
+            Duration::from_millis(500),
+            Duration::from_millis(60),
+        )
+        .await
+        .expect("fast bridge created while socket absent");
+        let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let srv = EdgeServer::new_with_fabric(
+            cfg,
+            None,
+            AdmissionGate::new(None, None, None, 0, 0),
+            None,
+            None,
+            LandingCageExecutor::new(Arc::clone(&ssrf)),
+            ssrf,
+            Some(Arc::clone(&fast_bridge)),
+        );
+        let ln = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let bound_addr = ln.local_addr().unwrap();
+        let (srv_stop_tx, srv_stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&srv);
+            async move {
+                let _ = s.serve_listener(ln, srv_stop_rx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(fast_bridge.active_trunk_service_id("berth.h2c").await.is_none());
+
+        // Mock fabricd socket now appears on disk!
+        let server =
+            MockFabricServer::start_unix_at_path(late_sock, Some("late-start"), 60).await;
+        let wait_reg = Instant::now() + Duration::from_secs(3);
+        let sid = loop {
+            if let Some(sid) = fast_bridge.active_trunk_service_id("berth.h2c").await {
+                break sid;
+            }
+            assert!(
+                Instant::now() < wait_reg,
+                "berth.h2c did not auto-register after late-appearing fabricd Unix socket came up"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        {
+            let st = server.state.lock().await;
+            let (recorded_sid, reg) = st.trunk_services.get("berth.h2c").unwrap();
+            assert_eq!(recorded_sid, &sid);
+            assert_eq!(
+                reg.local_target,
+                TrunkLocalTarget::LoopbackTcp { addr: bound_addr }
+            );
+        }
+
+        let _ = srv_stop_tx.send(true);
+        let _ = srv_task.await;
+        fast_bridge.shutdown().await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trunk_flow_cancel_backlog_never_discards_unacked_drained_ids_and_drains_on_shutdown() {
+        let server = MockFabricServer::start_tcp(Some("backlog-tok"), 60).await;
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "backlog-tok".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        // Enqueue 1,056 pending cancellations (> old 1,024 cap) without notifying the background
+        // task yet, and configure a 700ms cancel delay + 503 so the first 32-ID batch times out!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::from_millis(700);
+            st.trunk_cancel_error = Some((503, "transient".into(), "slow cancel".into()));
+        }
+        let all_ids: Vec<String> = (1..=1056usize).map(|i| format!("{i:032x}")).collect();
+        let first_batch: Vec<String> = all_ids[..32].to_vec();
+        {
+            let mut q = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for fid in &all_ids {
+                q.push_back(fid.clone());
+            }
+            assert_eq!(q.len(), 1056);
+        }
+
+        // Run one reclamation pass: hits the 500ms batch timeout for all 32 drained IDs!
+        bridge.reclaim_pending_trunk_flow_cancels().await;
+        {
+            let q = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                q.len(),
+                1056,
+                "ALL 32 timed-out drained flow IDs MUST be restored under 1,056-item backlog"
+            );
+            for fid in &first_batch {
+                assert!(
+                    q.contains(fid),
+                    "drained unacked flow_id `{fid}` was dropped under backlog!"
+                );
+            }
+        }
+
+        // Clear cancel delay/error -> next reclamation pass completes the first 32 IDs cleanly!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::ZERO;
+            st.trunk_cancel_error = None;
+        }
+        bridge.reclaim_pending_trunk_flow_cancels().await;
+        {
+            let st = server.state.lock().await;
+            for fid in &first_batch {
+                assert!(
+                    st.trunk_cancelled_flows.contains(fid),
+                    "restored flow_id `{fid}` did not complete on retry"
+                );
+            }
+        }
+        assert_eq!(
+            bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1024
+        );
+
+        // Shutdown MUST drain and cancel ALL remaining 1,024 flow IDs cleanly!
+        bridge.shutdown().await;
+        {
+            let st = server.state.lock().await;
+            let cancelled: HashSet<&str> =
+                st.trunk_cancelled_flows.iter().map(String::as_str).collect();
+            assert_eq!(
+                cancelled.len(),
+                1056,
+                "shutdown must drain all remaining pending trunk flow cancellations"
+            );
+        }
+        server.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trunk_hard_exhausted_persists_as_hard_deny_even_after_socket_disappears() {
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_unix(Some("quota-rm"), 60).await;
+        let sock_path = PathBuf::from(&server.endpoint);
+        server.state.lock().await.hard_exhausted = true;
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "quota-rm".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+        assert!(bridge.is_hard_exhausted().await);
+
+        // Stop daemon AND delete Unix socket so `is_local_socket_missing()` is true!
+        server.stop().await;
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(!sock_path.exists());
+
+        let err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &FabricTransportIntent::TrunkAuthenticatedTls {
+                peer_node_id: "landing-hk".into(),
+                service_tag: "berth.h2c".into(),
+            },
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("cached hard_exhausted MUST still hard-deny even after socket disappears");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<FabricDialError>()),
+            Some(FabricDialError::TrunkHardDenied {
+                code: TrunkErrorCode::QuotaExhausted,
+                ..
+            })
+        ));
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            0,
+            "missing socket after hard quota exhaustion MUST NEVER fall back to direct TCP"
+        );
+
+        bridge.shutdown().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn trunk_business_auth_401_is_hard_deny_never_direct_fallback_and_recovers_on_valid_auth()
+    {
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let server = MockFabricServer::start_tcp(Some("expected-secret"), 60).await;
+        server
+            .state
+            .lock()
+            .await
+            .trunk_upstream_targets
+            .insert("berth.h2c".into(), echo_addr);
+
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "wrong-token".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(1),
+            Duration::from_millis(80),
+        )
+        .await
+        .expect("bridge created");
+        assert!(!bridge.is_registered().await);
+
+        let intent = FabricTransportIntent::TrunkAuthenticatedTls {
+            peer_node_id: "landing-hk".into(),
+            service_tag: "berth.h2c".into(),
+        };
+
+        // 1. HTTP 401 `invalid_auth_token` on `/v1/businesses/register` MUST hard-deny trunk dial
+        //    with PermissionDenied (`AuthorizationRevoked`) and ZERO direct TCP fallback!
+        let err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("HTTP 401 business registration MUST hard-deny trunk dial");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<FabricDialError>()),
+            Some(FabricDialError::TrunkHardDenied {
+                code: TrunkErrorCode::AuthorizationRevoked,
+                ..
+            })
+        ));
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            0,
+            "HTTP 401 business auth rejection MUST NEVER fall back to direct TCP"
+        );
+
+        // 2. Once credentials match again, subsequent registration clears `auth_rejected` and
+        //    trunk dialing recovers cleanly!
+        server.state.lock().await.expected_token = Some("wrong-token".into());
+        let wait_rec = Instant::now() + Duration::from_secs(3);
+        while !bridge.is_registered().await {
+            assert!(
+                Instant::now() < wait_rec,
+                "bridge did not recover after daemon token matched"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut dialed = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("trunk dial must recover after valid business registration");
+        assert!(dialed.is_trunk());
+        dialed.stream.write_all(b"auth").await.unwrap();
+        let mut b4 = [0u8; 4];
+        dialed.stream.read_exact(&mut b4).await.unwrap();
+        assert_eq!(&b4, b"auth");
+        drop(dialed);
+
+        bridge.shutdown().await;
+        server.stop().await;
+        let _ = stop_echo.send(true);
+    }
+
+    #[tokio::test]
+    async fn trunk_shutdown_synchronizes_overlapping_in_flight_cancel_batch() {
+        let server = MockFabricServer::start_tcp(Some("sd-sync"), 60).await;
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "sd-sync".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge started");
+
+        // Configure a slow cancel + 503 during the overlapping reclamation pass so in-flight IDs
+        // cannot be marked cancelled before `shutdown()` overlaps!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::from_millis(600);
+            st.trunk_cancel_error = Some((503, "transient".into(), "slow in-flight cancel".into()));
+        }
+        let ids: Vec<String> = (1..=16usize).map(|i| format!("{i:032x}")).collect();
+        {
+            let mut q = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for fid in &ids {
+                q.push_back(fid.clone());
+            }
+        }
+
+        // Launch an overlapping reclamation pass (drains all 16 IDs into `in_flight`!).
+        let reclaim_task = tokio::spawn({
+            let fb = Arc::clone(&bridge);
+            async move {
+                fb.reclaim_pending_trunk_flow_cancels().await;
+            }
+        });
+        // Wait until the reclamation pass has drained the batch into `in_flight`.
+        let wait_inflight = Instant::now() + Duration::from_secs(1);
+        loop {
+            let inflight_len = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .len();
+            if inflight_len == ids.len() {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_inflight,
+                "reclamation pass did not enter in-flight state"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Now clear the transient cancel fault and immediately call `shutdown()` WHILE the
+        // reclamation pass holds all 16 IDs in-flight!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::ZERO;
+            st.trunk_cancel_error = None;
+        }
+        bridge.shutdown().await;
+        let _ = reclaim_task.await;
+
+        let cancelled: HashSet<String> = server
+            .state
+            .lock()
+            .await
+            .trunk_cancelled_flows
+            .iter()
+            .cloned()
+            .collect();
+        for fid in &ids {
+            assert!(
+                cancelled.contains(fid),
+                "shutdown missed overlapping in-flight trunk flow cancellation `{fid}`!"
+            );
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trunk_legacy_fallback_rechecks_auth_rejected_and_hard_exhausted_before_direct_tcp() {
+        let (echo_addr, echo_hits, stop_echo) = spawn_echo_server().await;
+        let intent = FabricTransportIntent::TrunkAuthenticatedTls {
+            peer_node_id: "landing-hk".into(),
+            service_tag: "berth.h2c".into(),
+        };
+
+        // Case 1: trunk returns `trunk_unavailable` -> legacy fallback hits `business_not_found` ->
+        // business re-registration returns HTTP 401 `invalid_auth_token` -> MUST return
+        // `PermissionDenied` (`AuthorizationRevoked`) with ZERO direct TCP connections!
+        let server_auth = MockFabricServer::start_tcp(Some("tok-1"), 60).await;
+        let bridge_auth = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server_auth.endpoint.clone(),
+                auth_token: "tok-1".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge_auth started");
+        assert!(bridge_auth.is_registered().await);
+
+        {
+            let mut st = server_auth.state.lock().await;
+            st.trunk_dial_error = Some((
+                503,
+                "trunk_unavailable".into(),
+                "trunk temporarily unavailable".into(),
+            ));
+            // Drop registered business + inject HTTP 401 on `/v1/businesses/register` so trunk
+            // returns `503 trunk_unavailable`, legacy `/v1/routes/register` returns
+            // `404 business_not_found`, and business re-registration hits HTTP 401!
+            st.businesses.clear();
+            st.register_business_error = Some((
+                401,
+                "invalid_auth_token".into(),
+                "business token revoked".into(),
+            ));
+        }
+        let err_auth = dial_stream_with_intent_tracked(
+            Some(&bridge_auth),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("legacy fallback hitting 401 during trunk dial MUST hard-deny direct TCP");
+        assert_eq!(err_auth.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            err_auth
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<FabricDialError>()),
+            Some(FabricDialError::TrunkHardDenied {
+                code: TrunkErrorCode::AuthorizationRevoked,
+                ..
+            })
+        ));
+        assert!(bridge_auth.is_auth_rejected());
+        {
+            let st = server_auth.state.lock().await;
+            assert_eq!(st.trunk_dial_calls, 1, "must have attempted trunk dial first");
+            assert_eq!(
+                st.register_route_calls, 1,
+                "must have entered legacy fallback route registration before hitting 401"
+            );
+        }
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            0,
+            "trunk fallback hitting 401 auth rejection must NEVER dial direct TCP"
+        );
+        bridge_auth.shutdown().await;
+        server_auth.stop().await;
+
+        // Case 2: trunk returns `trunk_unavailable` -> legacy `/v1/routes/register` returns HTTP 429
+        // quota exhaustion -> sets `hard_exhausted` -> MUST return `PermissionDenied`
+        // (`QuotaExhausted`) with ZERO direct TCP connections!
+        let server_quota = MockFabricServer::start_tcp(Some("tok-2"), 60).await;
+        let bridge_quota = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server_quota.endpoint.clone(),
+                auth_token: "tok-2".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("bridge_quota started");
+        assert!(bridge_quota.is_registered().await);
+
+        {
+            let mut st = server_quota.state.lock().await;
+            st.trunk_dial_error = Some((
+                503,
+                "trunk_unavailable".into(),
+                "trunk temporarily unavailable".into(),
+            ));
+            st.reject_routes_with = Some((
+                429,
+                "quota_exhausted".into(),
+                "carrier monthly quota hard-exhausted".into(),
+            ));
+        }
+        let err_quota = dial_stream_with_intent_tracked(
+            Some(&bridge_quota),
+            "berth-hop-7",
+            "landing-hk",
+            &echo_addr.to_string(),
+            LinkDirection::Unidirectional,
+            NetworkScope::PrivateIntranet,
+            &intent,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("legacy fallback hitting 429 quota exhaustion during trunk dial MUST hard-deny direct TCP");
+        assert_eq!(err_quota.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            err_quota
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<FabricDialError>()),
+            Some(FabricDialError::TrunkHardDenied {
+                code: TrunkErrorCode::QuotaExhausted,
+                ..
+            })
+        ));
+        assert_eq!(
+            echo_hits.load(Ordering::Relaxed),
+            0,
+            "trunk fallback hitting 429 quota exhaustion must NEVER dial direct TCP"
+        );
+
+        bridge_quota.shutdown().await;
+        server_quota.stop().await;
         let _ = stop_echo.send(true);
     }
 }

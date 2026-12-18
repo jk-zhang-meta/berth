@@ -189,20 +189,27 @@ async fn main() -> Result<()> {
     let fabric = FabricBridge::start_if_enabled(&cfg).await;
 
     let rev_hub = if !cfg.reverse_tunnel_hub_addr.trim().is_empty() {
-        Some(ReverseTunnelHub::new(
+        let hub = ReverseTunnelHub::new(
             cfg.node_id,
             node_priv.clone(),
             initial_peer_keys.clone(),
-        ))
+        );
+        let require_binding = cfg.fabric.trunk_require_channel_binding
+            || fabric
+                .as_deref()
+                .is_some_and(|fb| fb.trunk_require_channel_binding());
+        hub.set_require_trunk_binding(require_binding);
+        Some(hub)
     } else {
         None
     };
 
     let rev_client = if !cfg.reverse_tunnel_dial_addr.trim().is_empty() {
-        Some(ReverseTunnelClient::new_with_fabric(
+        Some(ReverseTunnelClient::new_with_fabric_peer(
             cfg.node_id,
             node_priv.clone(),
             cfg.reverse_tunnel_dial_addr.clone(),
+            cfg.fabric.trunk_hub_peer_node_id.clone(),
             initial_peer_keys,
             fabric.clone(),
         ))
@@ -442,6 +449,19 @@ async fn main() -> Result<()> {
 
     // 7. Reverse-Tunnel Hub (Transit role).
     if let Some(hub) = rev_hub {
+        if let Some(ref fb) = fabric
+            && fb.trunk_enabled()
+        {
+            let hub_trunk = Arc::clone(&hub);
+            let fb_trunk = Arc::clone(fb);
+            let service_tag = fb.trunk_brt2_service_tag().to_owned();
+            let rx_trunk = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                hub_trunk
+                    .run_trunk_accept_loop(fb_trunk, service_tag, rx_trunk)
+                    .await;
+            }));
+        }
         let listen = cfg.reverse_tunnel_hub_addr.clone();
         let rx = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {

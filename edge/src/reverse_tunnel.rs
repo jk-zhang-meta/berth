@@ -27,16 +27,25 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 
 use crate::config::normalize_listen_addr;
 use crate::fabric::{
-    EarlyDropFeedback, FabricBridge, FabricRouteInstance, dial_tcp_with_fallback_tracked,
-    make_destination_route_id, tune_tcp_stream,
+    EarlyDropFeedback, FabricBridge, FabricRouteInstance, FabricStream, FabricStreamLease,
+    FabricTransportIntent, ct_eq_32, decode_channel_binding_hex, dial_stream_with_intent_tracked,
+    make_intent_route_id,
 };
 use crate::proto::{NonceGuard, now_unix};
-use fabric_proto::{LinkDirection, NetworkScope};
+use fabric_proto::{
+    AcceptTrunkRequest, LinkDirection, NetworkScope, RegisterTrunkServiceRequest,
+    TrunkLocalTarget, TrunkProtectionMode,
+};
 
 pub type EdgeBody = BoxBody<Bytes, hyper::Error>;
 
 const BRT2_MAGIC: &[u8; 4] = b"BRT2";
 const BRT2_VERSION: u8 = 2;
+/// Opt-in BRT2 version carrying a mandatory in-tunnel encrypted HarborFabric channel-binding `C`
+/// verification exchange immediately after AEAD establishment and before HTTP/2 traffic (§5.2).
+const BRT2_VERSION_TRUNK_BOUND: u8 = 3;
+const BRT2_CHANNEL_BINDING_MAGIC: &[u8; 8] = b"HFT1-CB\0";
+const BRT2_CHANNEL_BINDING_FRAME_LEN: usize = 8 + 32; // 40 bytes inside AEAD
 const BRT2_CLIENT_HELLO_LEN: usize = 4 + 1 + 8 + 8 + 8 + 16 + 32 + 64; // 141 bytes
 const BRT2_SERVER_HELLO_LEN: usize = 4 + 1 + 8 + 32 + 64; // 109 bytes
 const BRT2_MAX_RECORD_PLAIN: usize = 16 * 1024;
@@ -86,7 +95,7 @@ fn make_nonce(seq: u64) -> [u8; 12] {
 }
 
 struct Brt2AeadStream {
-    io: TcpStream,
+    io: FabricStream,
     tx_cipher: ChaCha20Poly1305,
     rx_cipher: ChaCha20Poly1305,
     tx_seq: u64,
@@ -99,7 +108,7 @@ struct Brt2AeadStream {
 }
 
 impl Brt2AeadStream {
-    fn new(io: TcpStream, tx_key: [u8; 32], rx_key: [u8; 32]) -> Self {
+    fn new(io: FabricStream, tx_key: [u8; 32], rx_key: [u8; 32]) -> Self {
         Self {
             io,
             tx_cipher: ChaCha20Poly1305::new(Key::from_slice(&tx_key)),
@@ -288,6 +297,79 @@ impl AsyncWrite for Brt2AeadStream {
     }
 }
 
+async fn client_exchange_channel_binding(
+    stream: &mut Brt2AeadStream,
+    local_c: &[u8; 32],
+) -> Result<(), ReverseTunnelError> {
+    let mut frame = [0u8; BRT2_CHANNEL_BINDING_FRAME_LEN];
+    frame[0..8].copy_from_slice(BRT2_CHANNEL_BINDING_MAGIC);
+    frame[8..40].copy_from_slice(local_c);
+    stream
+        .write_all(&frame)
+        .await
+        .map_err(|e| ReverseTunnelError::Handshake(format!("write BRT2 channel binding: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| ReverseTunnelError::Handshake(format!("flush BRT2 channel binding: {e}")))?;
+
+    let mut peer_frame = [0u8; BRT2_CHANNEL_BINDING_FRAME_LEN];
+    stream.read_exact(&mut peer_frame).await.map_err(|e| {
+        ReverseTunnelError::Handshake(format!("read hub BRT2 channel binding: {e}"))
+    })?;
+    if &peer_frame[0..8] != BRT2_CHANNEL_BINDING_MAGIC {
+        return Err(ReverseTunnelError::Handshake(
+            "invalid hub BRT2 channel binding frame magic".into(),
+        ));
+    }
+    let peer_c: [u8; 32] = peer_frame[8..40].try_into().unwrap();
+    if !ct_eq_32(&peer_c, local_c) {
+        return Err(ReverseTunnelError::Handshake(
+            "BRT2 HarborFabric channel binding C mismatch (client abort)".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn server_exchange_channel_binding(
+    stream: &mut Brt2AeadStream,
+    expected_c: Option<&[u8; 32]>,
+) -> Result<(), ReverseTunnelError> {
+    let Some(local_c) = expected_c else {
+        return Err(ReverseTunnelError::Handshake(
+            "BRT2 peer requested Fabric channel binding without local trunk context".into(),
+        ));
+    };
+    let mut peer_frame = [0u8; BRT2_CHANNEL_BINDING_FRAME_LEN];
+    stream.read_exact(&mut peer_frame).await.map_err(|e| {
+        ReverseTunnelError::Handshake(format!("read client BRT2 channel binding: {e}"))
+    })?;
+    if &peer_frame[0..8] != BRT2_CHANNEL_BINDING_MAGIC {
+        return Err(ReverseTunnelError::Handshake(
+            "invalid client BRT2 channel binding frame magic".into(),
+        ));
+    }
+    let peer_c: [u8; 32] = peer_frame[8..40].try_into().unwrap();
+    if !ct_eq_32(&peer_c, local_c) {
+        return Err(ReverseTunnelError::Handshake(
+            "BRT2 HarborFabric channel binding C mismatch (hub abort)".into(),
+        ));
+    }
+
+    let mut reply = [0u8; BRT2_CHANNEL_BINDING_FRAME_LEN];
+    reply[0..8].copy_from_slice(BRT2_CHANNEL_BINDING_MAGIC);
+    reply[8..40].copy_from_slice(local_c);
+    stream
+        .write_all(&reply)
+        .await
+        .map_err(|e| ReverseTunnelError::Handshake(format!("write hub BRT2 channel binding: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| ReverseTunnelError::Handshake(format!("flush hub BRT2 channel binding: {e}")))?;
+    Ok(())
+}
+
 struct TunnelEntry {
     generation: u64,
     sender: SendRequest<EdgeBody>,
@@ -304,6 +386,7 @@ pub struct ReverseTunnelHub {
     nonce_guard: NonceGuard,
     tunnels: RwLock<HashMap<i64, TunnelEntry>>,
     handshake_wait: Duration,
+    require_trunk_binding: AtomicBool,
 }
 
 impl ReverseTunnelHub {
@@ -319,7 +402,15 @@ impl ReverseTunnelHub {
             nonce_guard: NonceGuard::default_guard(),
             tunnels: RwLock::new(HashMap::new()),
             handshake_wait: Duration::from_secs(10),
+            require_trunk_binding: AtomicBool::new(false),
         })
+    }
+
+    /// Configures whether all incoming connections on this hub must complete the in-tunnel
+    /// HarborFabric channel-binding `C` verification exchange. Trunk-accepted connections ALWAYS
+    /// enforce `C` verification regardless of this flag.
+    pub fn set_require_trunk_binding(&self, required: bool) {
+        self.require_trunk_binding.store(required, Ordering::Release);
     }
 
     pub fn update_peer_keys(&self, updates: HashMap<i64, VerifyingKey>) {
@@ -454,15 +545,33 @@ impl ReverseTunnelHub {
 
     async fn handshake_server(
         &self,
-        conn: &mut TcpStream,
-    ) -> Result<(i64, u64, [u8; 32], [u8; 32]), ReverseTunnelError> {
+        conn: &mut FabricStream,
+        expected_binding: Option<&[u8; 32]>,
+    ) -> Result<(i64, u64, [u8; 32], [u8; 32], bool), ReverseTunnelError> {
         let mut ch = [0u8; BRT2_CLIENT_HELLO_LEN];
         conn.read_exact(&mut ch)
             .await
             .map_err(|e| ReverseTunnelError::Handshake(format!("read client hello: {e}")))?;
-        if &ch[0..4] != BRT2_MAGIC || ch[4] != BRT2_VERSION {
+        let version = ch[4];
+        if &ch[0..4] != BRT2_MAGIC
+            || (version != BRT2_VERSION && version != BRT2_VERSION_TRUNK_BOUND)
+        {
             return Err(ReverseTunnelError::Handshake(
                 "invalid BRT2 magic/version (plaintext BRT1 rejected)".into(),
+            ));
+        }
+        let wants_binding = version == BRT2_VERSION_TRUNK_BOUND;
+        let must_bind =
+            expected_binding.is_some() || self.require_trunk_binding.load(Ordering::Acquire);
+        if must_bind && !wants_binding {
+            return Err(ReverseTunnelError::Handshake(
+                "BRT2 peer omitted required HarborFabric channel binding C (downgrade rejected)"
+                    .into(),
+            ));
+        }
+        if wants_binding && expected_binding.is_none() {
+            return Err(ReverseTunnelError::Handshake(
+                "BRT2 peer requested Fabric channel binding without local trunk context".into(),
             ));
         }
         let node_id = i64::from_be_bytes(ch[5..13].try_into().unwrap());
@@ -511,7 +620,7 @@ impl ReverseTunnelHub {
 
         let mut sh = [0u8; BRT2_SERVER_HELLO_LEN];
         sh[0..4].copy_from_slice(BRT2_MAGIC);
-        sh[4] = BRT2_VERSION;
+        sh[4] = version;
         sh[5..13].copy_from_slice(&self.hub_node_id.to_be_bytes());
         sh[13..45].copy_from_slice(s_pk.as_bytes());
         sh[45..109].copy_from_slice(&hub_sig.to_bytes());
@@ -524,14 +633,182 @@ impl ReverseTunnelHub {
 
         let (c2s_key, s2c_key) = derive_brt2_keys(shared.as_bytes(), &ch, &sh);
         // Hub sends with s2c_key and receives with c2s_key.
-        Ok((node_id, generation, s2c_key, c2s_key))
+        Ok((node_id, generation, s2c_key, c2s_key, wants_binding))
     }
 
-    async fn accept_one(self: Arc<Self>, mut conn: TcpStream, peer: std::net::SocketAddr) {
-        tune_tcp_stream(&conn);
-        let (node_id, generation, tx_key, rx_key) = match tokio::time::timeout(
+    async fn accept_one(self: Arc<Self>, conn: TcpStream, peer: std::net::SocketAddr) {
+        self.accept_one_inner(FabricStream::Tcp(conn), peer, None, None)
+            .await;
+    }
+
+    /// Accepts an incoming BRT2 reverse-tunnel stream delivered over HarborFabric `passthrough_splice`
+    /// trunk (via either default `unix://` UDS or loopback `tcp://` attachment), enforcing
+    /// constant-time verification of the authenticated 32-byte channel binding `C` inside the
+    /// encrypted BRT2 AEAD tunnel BEFORE releasing any HTTP/2 traffic (§5.2).
+    pub async fn accept_trunk_connection(
+        self: Arc<Self>,
+        conn: FabricStream,
+        peer: std::net::SocketAddr,
+        expected_channel_binding: [u8; 32],
+        stream_lease: Option<FabricStreamLease>,
+    ) {
+        self.accept_one_inner(conn, peer, Some(expected_channel_binding), stream_lease)
+            .await;
+    }
+
+    /// Registers a terminal-local `AcceptPull` trunk service for `service_tag`
+    /// (`mode: passthrough_splice`) and claims incoming BRT2 trunk flows with authenticated `C`
+    /// channel-binding enforcement until `shutdown` fires.
+    pub async fn run_trunk_accept_loop(
+        self: Arc<Self>,
+        fabric: Arc<FabricBridge>,
+        service_tag: String,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let mut backoff = Duration::from_millis(200);
+        let max_backoff = Duration::from_secs(5);
+
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let reg_req = RegisterTrunkServiceRequest {
+                business_id: fabric.business_id().to_owned(),
+                tenant_id: String::new(),
+                service_tag: service_tag.clone(),
+                local_target: TrunkLocalTarget::AcceptPull,
+                permitted_modes: vec![TrunkProtectionMode::PassthroughSplice],
+                max_lanes: 1,
+                one_shot: false,
+                ttl_secs: 60,
+                authorization_ref: None,
+            };
+            let service_id = match fabric.register_trunk_service(&reg_req).await {
+                Ok(resp) => {
+                    backoff = Duration::from_millis(200);
+                    info!(
+                        service_tag = %resp.service_tag,
+                        service_id = %resp.service_id,
+                        "registered HarborFabric BRT2 AcceptPull trunk service"
+                    );
+                    resp.service_id
+                }
+                Err(e) => {
+                    warn!(
+                        service_tag = %service_tag,
+                        error = %e,
+                        "HarborFabric BRT2 trunk service registration deferred; retrying"
+                    );
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() { return; }
+                        }
+                        _ = tokio::time::sleep(backoff) => {
+                            backoff = (backoff * 2).min(max_backoff);
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            loop {
+                if *shutdown.borrow() {
+                    return;
+                }
+                let active_service_id = fabric
+                    .active_trunk_service_id(&service_tag)
+                    .await
+                    .unwrap_or_else(|| service_id.clone());
+                let accept_req = AcceptTrunkRequest {
+                    business_id: fabric.business_id().to_owned(),
+                    tenant_id: None,
+                    service_id: active_service_id,
+                    service_tag: service_tag.clone(),
+                    flow_id: None,
+                    wait_timeout_ms: 5_000,
+                    authorization_ref: None,
+                };
+                let accept_fut = fabric.accept_trunk(
+                    &accept_req,
+                    std::time::Instant::now() + Duration::from_secs(7),
+                );
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() { return; }
+                    }
+                    res = accept_fut => {
+                        match res {
+                            Ok((dialed, accepted)) => {
+                                if accepted.mode != TrunkProtectionMode::PassthroughSplice {
+                                    warn!(
+                                        flow_id = %accepted.flow_id,
+                                        mode = ?accepted.mode,
+                                        "rejecting BRT2 trunk flow with unexpected protection mode"
+                                    );
+                                    drop(dialed);
+                                    continue;
+                                }
+                                match decode_channel_binding_hex(&accepted.channel_binding_hex) {
+                                    Ok(expected_c) => {
+                                        let peer = dialed
+                                            .stream
+                                            .peer_socket_addr()
+                                            .unwrap_or_else(|| {
+                                                std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+                                            });
+                                        let hub = Arc::clone(&self);
+                                        tokio::spawn(async move {
+                                            hub.accept_trunk_connection(
+                                                dialed.stream,
+                                                peer,
+                                                expected_c,
+                                                dialed.stream_lease,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            flow_id = %accepted.flow_id,
+                                            error = %err,
+                                            "rejecting BRT2 trunk flow with missing/malformed channel_binding_hex"
+                                        );
+                                        drop(dialed);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if e.is_hard_deny() {
+                                    warn!(
+                                        service_tag = %service_tag,
+                                        error = %e,
+                                        "HarborFabric BRT2 trunk accept hard-denied; backing off"
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                } else {
+                                    // Timeout / transient error -> re-register if service expired.
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn accept_one_inner(
+        self: Arc<Self>,
+        mut conn: FabricStream,
+        peer: std::net::SocketAddr,
+        expected_binding: Option<[u8; 32]>,
+        stream_lease: Option<FabricStreamLease>,
+    ) {
+        let _stream_lease = stream_lease;
+        conn.tune_if_tcp();
+        let (node_id, generation, tx_key, rx_key, wants_binding) = match tokio::time::timeout(
             self.handshake_wait,
-            self.handshake_server(&mut conn),
+            self.handshake_server(&mut conn, expected_binding.as_ref()),
         )
         .await
         {
@@ -546,7 +823,25 @@ impl ReverseTunnelHub {
             }
         };
 
-        let aead_stream = Brt2AeadStream::new(conn, tx_key, rx_key);
+        let mut aead_stream = Brt2AeadStream::new(conn, tx_key, rx_key);
+        if wants_binding {
+            match tokio::time::timeout(
+                self.handshake_wait,
+                server_exchange_channel_binding(&mut aead_stream, expected_binding.as_ref()),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!("reverse_tunnel Fabric channel binding rejected node_id={node_id} peer={peer}: {e}");
+                    return;
+                }
+                Err(_) => {
+                    warn!("reverse_tunnel Fabric channel binding timeout node_id={node_id} peer={peer}");
+                    return;
+                }
+            }
+        }
         let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         h2_builder
             .timer(TokioTimer::new())
@@ -618,6 +913,7 @@ pub struct ReverseTunnelClient {
     node_id: i64,
     priv_key: SigningKey,
     hub_addr: String,
+    hub_peer_node_id: RwLock<Option<String>>,
     peer_keys: RwLock<HashMap<i64, VerifyingKey>>,
     generation: AtomicU64,
     connected: AtomicBool,
@@ -641,6 +937,19 @@ impl ReverseTunnelClient {
         peer_keys: HashMap<i64, VerifyingKey>,
         fabric: Option<Arc<FabricBridge>>,
     ) -> Arc<Self> {
+        Self::new_with_fabric_peer(node_id, priv_key, hub_addr, None, peer_keys, fabric)
+    }
+
+    /// Constructs a `ReverseTunnelClient` with an explicit remote HarborFabric hub `peer_node_id`
+    /// used when dialing via `FabricTransportIntent::TrunkOpaque` (§5.2).
+    pub fn new_with_fabric_peer(
+        node_id: i64,
+        priv_key: SigningKey,
+        hub_addr: String,
+        hub_peer_node_id: Option<String>,
+        peer_keys: HashMap<i64, VerifyingKey>,
+        fabric: Option<Arc<FabricBridge>>,
+    ) -> Arc<Self> {
         // Seed initial generation from current unix milliseconds so restarts ALWAYS
         // produce a strictly higher generation than any previous process run!
         let seed_gen = SystemTime::now()
@@ -652,11 +961,19 @@ impl ReverseTunnelClient {
             node_id,
             priv_key,
             hub_addr,
+            hub_peer_node_id: RwLock::new(hub_peer_node_id),
             peer_keys: RwLock::new(peer_keys),
             generation: AtomicU64::new(seed_gen),
             connected: AtomicBool::new(false),
             fabric,
         })
+    }
+
+    pub fn set_hub_peer_node_id(&self, peer_node_id: Option<String>) {
+        *self
+            .hub_peer_node_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = peer_node_id;
     }
 
     pub fn update_peer_keys(&self, updates: HashMap<i64, VerifyingKey>) {
@@ -768,26 +1085,73 @@ impl ReverseTunnelClient {
             ));
         }
 
-        let route_id = make_destination_route_id(
+        let explicit_hub_peer = self
+            .hub_peer_node_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let intent = self
+            .fabric
+            .as_deref()
+            .map(|fb| fb.resolve_trunk_brt2_intent(explicit_hub_peer.as_deref(), &self.hub_addr))
+            .unwrap_or(FabricTransportIntent::ExistingRoute);
+        let target_node_id = intent
+            .peer_and_service()
+            .map(|(peer, _)| peer)
+            .unwrap_or("berth-rev-hub");
+        let route_id = make_intent_route_id(
             &format!("berth-rev-hub-{}", self.node_id),
-            "berth-rev-hub",
+            target_node_id,
             &self.hub_addr,
             LinkDirection::Unidirectional,
             NetworkScope::ReverseTunnel,
+            &intent,
         );
-        let dialed = match dial_tcp_with_fallback_tracked(
+        let dialed = match dial_stream_with_intent_tracked(
             self.fabric.as_deref(),
             &route_id,
-            "berth-rev-hub",
+            target_node_id,
             &self.hub_addr,
             LinkDirection::Unidirectional,
             NetworkScope::ReverseTunnel,
+            &intent,
+            None,
             Duration::from_secs(10),
         )
         .await
         {
             Ok(d) => d,
             Err(e) => return ConnectOutcome::DialOrHandshakeError(e.into()),
+        };
+        let expected_channel_binding = if dialed.is_trunk() {
+            match dialed.trunk_channel_binding_bytes() {
+                Some(Ok(c)) => Some(c),
+                Some(Err(err)) => {
+                    return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                        "BRT2 trunk-opaque flow missing/malformed channel_binding_hex: {err}"
+                    ));
+                }
+                None => {
+                    return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                        "BRT2 trunk-opaque flow missing Fabric channel binding context"
+                    ));
+                }
+            }
+        } else if self
+            .fabric
+            .as_deref()
+            .is_some_and(|fb| fb.trunk_require_channel_binding())
+        {
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "BRT2 trunk channel binding required by policy, refusing non-trunk fallback"
+            ));
+        } else {
+            None
+        };
+        let brt2_version = if expected_channel_binding.is_some() {
+            BRT2_VERSION_TRUNK_BOUND
+        } else {
+            BRT2_VERSION
         };
         let fabric_route = dialed.fabric_route;
         let stream_lease = dialed.stream_lease;
@@ -805,7 +1169,7 @@ impl ReverseTunnelClient {
 
         let mut ch = [0u8; BRT2_CLIENT_HELLO_LEN];
         ch[0..4].copy_from_slice(BRT2_MAGIC);
-        ch[4] = BRT2_VERSION;
+        ch[4] = brt2_version;
         ch[5..13].copy_from_slice(&self.node_id.to_be_bytes());
         ch[13..21].copy_from_slice(&gen_id.to_be_bytes());
         ch[21..29].copy_from_slice(&ts.to_be_bytes());
@@ -871,7 +1235,7 @@ impl ReverseTunnelClient {
                     .await;
             }
         }
-        if &sh[0..4] != BRT2_MAGIC || sh[4] != BRT2_VERSION {
+        if &sh[0..4] != BRT2_MAGIC || sh[4] != brt2_version {
             return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
                 "invalid BRT2 server hello magic/version"
             ));
@@ -917,7 +1281,27 @@ impl ReverseTunnelClient {
         }
         let (c2s_key, s2c_key) = derive_brt2_keys(shared.as_bytes(), &ch, &sh);
         // Client sends with c2s_key and receives with s2c_key.
-        let aead_stream = Brt2AeadStream::new(conn, c2s_key, s2c_key);
+        let mut aead_stream = Brt2AeadStream::new(conn, c2s_key, s2c_key);
+        if let Some(ref local_c) = expected_channel_binding {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                client_exchange_channel_binding(&mut aead_stream, local_c),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                        "BRT2 Fabric channel binding verification failed: {e}"
+                    ));
+                }
+                Err(_) => {
+                    return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                        "BRT2 Fabric channel binding verification timed out"
+                    ));
+                }
+            }
+        }
 
         self.connected.store(true, Ordering::Release);
         info!(

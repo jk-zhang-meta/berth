@@ -13,8 +13,8 @@ use tracing::{info, warn};
 
 use crate::config::normalize_listen_addr;
 use crate::fabric::{
-    EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, dial_tcp_with_fallback_tracked,
-    make_destination_route_id, tune_tcp_stream,
+    EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, FabricTransportIntent,
+    dial_stream_with_intent_tracked, make_intent_route_id, tune_tcp_stream,
 };
 use crate::proto::{encode_bhe1, now_unix};
 
@@ -138,24 +138,36 @@ impl MgmtEntryProxy {
         };
         tune_tcp_stream(&client);
 
-        let route_id = make_destination_route_id(
+        let intent = self
+            .fabric
+            .as_deref()
+            .map(|fb| fb.resolve_trunk_mgmt_intent(&self.central_target))
+            .unwrap_or(FabricTransportIntent::ExistingRoute);
+        let target_node_id = intent
+            .peer_and_service()
+            .map(|(peer, _)| peer)
+            .unwrap_or("berth-central");
+        let route_id = make_intent_route_id(
             &format!("berth-mgmt-{}", self.node_id),
-            "berth-central",
+            target_node_id,
             &self.central_target,
             LinkDirection::Unidirectional,
             NetworkScope::PublicInternet,
+            &intent,
         );
         let Ok(preface) = encode_bhe1(&self.priv_key, self.node_id, peer_ip, now_unix()) else {
             return;
         };
 
-        let mut dialed = match dial_tcp_with_fallback_tracked(
+        let mut dialed = match dial_stream_with_intent_tracked(
             self.fabric.as_deref(),
             &route_id,
-            "berth-central",
+            target_node_id,
             &self.central_target,
             LinkDirection::Unidirectional,
             NetworkScope::PublicInternet,
+            &intent,
+            None,
             self.dial_timeout,
         )
         .await
@@ -180,13 +192,15 @@ impl MgmtEntryProxy {
             if !can_fast_retry {
                 return;
             }
-            dialed = match dial_tcp_with_fallback_tracked(
+            dialed = match dial_stream_with_intent_tracked(
                 self.fabric.as_deref(),
                 &route_id,
-                "berth-central",
+                target_node_id,
                 &self.central_target,
                 LinkDirection::Unidirectional,
                 NetworkScope::PublicInternet,
+                &intent,
+                None,
                 self.dial_timeout,
             )
             .await
@@ -202,10 +216,10 @@ impl MgmtEntryProxy {
         let fabric_route = dialed.fabric_route;
         let _stream_lease = dialed.stream_lease;
         let connected_at = dialed.connected_at;
-        let mut upstream = dialed.stream;
+        let upstream = dialed.stream;
 
         let (mut cr, mut cw) = client.split();
-        let (mut ur, mut uw) = upstream.split();
+        let (mut ur, mut uw) = tokio::io::split(upstream);
         let idle = self.idle_timeout;
 
         let c2u = async {
