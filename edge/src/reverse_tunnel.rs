@@ -26,7 +26,10 @@ use tracing::{info, warn};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 use crate::config::normalize_listen_addr;
-use crate::fabric::{FabricBridge, dial_tcp_with_fallback, make_destination_route_id};
+use crate::fabric::{
+    EarlyDropFeedback, FabricBridge, FabricRouteInstance, dial_tcp_with_fallback_tracked,
+    make_destination_route_id, tune_tcp_stream,
+};
 use crate::proto::{NonceGuard, now_unix};
 use fabric_proto::{LinkDirection, NetworkScope};
 
@@ -498,7 +501,7 @@ impl ReverseTunnelHub {
             return Err(ReverseTunnelError::Handshake("all-zero X25519 shared secret".into()));
         }
 
-        let ch_hash = Sha256::digest(&ch);
+        let ch_hash = Sha256::digest(ch);
         let mut sign_input = Vec::with_capacity(11 + 32 + 8 + 32);
         sign_input.extend_from_slice(b"BRT2-HUB-v2");
         sign_input.extend_from_slice(&ch_hash);
@@ -525,7 +528,7 @@ impl ReverseTunnelHub {
     }
 
     async fn accept_one(self: Arc<Self>, mut conn: TcpStream, peer: std::net::SocketAddr) {
-        let _ = conn.set_nodelay(true);
+        tune_tcp_stream(&conn);
         let (node_id, generation, tx_key, rx_key) = match tokio::time::timeout(
             self.handshake_wait,
             self.handshake_server(&mut conn),
@@ -680,19 +683,54 @@ impl ReverseTunnelClient {
         let base_backoff = Duration::from_millis(200);
         let max_backoff = Duration::from_secs(10);
         let mut backoff = base_backoff;
+        let mut fast_retry_available = true;
 
         loop {
             if *shutdown.borrow() {
                 return;
             }
-            match self.connect_once(service.clone(), shutdown.clone()).await {
-                Ok(()) => backoff = base_backoff,
-                Err(e) => {
-                    warn!("reverse_tunnel dial {} error: {e}", self.hub_addr);
+            let sleep_override = match self.connect_once(service.clone(), shutdown.clone()).await {
+                ConnectOutcome::SessionEnded => {
+                    backoff = base_backoff;
+                    fast_retry_available = true;
+                    None
                 }
-            }
+                ConnectOutcome::SessionError(e) => {
+                    warn!("reverse_tunnel session {} ended: {e}", self.hub_addr);
+                    backoff = base_backoff;
+                    fast_retry_available = true;
+                    None
+                }
+                ConnectOutcome::EarlyFabricDrop { err, feedback } => {
+                    warn!(
+                        "reverse_tunnel early HarborFabric upstream drop {} error: {err}",
+                        self.hub_addr
+                    );
+                    if fast_retry_available
+                        && feedback == EarlyDropFeedback::FastRetryRecommended
+                    {
+                        fast_retry_available = false;
+                        Some(fast_retry_delay())
+                    } else {
+                        None
+                    }
+                }
+                ConnectOutcome::DialOrHandshakeError(e) => {
+                    warn!("reverse_tunnel dial {} error: {e}", self.hub_addr);
+                    None
+                }
+            };
             if *shutdown.borrow() {
                 return;
+            }
+            if let Some(delay) = sleep_override {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() { return; }
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                continue;
             }
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -709,7 +747,7 @@ impl ReverseTunnelClient {
         &self,
         service: S,
         mut shutdown: watch::Receiver<bool>,
-    ) -> anyhow::Result<()>
+    ) -> ConnectOutcome
     where
         S: Service<Request<Incoming>, Response = Response<EdgeBody>, Error = std::convert::Infallible>
             + Clone
@@ -725,7 +763,9 @@ impl ReverseTunnelClient {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
         {
-            anyhow::bail!("waiting for peer public keys before BRT2 dial");
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "waiting for peer public keys before BRT2 dial"
+            ));
         }
 
         let route_id = make_destination_route_id(
@@ -735,7 +775,7 @@ impl ReverseTunnelClient {
             LinkDirection::Unidirectional,
             NetworkScope::ReverseTunnel,
         );
-        let mut conn = dial_tcp_with_fallback(
+        let dialed = match dial_tcp_with_fallback_tracked(
             self.fabric.as_deref(),
             &route_id,
             "berth-rev-hub",
@@ -744,8 +784,15 @@ impl ReverseTunnelClient {
             NetworkScope::ReverseTunnel,
             Duration::from_secs(10),
         )
-        .await?;
-        let _ = conn.set_nodelay(true);
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => return ConnectOutcome::DialOrHandshakeError(e.into()),
+        };
+        let fabric_route = dialed.fabric_route;
+        let stream_lease = dialed.stream_lease;
+        let connected_at = dialed.connected_at;
+        let mut conn = dialed.stream;
 
         let gen_id = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let mut sk_bytes = [0u8; 32];
@@ -767,42 +814,106 @@ impl ReverseTunnelClient {
         let c_sig = self.priv_key.sign(&ch[..77]);
         ch[77..141].copy_from_slice(&c_sig.to_bytes());
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let write_res = tokio::time::timeout(Duration::from_secs(10), async {
             conn.write_all(&ch).await?;
             conn.flush().await
         })
-        .await??;
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                drop(conn);
+                drop(stream_lease);
+                return self
+                    .classify_pre_handshake_drop(
+                        anyhow::Error::from(e),
+                        fabric_route.as_ref(),
+                        connected_at,
+                    )
+                    .await;
+            }
+            Err(e) => {
+                drop(conn);
+                drop(stream_lease);
+                return self
+                    .classify_pre_handshake_drop(
+                        anyhow::Error::from(e),
+                        fabric_route.as_ref(),
+                        connected_at,
+                    )
+                    .await;
+            }
+        }
 
         let mut sh = [0u8; BRT2_SERVER_HELLO_LEN];
-        tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut sh)).await??;
+        match tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut sh)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                drop(conn);
+                drop(stream_lease);
+                return self
+                    .classify_pre_handshake_drop(
+                        anyhow::Error::from(e),
+                        fabric_route.as_ref(),
+                        connected_at,
+                    )
+                    .await;
+            }
+            Err(e) => {
+                drop(conn);
+                drop(stream_lease);
+                return self
+                    .classify_pre_handshake_drop(
+                        anyhow::Error::from(e),
+                        fabric_route.as_ref(),
+                        connected_at,
+                    )
+                    .await;
+            }
+        }
         if &sh[0..4] != BRT2_MAGIC || sh[4] != BRT2_VERSION {
-            anyhow::bail!("invalid BRT2 server hello magic/version");
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "invalid BRT2 server hello magic/version"
+            ));
         }
         let hub_node_id = i64::from_be_bytes(sh[5..13].try_into().unwrap());
         let mut s_pub_bytes = [0u8; 32];
         s_pub_bytes.copy_from_slice(&sh[13..45]);
-        let hub_sig = Signature::from_slice(&sh[45..109])
-            .map_err(|_| anyhow::anyhow!("malformed hub ed25519 signature"))?;
+        let hub_sig = match Signature::from_slice(&sh[45..109]) {
+            Ok(s) => s,
+            Err(_) => {
+                return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                    "malformed hub ed25519 signature"
+                ));
+            }
+        };
 
-        let hub_vk = {
+        let Some(hub_vk) = ({
             let map = self.peer_keys.read().unwrap_or_else(|e| e.into_inner());
             map.get(&hub_node_id).copied()
-        }
-        .ok_or_else(|| anyhow::anyhow!("untrusted BRT2 hub node_id={hub_node_id}"))?;
+        }) else {
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "untrusted BRT2 hub node_id={hub_node_id}"
+            ));
+        };
 
-        let ch_hash = Sha256::digest(&ch);
+        let ch_hash = Sha256::digest(ch);
         let mut sign_input = Vec::with_capacity(11 + 32 + 8 + 32);
         sign_input.extend_from_slice(b"BRT2-HUB-v2");
         sign_input.extend_from_slice(&ch_hash);
         sign_input.extend_from_slice(&hub_node_id.to_be_bytes());
         sign_input.extend_from_slice(&s_pub_bytes);
-        hub_vk
-            .verify(&sign_input, &hub_sig)
-            .map_err(|_| anyhow::anyhow!("BRT2 hub ed25519 signature verification failed"))?;
+        if hub_vk.verify(&sign_input, &hub_sig).is_err() {
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "BRT2 hub ed25519 signature verification failed"
+            ));
+        }
 
         let shared = c_sk.diffie_hellman(&X25519PublicKey::from(s_pub_bytes));
         if shared.to_bytes().iter().all(|&b| b == 0) {
-            anyhow::bail!("all-zero X25519 shared secret");
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "all-zero X25519 shared secret"
+            ));
         }
         let (c2s_key, s2c_key) = derive_brt2_keys(shared.as_bytes(), &ch, &sh);
         // Client sends with c2s_key and receives with s2c_key.
@@ -820,18 +931,49 @@ impl ReverseTunnelClient {
             .keep_alive_interval(Some(Duration::from_secs(20)))
             .keep_alive_timeout(Duration::from_secs(10));
 
+        let _stream_lease = stream_lease;
         let conn_fut = h2_srv.serve_connection(TokioIo::new(aead_stream), service);
         tokio::select! {
             res = conn_fut => {
                 self.connected.store(false, Ordering::Release);
                 if let Err(e) = res {
-                    return Err(anyhow::anyhow!("h2 serve ended: {e}"));
+                    return ConnectOutcome::SessionError(anyhow::anyhow!("h2 serve ended: {e}"));
                 }
             }
             _ = shutdown.changed() => {
                 self.connected.store(false, Ordering::Release);
             }
         }
-        Ok(())
+        ConnectOutcome::SessionEnded
     }
+
+    async fn classify_pre_handshake_drop(
+        &self,
+        err: anyhow::Error,
+        fabric_route: Option<&FabricRouteInstance>,
+        connected_at: std::time::Instant,
+    ) -> ConnectOutcome {
+        if let (Some(fb), Some(instance)) = (self.fabric.as_deref(), fabric_route)
+            && connected_at.elapsed() < crate::fabric::EARLY_UPSTREAM_DROP_WINDOW
+        {
+            let feedback = fb.report_early_upstream_drop(instance).await;
+            return ConnectOutcome::EarlyFabricDrop { err, feedback };
+        }
+        ConnectOutcome::DialOrHandshakeError(err)
+    }
+}
+
+enum ConnectOutcome {
+    SessionEnded,
+    SessionError(anyhow::Error),
+    EarlyFabricDrop {
+        err: anyhow::Error,
+        feedback: EarlyDropFeedback,
+    },
+    DialOrHandshakeError(anyhow::Error),
+}
+
+fn fast_retry_delay() -> Duration {
+    let jitter_ms = u64::from(rand::rngs::OsRng.next_u32() % 31);
+    Duration::from_millis(100 + jitter_ms)
 }

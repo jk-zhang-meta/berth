@@ -19,11 +19,11 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand::RngCore;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio_boring::SslStream;
 use tokio_boring::client::{AsTarget, Connector as BoringConnector, Target as BoringTarget};
 use url::Url;
 
+use crate::fabric::FabricLeasedStream;
 use crate::proto::{SessionLeaseClaims, compute_websocket_accept};
 use crate::ssrf::{CompatSsrfGuard, SsrfError};
 
@@ -45,15 +45,57 @@ pub struct OAuthHttpResult {
     pub body: Vec<u8>,
 }
 
-struct OwnedTarget {
-    host: String,
-    port: u16,
+pub(crate) struct OwnedTarget {
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 impl AsTarget for OwnedTarget {
     fn as_target(&self) -> BoringTarget<'_> {
         BoringTarget::new(&self.host, self.port)
     }
+}
+
+/// Classifies whether a BoringSSL TLS handshake error represents a genuine pre-handshake raw
+/// transport drop (TCP EOF / reset / broken pipe behind `fabricd`'s loopback listener) rather
+/// than a clean TLS `close_notify` (`ErrorCode::ZERO_RETURN`) or TLS certificate/protocol alert
+/// (`ErrorCode::SSL`).
+pub(crate) fn is_retryable_boring_handshake_error(
+    code: Option<boring::ssl::ErrorCode>,
+    io_kind: Option<io::ErrorKind>,
+    msg: &str,
+) -> bool {
+    if matches!(
+        code,
+        Some(boring::ssl::ErrorCode::ZERO_RETURN | boring::ssl::ErrorCode::SSL)
+    ) {
+        return false;
+    }
+    if let Some(kind) = io_kind {
+        return matches!(
+            kind,
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+        );
+    }
+    if code == Some(boring::ssl::ErrorCode::SYSCALL) {
+        let lower = msg.to_ascii_lowercase();
+        return lower.contains("eof")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("connection aborted");
+    }
+    false
+}
+
+fn is_early_boring_transport_drop<S>(err: &tokio_boring::HandshakeError<S>) -> bool {
+    is_retryable_boring_handshake_error(
+        err.code(),
+        err.as_io_error().map(io::Error::kind),
+        &err.to_string(),
+    )
 }
 
 struct BrotliCertDecompressor;
@@ -308,21 +350,65 @@ impl LandingCageExecutor {
         st.h2_senders.remove(&key);
     }
 
-    async fn dial_validated_boring_tls(
+    pub(crate) async fn dial_validated_boring_tls(
         &self,
         host: &str,
         port: u16,
         connector: &BoringConnector<OwnedTarget>,
-    ) -> Result<SslStream<TcpStream>, UpstreamError> {
-        let tcp = self.guard.dial_validated_tcp(host, port).await?;
+    ) -> Result<SslStream<FabricLeasedStream>, UpstreamError> {
         let target = OwnedTarget {
             host: host.to_string(),
             port,
         };
-        tokio::time::timeout(Duration::from_secs(15), connector.connect(&target, tcp))
-            .await
-            .map_err(|_| UpstreamError::Http(format!("TLS handshake timeout {host}:{port}")))?
-            .map_err(|e| UpstreamError::Http(format!("TLS handshake {host}:{port}: {e}")))
+        let dialed = self.guard.dial_validated_tcp_tracked(host, port).await?;
+        let fabric_route = dialed.fabric_route.clone();
+        let connected_at = dialed.connected_at;
+        let leased_stream = dialed.into_leased_stream();
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            connector.connect(&target, leased_stream),
+        )
+        .await
+        {
+            Ok(Ok(tls)) => Ok(tls),
+            Ok(Err(err)) => {
+                // Pre-handshake BoringSSL transport EOF/reset on a `fabricd`-backed socket: zero
+                // application bytes were ever sent, so reporting the exact failed route instance
+                // and performing a single pre-handshake retry on the refreshed route is safe.
+                // Drop `err` (releasing the failed socket's `FabricStreamLease`) BEFORE reporting
+                // so idle daemon listeners are reclaimed immediately without waiting on drop order.
+                let is_transport_drop = is_early_boring_transport_drop(&err);
+                let err_msg = err.to_string();
+                drop(err);
+                if is_transport_drop
+                    && self
+                        .guard
+                        .report_early_fabric_egress_drop(fabric_route.as_ref(), connected_at)
+                        .await
+                {
+                    let retry_stream = self
+                        .guard
+                        .dial_validated_tcp_tracked(host, port)
+                        .await?
+                        .into_leased_stream();
+                    return tokio::time::timeout(
+                        Duration::from_secs(15),
+                        connector.connect(&target, retry_stream),
+                    )
+                    .await
+                    .map_err(|_| {
+                        UpstreamError::Http(format!("TLS handshake timeout {host}:{port}"))
+                    })?
+                    .map_err(|e| UpstreamError::Http(format!("TLS handshake {host}:{port}: {e}")));
+                }
+                Err(UpstreamError::Http(format!(
+                    "TLS handshake {host}:{port}: {err_msg}"
+                )))
+            }
+            Err(_) => Err(UpstreamError::Http(format!(
+                "TLS handshake timeout {host}:{port}"
+            ))),
+        }
     }
 
     /// Executes an SSRF-guarded HTTP/2 (with HTTP/1.1 fallback) request over BoringSSL
@@ -470,7 +556,11 @@ impl LandingCageExecutor {
                     }
                 }
             } else {
-                let tcp = self.guard.dial_validated_tcp(&host, port).await?;
+                let tcp = self
+                    .guard
+                    .dial_validated_tcp_tracked(&host, port)
+                    .await?
+                    .into_leased_stream();
                 let h1_uri: Uri = path_and_query
                     .parse()
                     .map_err(|e| UpstreamError::Http(format!("invalid path `{path_and_query}`: {e}")))?;
@@ -613,7 +703,11 @@ impl LandingCageExecutor {
             let tls = self.dial_validated_boring_tls(&host, port, &pair.ws).await?;
             Box::new(tls)
         } else {
-            let tcp = self.guard.dial_validated_tcp(&host, port).await?;
+            let tcp = self
+                .guard
+                .dial_validated_tcp_tracked(&host, port)
+                .await?
+                .into_leased_stream();
             Box::new(tcp)
         };
 
@@ -737,8 +831,8 @@ impl LandingCageExecutor {
 }
 
 pub trait WsIo: AsyncRead + AsyncWrite + Send + Unpin {}
-impl WsIo for TcpStream {}
-impl WsIo for SslStream<TcpStream> {}
+impl WsIo for FabricLeasedStream {}
+impl WsIo for SslStream<FabricLeasedStream> {}
 pub type BoxedWsIo = Box<dyn WsIo>;
 pub type BoxedWsStream = BufReader<BoxedWsIo>;
 

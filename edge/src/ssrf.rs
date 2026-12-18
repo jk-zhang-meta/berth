@@ -13,7 +13,8 @@ use tokio_rustls::client::TlsStream;
 use url::Url;
 
 use crate::fabric::{
-    FabricBridge, dial_tcp_with_fallback, make_destination_route_id, sanitize_node_id,
+    DialedTcp, EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, FabricRouteInstance,
+    dial_tcp_with_fallback_tracked, make_destination_route_id, sanitize_node_id, tune_tcp_stream,
 };
 
 /// Legacy reference list of common provider HTTPS authorities.
@@ -310,6 +311,19 @@ impl CompatSsrfGuard {
     }
 
     pub async fn dial_validated_tcp(&self, host: &str, port: u16) -> Result<TcpStream, SsrfError> {
+        self.dial_validated_tcp_tracked(host, port)
+            .await
+            .map(|d| d.stream)
+    }
+
+    /// Dials an SSRF-validated IPv4 TCP socket, returning [`DialedTcp`] so callers (such as
+    /// BoringSSL / rustls TLS handshakes) can feed immediate pre-handshake `fabricd` drops back
+    /// into [`Self::report_early_fabric_egress_drop`] with exact route generation identity.
+    pub async fn dial_validated_tcp_tracked(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<DialedTcp, SsrfError> {
         let ip = self.resolve_and_validate_ipv4(host, port).await?;
         let target = SocketAddr::V4(SocketAddrV4::new(ip, port));
         let direct_addr = target.to_string();
@@ -317,7 +331,7 @@ impl CompatSsrfGuard {
             .fabric
             .as_deref()
             .filter(|fb| fb.proxy_egress_enabled());
-        let stream = if let Some(fb) = egress_fabric {
+        if let Some(fb) = egress_fabric {
             let target_node_id = sanitize_node_id("upstream", host);
             let route_id = make_destination_route_id(
                 "berth-egress",
@@ -326,7 +340,7 @@ impl CompatSsrfGuard {
                 LinkDirection::Unidirectional,
                 NetworkScope::PublicInternet,
             );
-            dial_tcp_with_fallback(
+            dial_tcp_with_fallback_tracked(
                 Some(fb),
                 &route_id,
                 &target_node_id,
@@ -336,20 +350,56 @@ impl CompatSsrfGuard {
                 self.dial_timeout,
             )
             .await
-            .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))?
+            .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))
         } else {
-            tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
+            let stream = tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
                 .await
                 .map_err(|_| SsrfError::Dial(format!("connect timeout to {host}:{port}")))?
-                .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))?
+                .map_err(|e| SsrfError::Dial(format!("connect {host}:{port}: {e}")))?;
+            tune_tcp_stream(&stream);
+            Ok(DialedTcp {
+                stream,
+                fabric_route: None,
+                stream_lease: None,
+                connected_at: std::time::Instant::now(),
+            })
+        }
+    }
+
+    /// Reports an immediate pre-handshake post-connect drop (`< 2s`) on a `fabricd`-backed
+    /// egress TCP socket (strictly scoped to `fabric_route`'s exact generation). Returns `true`
+    /// iff a single pre-handshake retry on the refreshed route is recommended.
+    pub async fn report_early_fabric_egress_drop(
+        &self,
+        fabric_route: Option<&FabricRouteInstance>,
+        connected_at: std::time::Instant,
+    ) -> bool {
+        let Some(fb) = self.fabric.as_deref().filter(|f| f.proxy_egress_enabled()) else {
+            return false;
         };
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+        let Some(instance) = fabric_route else {
+            return false;
+        };
+        if connected_at.elapsed() >= EARLY_UPSTREAM_DROP_WINDOW {
+            return false;
+        }
+        fb.report_early_upstream_drop(instance).await == EarlyDropFeedback::FastRetryRecommended
     }
 
     /// Dials any validated public IPv4 host:port for lease-authorized `CONNECT` proxy tunneling.
     /// Blocks private/loopback/CGNAT/IMDS/IPv6, local domains, and SMTP port 25.
     pub async fn dial_validated_public_tcp(&self, addr: &str) -> Result<(TcpStream, String), SsrfError> {
+        self.dial_validated_public_tcp_tracked(addr)
+            .await
+            .map(|(d, host)| (d.stream, host))
+    }
+
+    /// Tracked variant of [`Self::dial_validated_public_tcp`] preserving the route's
+    /// [`crate::fabric::FabricStreamLease`] across the live `CONNECT` tunnel splice.
+    pub async fn dial_validated_public_tcp_tracked(
+        &self,
+        addr: &str,
+    ) -> Result<(DialedTcp, String), SsrfError> {
         let (host, port) = split_host_port(addr.trim())
             .ok_or_else(|| SsrfError::AuthorityBlocked(format!("invalid connect target `{addr}`")))?;
         if port == 0 || port == 25 {
@@ -368,7 +418,7 @@ impl CompatSsrfGuard {
             .fabric
             .as_deref()
             .filter(|fb| fb.proxy_egress_enabled());
-        let stream = if let Some(fb) = egress_fabric {
+        let dialed = if let Some(fb) = egress_fabric {
             let target_node_id = sanitize_node_id("upstream", &host_lc);
             let route_id = make_destination_route_id(
                 "berth-connect",
@@ -377,7 +427,7 @@ impl CompatSsrfGuard {
                 LinkDirection::Unidirectional,
                 NetworkScope::PublicInternet,
             );
-            dial_tcp_with_fallback(
+            dial_tcp_with_fallback_tracked(
                 Some(fb),
                 &route_id,
                 &target_node_id,
@@ -389,13 +439,19 @@ impl CompatSsrfGuard {
             .await
             .map_err(|e| SsrfError::Dial(format!("connect {addr}: {e}")))?
         } else {
-            tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
+            let stream = tokio::time::timeout(self.dial_timeout, TcpStream::connect(target))
                 .await
                 .map_err(|_| SsrfError::Dial(format!("connect timeout to {addr}")))?
-                .map_err(|e| SsrfError::Dial(format!("connect {addr}: {e}")))?
+                .map_err(|e| SsrfError::Dial(format!("connect {addr}: {e}")))?;
+            tune_tcp_stream(&stream);
+            DialedTcp {
+                stream,
+                fabric_route: None,
+                stream_lease: None,
+                connected_at: std::time::Instant::now(),
+            }
         };
-        let _ = stream.set_nodelay(true);
-        Ok((stream, host_lc))
+        Ok((dialed, host_lc))
     }
 
     pub async fn dial_validated_tls(
@@ -404,14 +460,49 @@ impl CompatSsrfGuard {
         port: u16,
         tls_config: Arc<ClientConfig>,
     ) -> Result<TlsStream<TcpStream>, SsrfError> {
-        let tcp = self.dial_validated_tcp(host, port).await?;
         let sni = ServerName::try_from(host.to_string())
             .map_err(|e| SsrfError::Dial(format!("invalid SNI `{host}`: {e}")))?;
         let connector = TlsConnector::from(tls_config);
-        tokio::time::timeout(self.dial_timeout, connector.connect(sni, tcp))
+        let dialed = self.dial_validated_tcp_tracked(host, port).await?;
+        let fabric_route = dialed.fabric_route;
+        let stream_lease = dialed.stream_lease;
+        let connected_at = dialed.connected_at;
+        match tokio::time::timeout(self.dial_timeout, connector.connect(sni.clone(), dialed.stream))
             .await
-            .map_err(|_| SsrfError::Dial(format!("TLS handshake timeout {host}:{port}")))?
-            .map_err(|e| SsrfError::Dial(format!("TLS handshake {host}:{port}: {e}")))
+        {
+            Ok(Ok(tls)) => Ok(tls),
+            Ok(Err(err)) => {
+                drop(stream_lease);
+                let is_transport_drop = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                );
+                if is_transport_drop
+                    && self
+                        .report_early_fabric_egress_drop(fabric_route.as_ref(), connected_at)
+                        .await
+                {
+                    let retry_tcp = self.dial_validated_tcp(host, port).await?;
+                    return tokio::time::timeout(
+                        self.dial_timeout,
+                        connector.connect(sni, retry_tcp),
+                    )
+                    .await
+                    .map_err(|_| SsrfError::Dial(format!("TLS handshake timeout {host}:{port}")))?
+                    .map_err(|e| SsrfError::Dial(format!("TLS handshake {host}:{port}: {e}")));
+                }
+                Err(SsrfError::Dial(format!("TLS handshake {host}:{port}: {err}")))
+            }
+            Err(_) => {
+                drop(stream_lease);
+                Err(SsrfError::Dial(format!(
+                    "TLS handshake timeout {host}:{port}"
+                )))
+            }
+        }
     }
 }
 

@@ -12,7 +12,10 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::config::normalize_listen_addr;
-use crate::fabric::{FabricBridge, dial_tcp_with_fallback, make_destination_route_id};
+use crate::fabric::{
+    EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, dial_tcp_with_fallback_tracked,
+    make_destination_route_id, tune_tcp_stream,
+};
 use crate::proto::{encode_bhe1, now_unix};
 
 const DEFAULT_MAX_CONNS: usize = 1024;
@@ -133,7 +136,7 @@ impl MgmtEntryProxy {
             proxy: self,
             ip: peer_ip,
         };
-        let _ = client.set_nodelay(true);
+        tune_tcp_stream(&client);
 
         let route_id = make_destination_route_id(
             &format!("berth-mgmt-{}", self.node_id),
@@ -142,7 +145,11 @@ impl MgmtEntryProxy {
             LinkDirection::Unidirectional,
             NetworkScope::PublicInternet,
         );
-        let Ok(mut upstream) = dial_tcp_with_fallback(
+        let Ok(preface) = encode_bhe1(&self.priv_key, self.node_id, peer_ip, now_unix()) else {
+            return;
+        };
+
+        let mut dialed = match dial_tcp_with_fallback_tracked(
             self.fabric.as_deref(),
             &route_id,
             "berth-central",
@@ -152,17 +159,50 @@ impl MgmtEntryProxy {
             self.dial_timeout,
         )
         .await
-        else {
-            return;
+        {
+            Ok(d) => d,
+            Err(_) => return,
         };
-        let _ = upstream.set_nodelay(true);
 
-        let Ok(preface) = encode_bhe1(&self.priv_key, self.node_id, peer_ip, now_unix()) else {
-            return;
-        };
-        if upstream.write_all(&preface).await.is_err() {
-            return;
+        if dialed.stream.write_all(&preface).await.is_err() {
+            let failed_route = dialed.fabric_route.clone();
+            let within_window = dialed.is_within_early_drop_window();
+            drop(dialed);
+            let can_fast_retry = if let (Some(fb), Some(instance)) =
+                (self.fabric.as_deref(), failed_route.as_ref())
+                && within_window
+            {
+                fb.report_early_upstream_drop(instance).await
+                    == EarlyDropFeedback::FastRetryRecommended
+            } else {
+                false
+            };
+            if !can_fast_retry {
+                return;
+            }
+            dialed = match dial_tcp_with_fallback_tracked(
+                self.fabric.as_deref(),
+                &route_id,
+                "berth-central",
+                &self.central_target,
+                LinkDirection::Unidirectional,
+                NetworkScope::PublicInternet,
+                self.dial_timeout,
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+            if dialed.stream.write_all(&preface).await.is_err() {
+                return;
+            }
         }
+
+        let fabric_route = dialed.fabric_route;
+        let _stream_lease = dialed.stream_lease;
+        let connected_at = dialed.connected_at;
+        let mut upstream = dialed.stream;
 
         let (mut cr, mut cw) = client.split();
         let (mut ur, mut uw) = upstream.split();
@@ -185,12 +225,25 @@ impl MgmtEntryProxy {
             }
             let _ = uw.shutdown().await;
         };
+        let fabric_ref = self.fabric.as_deref();
         let u2c = async {
             let mut buf = [0u8; 32 * 1024];
+            let mut received_any_upstream_bytes = false;
             loop {
                 match tokio::time::timeout(idle, ur.read(&mut buf)).await {
-                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        if !received_any_upstream_bytes
+                            && connected_at.elapsed() < EARLY_UPSTREAM_DROP_WINDOW
+                            && let (Some(fb), Some(instance)) =
+                                (fabric_ref, fabric_route.as_ref())
+                        {
+                            let _ = fb.report_early_upstream_drop(instance).await;
+                        }
+                        break;
+                    }
+                    Err(_) => break,
                     Ok(Ok(n)) => {
+                        received_any_upstream_bytes = true;
                         if !matches!(
                             tokio::time::timeout(idle, cw.write_all(&buf[..n])).await,
                             Ok(Ok(()))

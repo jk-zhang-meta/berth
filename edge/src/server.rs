@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -31,7 +31,9 @@ use crate::config::{
     Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT, normalize_listen_addr,
 };
 use crate::fabric::{
-    FabricBridge, dial_tcp_with_fallback, make_destination_route_id, scope_for_link_class,
+    EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, FabricRouteInstance,
+    FabricStreamLease, dial_tcp_with_fallback_tracked, make_destination_route_id,
+    scope_for_link_class, tune_tcp_stream,
 };
 use fabric_proto::{LinkDirection, NetworkScope};
 use crate::identity::{
@@ -426,6 +428,162 @@ struct TransitHopMeta {
     recorded_at: Instant,
 }
 
+/// Thin zero-copy TCP stream wrapper that observes immediate post-connect upstream EOFs
+/// (`< 2s` lifetime with zero bytes ever received from upstream) on `fabricd`-backed loopback
+/// sockets and feeds them back into [`FabricBridge`] strictly scoped to this socket's exact
+/// [`FabricRouteInstance`] — with zero cross-request shared mutable state.
+struct FabricTrackedStream {
+    inner: tokio::net::TcpStream,
+    fabric: Option<Arc<FabricBridge>>,
+    fabric_route: Option<FabricRouteInstance>,
+    _stream_lease: Option<FabricStreamLease>,
+    connected_at: Instant,
+    received_any_bytes: bool,
+    reported_early_drop: bool,
+    /// Optional request-local observer flag used exclusively by single-request idempotent probes
+    /// (`handle_probe_204`), never shared across requests.
+    request_local_received_flag: Option<Arc<AtomicBool>>,
+}
+
+impl FabricTrackedStream {
+    fn new(
+        inner: tokio::net::TcpStream,
+        fabric: Option<Arc<FabricBridge>>,
+        fabric_route: Option<FabricRouteInstance>,
+        stream_lease: Option<FabricStreamLease>,
+        connected_at: Instant,
+    ) -> Self {
+        Self {
+            inner,
+            fabric,
+            fabric_route,
+            _stream_lease: stream_lease,
+            connected_at,
+            received_any_bytes: false,
+            reported_early_drop: false,
+            request_local_received_flag: None,
+        }
+    }
+
+    fn new_probe_observer(
+        inner: tokio::net::TcpStream,
+        stream_lease: Option<FabricStreamLease>,
+        connected_at: Instant,
+        received_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            fabric: None,
+            fabric_route: None,
+            _stream_lease: stream_lease,
+            connected_at,
+            received_any_bytes: false,
+            reported_early_drop: false,
+            request_local_received_flag: Some(received_flag),
+        }
+    }
+
+    fn maybe_report_early_drop(&mut self) {
+        if self.received_any_bytes
+            || self.reported_early_drop
+            || self.connected_at.elapsed() >= EARLY_UPSTREAM_DROP_WINDOW
+        {
+            return;
+        }
+        let Some(instance) = self.fabric_route.clone() else {
+            return;
+        };
+        self.reported_early_drop = true;
+        if let Some(fb) = self.fabric.clone() {
+            tokio::spawn(async move {
+                let _ = fb.report_early_upstream_drop(&instance).await;
+            });
+        }
+    }
+}
+
+impl hyper_util::client::legacy::connect::Connection for FabricTrackedStream {
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        self.inner.connected()
+    }
+}
+
+impl tokio::io::AsyncRead for FabricTrackedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    self.received_any_bytes = true;
+                    if let Some(ref flag) = self.request_local_received_flag {
+                        flag.store(true, Ordering::Release);
+                    }
+                } else {
+                    self.maybe_report_early_drop();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                self.maybe_report_early_drop();
+                Poll::Ready(Err(e))
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for FabricTrackedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Err(e)) => {
+                self.maybe_report_early_drop();
+                Poll::Ready(Err(e))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Err(e)) => {
+                self.maybe_report_early_drop();
+                Poll::Ready(Err(e))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Err(e)) => {
+                self.maybe_report_early_drop();
+                Poll::Ready(Err(e))
+            }
+            other => other,
+        }
+    }
+}
+
 /// Custom HTTP/2 cleartext TCP connector for Berth inter-node transit hops.
 ///
 /// Preserves the original logical next-hop URI / `:authority` / `Host` header end-to-end while
@@ -460,7 +618,7 @@ fn uri_to_dial_addr(uri: &Uri) -> std::io::Result<String> {
 }
 
 impl tower_service::Service<Uri> for FabricH2cConnector {
-    type Response = TokioIo<tokio::net::TcpStream>;
+    type Response = TokioIo<FabricTrackedStream>;
     type Error = std::io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -479,7 +637,7 @@ impl tower_service::Service<Uri> for FabricH2cConnector {
                 guard.get(&direct_addr).cloned()
             };
 
-            let stream = if let (Some(fb), Some(meta)) = (fabric.as_deref(), meta) {
+            let tracked = if let (Some(fb), Some(meta)) = (fabric.as_deref(), meta) {
                 let route_id = make_destination_route_id(
                     &meta.role_prefix,
                     &meta.target_node_id,
@@ -487,7 +645,7 @@ impl tower_service::Service<Uri> for FabricH2cConnector {
                     LinkDirection::Unidirectional,
                     meta.scope,
                 );
-                dial_tcp_with_fallback(
+                let dialed = dial_tcp_with_fallback_tracked(
                     Some(fb),
                     &route_id,
                     &meta.target_node_id,
@@ -496,9 +654,16 @@ impl tower_service::Service<Uri> for FabricH2cConnector {
                     meta.scope,
                     connect_timeout,
                 )
-                .await?
+                .await?;
+                FabricTrackedStream::new(
+                    dialed.stream,
+                    fabric.clone(),
+                    dialed.fabric_route,
+                    dialed.stream_lease,
+                    dialed.connected_at,
+                )
             } else {
-                tokio::time::timeout(
+                let stream = tokio::time::timeout(
                     connect_timeout,
                     tokio::net::TcpStream::connect(&direct_addr),
                 )
@@ -508,10 +673,11 @@ impl tower_service::Service<Uri> for FabricH2cConnector {
                         std::io::ErrorKind::TimedOut,
                         format!("connect timeout to {direct_addr}"),
                     )
-                })??
+                })??;
+                tune_tcp_stream(&stream);
+                FabricTrackedStream::new(stream, None, None, None, Instant::now())
             };
-            let _ = stream.set_nodelay(true);
-            Ok(TokioIo::new(stream))
+            Ok(TokioIo::new(tracked))
         })
     }
 }
@@ -668,10 +834,18 @@ impl EdgeServer {
     pub async fn listen_and_serve(
         self: Arc<Self>,
         listen_addr: &str,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let bind_addr = normalize_listen_addr(listen_addr);
         let listener = TcpListener::bind(&bind_addr).await?;
+        self.serve_listener(listener, shutdown).await
+    }
+
+    pub async fn serve_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
         info!(
             "berth-edge[{}] data-plane listening on {} roles={:?} (pure Rust HTTP/1.1+h2c)",
             self.cfg.node_name,
@@ -692,7 +866,7 @@ impl EdgeServer {
                                 drop(stream);
                                 continue;
                             };
-                            let _ = stream.set_nodelay(true);
+                            tune_tcp_stream(&stream);
                             let svc = self.service();
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -953,13 +1127,15 @@ impl EdgeServer {
                 }
             };
             self.record_transit_hop_meta(&uri, next_hop);
-            let fwd_req = match Request::builder()
-                .method(Method::POST)
-                .uri(uri)
-                .header(HEADER_PROBE_TOKEN, &probe_token)
-                .header(HEADER_HOP_INDEX, next_idx.to_string())
-                .body(full_body(Bytes::new()))
-            {
+            let build_probe_req = || {
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri.clone())
+                    .header(HEADER_PROBE_TOKEN, &probe_token)
+                    .header(HEADER_HOP_INDEX, next_idx.to_string())
+                    .body(full_body(Bytes::new()))
+            };
+            let fwd_req = match build_probe_req() {
                 Ok(r) => r,
                 Err(e) => {
                     return self.attach_probe_cors_headers(
@@ -980,10 +1156,33 @@ impl EdgeServer {
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))
                 } else {
-                    self.h2c_client
-                        .request(fwd_req)
+                    // Strictly idempotent latency probe: dial request-scoped H2C stream so any
+                    // one-shot fast failover retry is isolated to THIS probe's own dial/error
+                    // without any cross-request shared mutable state.
+                    match self
+                        .send_idempotent_probe_h2c_once(&uri, next_hop, fwd_req)
                         .await
-                        .map_err(|e| anyhow::anyhow!("next hop probe request failed: {e}"))
+                    {
+                        Ok(r) => Ok(r),
+                        Err((e, Some(failed_route))) => {
+                            if let Some(fb) = self.fabric.as_deref()
+                                && fb.report_early_upstream_drop(&failed_route).await
+                                    == EarlyDropFeedback::FastRetryRecommended
+                                && let Ok(retry_req) = build_probe_req()
+                            {
+                                self.send_idempotent_probe_h2c_once(&uri, next_hop, retry_req)
+                                    .await
+                                    .map_err(|(re, _)| {
+                                        anyhow::anyhow!("next hop probe retry failed: {re}")
+                                    })
+                            } else {
+                                Err(anyhow::anyhow!("next hop probe request failed: {e}"))
+                            }
+                        }
+                        Err((e, None)) => {
+                            Err(anyhow::anyhow!("next hop probe request failed: {e}"))
+                        }
+                    }
                 }
             })
             .await;
@@ -1274,6 +1473,10 @@ impl EdgeServer {
                 return resp;
             }
 
+            // Never auto-replay non-idempotent ingress HTTP requests (POST/PATCH/etc.) after an
+            // early H2C drop: HTTP/2 may have already transmitted request headers/body before the
+            // peer's first SETTINGS frame. `FabricTrackedStream` feeds the early drop back into
+            // `FabricBridge` so subsequent requests immediately route over the refreshed path.
             let resp = match self
                 .next_hop_dispatch(
                     &cur_route,
@@ -1391,16 +1594,23 @@ impl EdgeServer {
                 Ok(a) => a,
                 Err(e) => return admission_error_response(&e),
             };
-            let target_conn = match self.ssrf_guard.dial_validated_public_tcp(&connect_target).await {
-                Ok((c, _)) => c,
+            let target_dialed = match self
+                .ssrf_guard
+                .dial_validated_public_tcp_tracked(&connect_target)
+                .await
+            {
+                Ok((d, _)) => d,
                 Err(e) => {
                     let sc = if e.is_policy_forbidden() { 403 } else { 502 };
                     self.record_receipt(landing_admitted.claims(), 0, 0, sc, 0, Duration::ZERO);
                     return text_response(sc, format!("connect dial error: {e}"));
                 }
             };
+            let target_conn = target_dialed.stream;
+            let _target_lease = target_dialed.stream_lease;
             let me = Arc::clone(&self);
             tokio::spawn(async move {
+                let _lease_guard = _target_lease;
                 let start = Instant::now();
                 let Ok(upgraded) = hyper::upgrade::on(req).await else {
                     return;
@@ -2049,6 +2259,68 @@ impl EdgeServer {
                 recorded_at: Instant::now(),
             },
         );
+    }
+
+    async fn send_idempotent_probe_h2c_once(
+        &self,
+        uri: &Uri,
+        next_hop: &RouteHop,
+        req: Request<EdgeBody>,
+    ) -> Result<Response<Incoming>, (anyhow::Error, Option<FabricRouteInstance>)> {
+        let dial_addr = uri_to_dial_addr(uri).map_err(|e| (e.into(), None))?;
+        let target_node_id = format!("berth-node-{}", next_hop.node_id);
+        let scope = scope_for_link_class(&next_hop.link_class);
+        let route_id = make_destination_route_id(
+            &format!("berth-hop-{}", self.cfg.node_id),
+            &target_node_id,
+            &dial_addr,
+            LinkDirection::Unidirectional,
+            scope,
+        );
+        let dialed = dial_tcp_with_fallback_tracked(
+            self.fabric.as_deref(),
+            &route_id,
+            &target_node_id,
+            &dial_addr,
+            LinkDirection::Unidirectional,
+            scope,
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|e| (e.into(), None))?;
+        let fabric_route = dialed.fabric_route.clone();
+        let connected_at = dialed.connected_at;
+        let received_any_bytes = Arc::new(AtomicBool::new(false));
+        let tracked = FabricTrackedStream::new_probe_observer(
+            dialed.stream,
+            dialed.stream_lease,
+            connected_at,
+            Arc::clone(&received_any_bytes),
+        );
+
+        let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        h2_builder.timer(TokioTimer::new());
+        let early_drop_instance = |rec: &AtomicBool| -> Option<FabricRouteInstance> {
+            if !rec.load(Ordering::Acquire) && connected_at.elapsed() < EARLY_UPSTREAM_DROP_WINDOW {
+                fabric_route.clone()
+            } else {
+                None
+            }
+        };
+        let (mut sender, h2_conn) = match h2_builder.handshake(TokioIo::new(tracked)).await {
+            Ok(pair) => pair,
+            Err(e) => return Err((e.into(), early_drop_instance(&received_any_bytes))),
+        };
+        tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+        if let Err(e) = sender.ready().await {
+            return Err((e.into(), early_drop_instance(&received_any_bytes)));
+        }
+        match sender.send_request(req).await {
+            Ok(resp) => Ok(resp),
+            Err(e) => Err((e.into(), early_drop_instance(&received_any_bytes))),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2773,14 +3045,20 @@ impl EdgeServer {
             return admission_error_response(&e);
         }
 
-        let target_conn = match self.ssrf_guard.dial_validated_public_tcp(&connect_target).await {
-            Ok((c, _)) => c,
+        let target_dialed = match self
+            .ssrf_guard
+            .dial_validated_public_tcp_tracked(&connect_target)
+            .await
+        {
+            Ok((d, _)) => d,
             Err(e) => {
                 let sc = if e.is_policy_forbidden() { 403 } else { 502 };
                 self.record_receipt(&claims, 0, 0, sc, 0, start.elapsed());
                 return text_response(sc, format!("connect dial error: {e}"));
             }
         };
+        let target_conn = target_dialed.stream;
+        let _target_lease = target_dialed.stream_lease;
 
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
         let me = Arc::clone(&self);
@@ -2788,6 +3066,7 @@ impl EdgeServer {
         let chunk_sz = (self.cfg.pre_debit_chunk_size.min(32 * 1024) as usize).max(4096);
 
         tokio::spawn(async move {
+            let _lease_guard = _target_lease;
             let (mut target_r, mut target_w) = target_conn.into_split();
             let mut cancel_rx = admitted.cancel_receiver();
             let ingress_bytes = AtomicI64::new(0);
