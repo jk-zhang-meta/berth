@@ -567,12 +567,6 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
-    path: '/admin/pelican-test',
-    name: 'AdminPelicanTest',
-    component: () => import('@/views/admin/PelicanTestView.vue'),
-    meta: { requiresAuth: true, requiresAdmin: true, title: '鹈鹕测智' }
-  },
-  {
     path: '/admin/accounts',
     name: 'AdminAccounts',
     component: () => import('@/views/admin/AccountsView.vue'),

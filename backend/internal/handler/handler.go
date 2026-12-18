@@ -50,6 +50,7 @@ type Handlers struct {
 	Marketplace      *MarketplaceHandler
 	BerthConcurrency *BerthConcurrencyHandler
 	BerthEdge        *BerthEdgeHandler
+	BerthFingerprint *BerthFingerprintHandler
 	Auth             *AuthHandler
 	User             *UserHandler
 	MCPOAuth         *MCPOAuthHandler

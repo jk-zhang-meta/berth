@@ -374,6 +374,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	handlers.Marketplace = handler.NewMarketplaceHandler(marketplace, db, billingCacheService, apiKeyService, configConfig.RunMode != config.RunModeSimple)
 	stopBerthV2, err := wireBerthV2(berthV2Deps{
 		db:                       db,
+		redis:                    redisClient,
 		cfg:                      configConfig,
 		adminService:             adminService,
 		oAuthRefreshAPI:          oAuthRefreshAPI,

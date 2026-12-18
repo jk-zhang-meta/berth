@@ -161,44 +161,64 @@ func TestEvaluateBucketTelemetry_EmpiricalPromotionAndTTFTKnee(t *testing.T) {
 	require.Contains(t, []string{"high", "medium"}, res.Confidence)
 }
 
-func TestEvaluateBucketTelemetry_PelicanGate(t *testing.T) {
+func TestEvaluateBucketTelemetry_FingerprintAdvisoryOnly(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	bucket := ConcurrencyBucket{Platform: PlatformAnthropic, AccountType: AccountTypeOAuth, PlanTier: "max_20x"}
 	prior := ColdStartConcurrencyPrior(bucket.Platform, bucket.AccountType, bucket.PlanTier)
 
 	rows := []ConcurrencyHourlyRow{
 		{
-			BucketHour:       now.Add(-1 * time.Hour),
-			Platform:         bucket.Platform,
-			AccountType:      bucket.AccountType,
-			PlanTier:         bucket.PlanTier,
-			ConcurrencyLevel: 3,
-			TotalRequests:    500,
-			DistinctAccounts: 5,
-			TTFTSampleCount:  500,
-			TTFTRatioP50:     floatPtr(1.05),
-			TTFTRatioP90:     floatPtr(1.10),
-			PelicanTotal:     40,
-			PelicanFailed:    0,
+			BucketHour:             now.Add(-1 * time.Hour),
+			Platform:               bucket.Platform,
+			AccountType:            bucket.AccountType,
+			PlanTier:               bucket.PlanTier,
+			ConcurrencyLevel:       1,
+			TotalRequests:          500,
+			DistinctAccounts:       5,
+			TTFTSampleCount:        500,
+			TTFTRatioP50:           floatPtr(1.00),
+			TTFTRatioP90:           floatPtr(1.05),
+			FingerprintTotal:       5, // < 15 -> insufficient_evidence
+			FingerprintSubstituted: 0,
 		},
 		{
-			BucketHour:       now.Add(-1 * time.Hour),
-			Platform:         bucket.Platform,
-			AccountType:      bucket.AccountType,
-			PlanTier:         bucket.PlanTier,
-			ConcurrencyLevel: 5,
-			TotalRequests:    500,
-			DistinctAccounts: 5,
-			TTFTSampleCount:  500,
-			TTFTRatioP50:     floatPtr(1.05),
-			TTFTRatioP90:     floatPtr(1.10),
-			PelicanTotal:     40,
-			PelicanFailed:    12, // 30% Pelican failure -> trips Pelican degradation gate!
+			BucketHour:             now.Add(-1 * time.Hour),
+			Platform:               bucket.Platform,
+			AccountType:            bucket.AccountType,
+			PlanTier:               bucket.PlanTier,
+			ConcurrencyLevel:       2,
+			TotalRequests:          500,
+			DistinctAccounts:       5,
+			TTFTSampleCount:        500,
+			TTFTRatioP50:           floatPtr(1.02),
+			TTFTRatioP90:           floatPtr(1.08),
+			FingerprintTotal:       20,
+			FingerprintSubstituted: 0, // pass
+		},
+		{
+			BucketHour:             now.Add(-1 * time.Hour),
+			Platform:               bucket.Platform,
+			AccountType:            bucket.AccountType,
+			PlanTier:               bucket.PlanTier,
+			ConcurrencyLevel:       3,
+			TotalRequests:          500,
+			DistinctAccounts:       5,
+			TTFTSampleCount:        500,
+			TTFTRatioP50:           floatPtr(1.05),
+			TTFTRatioP90:           floatPtr(1.10),
+			FingerprintTotal:       40,
+			FingerprintSubstituted: 12, // 30% -> advisory_warning, must NOT downgrade production recommendation
 		},
 	}
 	res := EvaluateBucketTelemetry(bucket, prior, rows, now)
-	require.Equal(t, "pelican", res.LimitingFactor)
-	require.Less(t, res.Recommended, 5)
+	require.NotEqual(t, "pelican", res.LimitingFactor)
+	require.NotNil(t, res.CStarEmpirical)
+	require.Equal(t, 3, *res.CStarEmpirical)
+	require.Len(t, res.Levels, 3)
+	require.Equal(t, "insufficient_evidence", res.Levels[0].FingerprintAdvisoryStatus)
+	require.Equal(t, "pass", res.Levels[1].FingerprintAdvisoryStatus)
+	require.Equal(t, "advisory_warning", res.Levels[2].FingerprintAdvisoryStatus)
+	require.True(t, res.Levels[2].Passed)
 }
 
 func TestApplyProxyCapacityCoupling(t *testing.T) {

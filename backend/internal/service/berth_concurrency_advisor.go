@@ -22,12 +22,11 @@ const (
 	berthConcurrencyCredibilityN0    = 500.0
 	berthConcurrencyPriorPseudocount = 20.0
 	berthConcurrencyWilsonZ95        = 1.96
-	berthConcurrencyTTFTMedianLimit  = 1.35
-	berthConcurrencyTTFTP90Limit     = 1.65
-	berthConcurrencyPelicanMinN      = 15
-	berthConcurrencyPelicanUCBLimit  = 0.08
-	berthConcurrencyPelicanDeltaMax  = 0.04
-	berthConcurrencyDefaultDurSec    = 18.0
+	berthConcurrencyTTFTMedianLimit     = 1.35
+	berthConcurrencyTTFTP90Limit        = 1.65
+	berthConcurrencyFingerprintMinN     = 15
+	berthConcurrencyFingerprintWarnRate = 0.08
+	berthConcurrencyDefaultDurSec       = 18.0
 )
 
 // ConcurrencyBucket identifies a canonical (platform, account_type, plan_tier) telemetry bucket.
@@ -64,29 +63,30 @@ type ConcurrencyHourlyRow struct {
 	TTFTSampleCount   int
 	TTFTRatioP50      *float64
 	TTFTRatioP90      *float64
-	AvgDurationMs     *float64
-	PelicanTotal      int
-	PelicanFailed     int
+	AvgDurationMs          *float64
+	FingerprintTotal       int
+	FingerprintSubstituted int
 }
 
 // ConcurrencyLevelStats captures decayed metrics and gate pass/fail status at concurrency level c.
 type ConcurrencyLevelStats struct {
-	ConcurrencyLevel int     `json:"concurrency_level"`
-	EffectiveSamples float64 `json:"effective_samples"`
-	DistinctAccounts int     `json:"distinct_accounts"`
-	UCB429           float64 `json:"ucb_429"`
-	UCB403           float64 `json:"ucb_403"`
-	UCB529           float64 `json:"ucb_529"`
-	TTFTRatioP50     float64 `json:"ttft_ratio_p50,omitempty"`
-	TTFTRatioP90     float64 `json:"ttft_ratio_p90,omitempty"`
-	PelicanSamples   int     `json:"pelican_samples"`
-	PelicanUCB       float64 `json:"pelican_ucb,omitempty"`
-	Gate1MinEvidence bool    `json:"gate1_min_evidence"`
-	Gate2RiskRates   bool    `json:"gate2_risk_rates"`
-	Gate3TTFTKnee    bool    `json:"gate3_ttft_knee"`
-	Gate4Pelican     bool    `json:"gate4_pelican"`
-	Passed           bool    `json:"passed"`
-	FailReason       string  `json:"fail_reason,omitempty"`
+	ConcurrencyLevel          int     `json:"concurrency_level"`
+	EffectiveSamples          float64 `json:"effective_samples"`
+	DistinctAccounts          int     `json:"distinct_accounts"`
+	UCB429                    float64 `json:"ucb_429"`
+	UCB403                    float64 `json:"ucb_403"`
+	UCB529                    float64 `json:"ucb_529"`
+	TTFTRatioP50              float64 `json:"ttft_ratio_p50,omitempty"`
+	TTFTRatioP90              float64 `json:"ttft_ratio_p90,omitempty"`
+	FingerprintSamples        int     `json:"fingerprint_samples"`
+	FingerprintSubstituted    int     `json:"fingerprint_substituted,omitempty"`
+	FingerprintRate           float64 `json:"fingerprint_rate,omitempty"`
+	FingerprintAdvisoryStatus string  `json:"fingerprint_advisory_status"`
+	Gate1MinEvidence          bool    `json:"gate1_min_evidence"`
+	Gate2RiskRates            bool    `json:"gate2_risk_rates"`
+	Gate3TTFTKnee             bool    `json:"gate3_ttft_knee"`
+	Passed                    bool    `json:"passed"`
+	FailReason                string  `json:"fail_reason,omitempty"`
 }
 
 // ConcurrencyEvaluation holds the empirical recommendation for one bucket before proxy coupling.
@@ -356,13 +356,15 @@ type levelAccum struct {
 	ttftWeightSum  float64
 	ttftP50Sum     float64
 	ttftP90Sum     float64
-	durWeightSum   float64
-	durMsSum       float64
-	pelicanTotal   int
-	pelicanFailed  int
+	durWeightSum           float64
+	durMsSum               float64
+	fingerprintTotal       int
+	fingerprintSubstituted int
 }
 
-// EvaluateBucketTelemetry runs the 14-day exponentially decayed 4-gate stability evaluation.
+// EvaluateBucketTelemetry runs the 14-day exponentially decayed stability evaluation.
+// Fingerprint telemetry is reported as advisory metadata only and never alters
+// production concurrency recommendations until independently validated.
 func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpec, rows []ConcurrencyHourlyRow, now time.Time) ConcurrencyEvaluation {
 	eval := ConcurrencyEvaluation{
 		Bucket:               bucket,
@@ -425,8 +427,8 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 			globalDurWeight += dw
 			globalDurSum += (*row.AvgDurationMs) * dw
 		}
-		acc.pelicanTotal += row.PelicanTotal
-		acc.pelicanFailed += row.PelicanFailed
+		acc.fingerprintTotal += row.FingerprintTotal
+		acc.fingerprintSubstituted += row.FingerprintSubstituted
 	}
 
 	if globalDurWeight > 0 {
@@ -446,12 +448,6 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 	sort.Ints(levels)
 	if len(levels) == 0 {
 		return eval
-	}
-
-	// Baseline Pelican fail rate at c=1 (0 if unavailable).
-	p1PelicanRate := 0.0
-	if c1 := byLevel[1]; c1 != nil && c1.pelicanTotal > 0 {
-		p1PelicanRate = float64(c1.pelicanFailed) / float64(c1.pelicanTotal)
 	}
 
 	statsByLevel := make(map[int]ConcurrencyLevelStats, len(levels))
@@ -500,20 +496,19 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 			gate3 = ttftP50 <= berthConcurrencyTTFTMedianLimit && ttftP90 <= berthConcurrencyTTFTP90Limit
 		}
 
-		// Cumulative Pelican checks at concurrency >= c.
-		pelTotal, pelFailed := 0, 0
-		for lvl, a := range byLevel {
-			if lvl >= c {
-				pelTotal += a.pelicanTotal
-				pelFailed += a.pelicanFailed
+		// Advisory-only fingerprint telemetry at exact observed concurrency level c.
+		// Never affects gate pass/fail or production recommendations until independently calibrated.
+		fpTotal := acc.fingerprintTotal
+		fpSubstituted := acc.fingerprintSubstituted
+		fpRate := 0.0
+		fpStatus := "insufficient_evidence"
+		if fpTotal >= berthConcurrencyFingerprintMinN {
+			fpRate = float64(fpSubstituted) / float64(fpTotal)
+			if fpRate > berthConcurrencyFingerprintWarnRate {
+				fpStatus = "advisory_warning"
+			} else {
+				fpStatus = "pass"
 			}
-		}
-		gate4 := true
-		pelUCB := 0.0
-		if pelTotal >= berthConcurrencyPelicanMinN {
-			pelUCB = WilsonUCB95(float64(pelFailed), float64(pelTotal), berthConcurrencyPelicanUCBLimit)
-			pelRate := float64(pelFailed) / float64(pelTotal)
-			gate4 = pelFailed == 0 || (pelUCB <= berthConcurrencyPelicanUCBLimit && pelRate <= p1PelicanRate+berthConcurrencyPelicanDeltaMax)
 		}
 
 		failReason := ""
@@ -528,29 +523,28 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 			}
 		case !gate3:
 			failReason = "ttft_knee"
-		case !gate4:
-			failReason = "pelican"
 		case !gate1:
 			failReason = "min_samples"
 		}
 
 		st := ConcurrencyLevelStats{
-			ConcurrencyLevel: c,
-			EffectiveSamples: neff,
-			DistinctAccounts: acc.maxAccounts,
-			UCB429:           ucb429,
-			UCB403:           ucb403,
-			UCB529:           ucb529,
-			TTFTRatioP50:     ttftP50,
-			TTFTRatioP90:     ttftP90,
-			PelicanSamples:   pelTotal,
-			PelicanUCB:       pelUCB,
-			Gate1MinEvidence: gate1,
-			Gate2RiskRates:   gate2,
-			Gate3TTFTKnee:    gate3,
-			Gate4Pelican:     gate4,
-			Passed:           gate1 && gate2 && gate3 && gate4,
-			FailReason:       failReason,
+			ConcurrencyLevel:          c,
+			EffectiveSamples:          neff,
+			DistinctAccounts:          acc.maxAccounts,
+			UCB429:                    ucb429,
+			UCB403:                    ucb403,
+			UCB529:                    ucb529,
+			TTFTRatioP50:              ttftP50,
+			TTFTRatioP90:              ttftP90,
+			FingerprintSamples:        fpTotal,
+			FingerprintSubstituted:    fpSubstituted,
+			FingerprintRate:           fpRate,
+			FingerprintAdvisoryStatus: fpStatus,
+			Gate1MinEvidence:          gate1,
+			Gate2RiskRates:            gate2,
+			Gate3TTFTKnee:             gate3,
+			Passed:                    gate1 && gate2 && gate3,
+			FailReason:                failReason,
 		}
 		statsByLevel[c] = st
 		eval.Levels = append(eval.Levels, st)
@@ -560,7 +554,7 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 	eval.DistinctAccounts = maxDistinct
 
 	// Check c=1 degradation signal.
-	if st1, ok := statsByLevel[1]; ok && st1.EffectiveSamples >= berthConcurrencyFastDownSamples && (!st1.Gate2RiskRates || !st1.Gate4Pelican) {
+	if st1, ok := statsByLevel[1]; ok && st1.EffectiveSamples >= berthConcurrencyFastDownSamples && !st1.Gate2RiskRates {
 		eval.DegradedAtC1 = true
 		cStar := 1
 		eval.CStarEmpirical = &cStar
@@ -570,7 +564,7 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 		return eval
 	}
 
-	// Fast-down guardrail: if empirical telemetry actively fails Gate 2/3/4 at c <= prior
+	// Fast-down guardrail: if empirical telemetry actively fails Gate 2/3 at c <= prior
 	// with N_eff >= 100, immediately cap downward without waiting for N_0=500.
 	fastDownCap := prior.HardMax
 	fastDownReason := ""
@@ -579,7 +573,7 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 		if !ok {
 			continue
 		}
-		if st.EffectiveSamples >= berthConcurrencyFastDownSamples && (!st.Gate2RiskRates || !st.Gate3TTFTKnee || !st.Gate4Pelican) {
+		if st.EffectiveSamples >= berthConcurrencyFastDownSamples && (!st.Gate2RiskRates || !st.Gate3TTFTKnee) {
 			fastDownCap = maxInt(1, c-1)
 			fastDownReason = st.FailReason
 			break
@@ -597,7 +591,7 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 	// Walk contiguous stable frontier starting from c=2 up to HardMax.
 	cStar := 0
 	limitingFactor := "min_samples"
-	if st1, ok := statsByLevel[1]; ok && st1.Gate1MinEvidence && st1.Gate2RiskRates && st1.Gate4Pelican {
+	if st1, ok := statsByLevel[1]; ok && st1.Gate1MinEvidence && st1.Gate2RiskRates {
 		cStar = 1
 	}
 	for c := 2; c <= prior.HardMax; c++ {
@@ -733,7 +727,9 @@ func (a *BerthConcurrencyAdvisor) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				now := time.Now().UTC()
-				if err := a.RollupHourlyWindow(ctx, now.Add(-2*time.Hour), now); err != nil {
+				// Align lower bound to a complete UTC hour so completed hourly buckets are never overwritten with partial slices.
+				windowFrom := now.Truncate(time.Hour).Add(-2 * time.Hour)
+				if err := a.RollupHourlyWindow(ctx, windowFrom, now); err != nil {
 					slog.Warn("berth_concurrency_rollup_failed", "error", err)
 					continue
 				}
@@ -847,7 +843,7 @@ func (a *BerthConcurrencyAdvisor) loadRecommendationRow(ctx context.Context, pla
 	return nil, false
 }
 
-// RollupHourlyWindow aggregates usage_logs, ops_error_logs, and pelican_tests
+// RollupHourlyWindow aggregates usage_logs, ops_error_logs, and advisor-eligible berth_fingerprint_tests
 // into berth_concurrency_bucket_hourly for [from, to).
 func (a *BerthConcurrencyAdvisor) RollupHourlyWindow(ctx context.Context, from, to time.Time) error {
 	if a == nil || a.db == nil {
@@ -869,7 +865,7 @@ func (a *BerthConcurrencyAdvisor) RecomputeAllRecommendations(ctx context.Contex
 		       total_requests, distinct_accounts, err_429_count, err_403_count,
 		       err_529_count, err_5xx_count, stream_disconnects,
 		       ttft_sample_count, ttft_ratio_p50, ttft_ratio_p90, avg_duration_ms,
-		       pelican_total, pelican_failed
+		       fingerprint_total, fingerprint_substituted
 		FROM berth_concurrency_bucket_hourly
 		WHERE bucket_hour >= $1
 	`, since)
@@ -888,7 +884,7 @@ func (a *BerthConcurrencyAdvisor) RecomputeAllRecommendations(ctx context.Contex
 			&r.TotalRequests, &r.DistinctAccounts, &r.Err429Count, &r.Err403Count,
 			&r.Err529Count, &r.Err5xxCount, &r.StreamDisconnects,
 			&r.TTFTSampleCount, &p50, &p90, &dur,
-			&r.PelicanTotal, &r.PelicanFailed,
+			&r.FingerprintTotal, &r.FingerprintSubstituted,
 		); err != nil {
 			return err
 		}
@@ -1093,28 +1089,26 @@ ttft_baseline AS (
     GROUP BY 1, 2, 3, 4, 5
     HAVING COUNT(*) >= 10
 ),
-pelican_with_peak AS (
+fingerprint_by_conc AS (
     SELECT
-        date_trunc('hour', p.created_at) AS bucket_hour,
+        date_trunc('hour', f.created_at) AS bucket_hour,
         ab.platform, ab.account_type, ab.plan_tier,
-        GREATEST(1, COALESCE((
-            SELECT MAX(ec.c_obs) FROM events_with_conc ec
-            WHERE ec.account_id = p.account_id
-              AND ec.end_ts BETWEEN p.created_at - INTERVAL '60 minutes' AND p.created_at
-        ), 1))::SMALLINT AS c_obs,
-        COUNT(*) AS pelican_total,
-        COUNT(*) FILTER (WHERE p.status <> 'success') AS pelican_failed
-    FROM pelican_tests p
-    JOIN account_buckets ab ON ab.account_id = p.account_id
-    WHERE p.created_at >= $1 AND p.created_at < $2
-      AND p.status <> 'running'
+        GREATEST(1, COALESCE(NULLIF(f.observed_concurrency, 0), 1))::SMALLINT AS c_obs,
+        COUNT(*) AS fingerprint_total,
+        COUNT(*) FILTER (WHERE f.verdict = 'suspected_substitution') AS fingerprint_substituted
+    FROM berth_fingerprint_tests f
+    JOIN account_buckets ab ON ab.account_id = f.account_id
+    WHERE f.created_at >= $1 AND f.created_at < $2
+      AND f.advisor_eligible = TRUE
+      AND f.status = 'completed'
+      AND f.verdict IN ('matched', 'suspected_substitution')
     GROUP BY 1, 2, 3, 4, 5
 )
 INSERT INTO berth_concurrency_bucket_hourly (
     bucket_hour, platform, account_type, plan_tier, concurrency_level,
     total_requests, distinct_accounts, err_429_count, err_403_count, err_529_count,
     err_5xx_count, stream_disconnects, ttft_sample_count, ttft_ratio_p50, ttft_ratio_p90,
-    avg_duration_ms, pelican_total, pelican_failed, updated_at
+    avg_duration_ms, fingerprint_total, fingerprint_substituted, updated_at
 )
 SELECT
     date_trunc('hour', e.end_ts) AS bucket_hour,
@@ -1128,17 +1122,17 @@ SELECT
     PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY e.first_token_ms / NULLIF(b.base_ttft_p50, 0))
         FILTER (WHERE e.first_token_ms > 0 AND b.base_ttft_p50 > 0),
     AVG(e.duration_ms) FILTER (WHERE e.duration_ms > 0),
-    COALESCE(MAX(pw.pelican_total), 0)::INT,
-    COALESCE(MAX(pw.pelican_failed), 0)::INT,
+    COALESCE(MAX(fp.fingerprint_total), 0)::INT,
+    COALESCE(MAX(fp.fingerprint_substituted), 0)::INT,
     NOW()
 FROM events_with_conc e
 LEFT JOIN ttft_baseline b
     ON b.platform = e.platform AND b.account_type = e.account_type
    AND b.plan_tier = e.plan_tier AND b.model_key = e.model_key AND b.tok_bucket = e.tok_bucket
-LEFT JOIN pelican_with_peak pw
-    ON pw.bucket_hour = date_trunc('hour', e.end_ts)
-   AND pw.platform = e.platform AND pw.account_type = e.account_type
-   AND pw.plan_tier = e.plan_tier AND pw.c_obs = e.c_obs
+LEFT JOIN fingerprint_by_conc fp
+    ON fp.bucket_hour = date_trunc('hour', e.end_ts)
+   AND fp.platform = e.platform AND fp.account_type = e.account_type
+   AND fp.plan_tier = e.plan_tier AND fp.c_obs = e.c_obs
 GROUP BY 1, 2, 3, 4, 5
 ON CONFLICT (bucket_hour, platform, account_type, plan_tier, concurrency_level)
 DO UPDATE SET
@@ -1153,7 +1147,7 @@ DO UPDATE SET
     ttft_ratio_p50 = EXCLUDED.ttft_ratio_p50,
     ttft_ratio_p90 = EXCLUDED.ttft_ratio_p90,
     avg_duration_ms = EXCLUDED.avg_duration_ms,
-    pelican_total = EXCLUDED.pelican_total,
-    pelican_failed = EXCLUDED.pelican_failed,
+    fingerprint_total = EXCLUDED.fingerprint_total,
+    fingerprint_substituted = EXCLUDED.fingerprint_substituted,
     updated_at = NOW();
 `

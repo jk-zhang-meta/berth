@@ -47,6 +47,10 @@ func RegisterAdminRoutes(
 
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
+		if h.BerthFingerprint != nil {
+			// Reference bank refresh is admin-only and never exposed on shared user routes.
+			admin.POST("/accounts/fingerprint/bank/refresh", h.BerthFingerprint.RefreshBank)
+		}
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
@@ -367,6 +371,9 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		if h.BerthConcurrency != nil {
 			accounts.GET("/recommended-concurrency", h.BerthConcurrency.GetRecommendedConcurrency)
 		}
+		if h.BerthFingerprint != nil {
+			accounts.GET("/fingerprint/bank", h.BerthFingerprint.GetBankStatus)
+		}
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)
 		accounts.GET("/upstream-billing-probe/settings", h.Admin.Account.GetUpstreamBillingProbeSettings)
 		accounts.PUT("/upstream-billing-probe/settings", h.Admin.Account.UpdateUpstreamBillingProbeSettings)
@@ -401,6 +408,11 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/:id/opencode-go-usage/refresh", h.Admin.Account.RefreshOpenCodeGoUsage)
 		accounts.DELETE("/:id", h.Admin.Account.Delete)
 		accounts.POST("/:id/test", h.Admin.Account.Test)
+		if h.BerthFingerprint != nil {
+			accounts.POST("/:id/fingerprint-tests", h.BerthFingerprint.RunAccountFingerprint)
+			accounts.GET("/:id/fingerprint-tests", h.BerthFingerprint.ListAccountFingerprints)
+			accounts.DELETE("/:id/fingerprint-tests/:testId", h.BerthFingerprint.DeleteAccountFingerprint)
+		}
 		accounts.POST("/:id/recover-state", h.Admin.Account.RecoverState)
 		accounts.POST("/:id/refresh", h.Admin.Account.Refresh)
 		accounts.POST("/:id/apply-oauth-credentials", h.Admin.Account.ApplyOAuthCredentials)

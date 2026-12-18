@@ -238,10 +238,11 @@ type Account struct {
 	CreatedAt               time.Time                      `json:"created_at"`
 	UpdatedAt               time.Time                      `json:"updated_at"`
 
-	OwnerUserID  int64  `json:"owner_user_id,omitempty"`
-	OwnerLabel   string `json:"owner_label,omitempty"`
-	FirstTokenMs *int64 `json:"first_token_ms,omitempty"`
-	DurationMs   *int64 `json:"duration_ms,omitempty"`
+	OwnerUserID       int64                              `json:"owner_user_id,omitempty"`
+	OwnerLabel        string                             `json:"owner_label,omitempty"`
+	FirstTokenMs      *int64                             `json:"first_token_ms,omitempty"`
+	DurationMs        *int64                             `json:"duration_ms,omitempty"`
+	LatestFingerprint *service.AccountFingerprintSummary `json:"latest_fingerprint,omitempty"`
 
 	Schedulable bool `json:"schedulable"`
 
@@ -371,10 +372,11 @@ type AccountListItem struct {
 	AutoPauseOnExpired      bool       `json:"auto_pause_on_expired"`
 	CreatedAt               time.Time  `json:"created_at"`
 	UpdatedAt               time.Time  `json:"updated_at"`
-	OwnerUserID             int64      `json:"owner_user_id,omitempty"`
-	OwnerLabel              string     `json:"owner_label,omitempty"`
-	FirstTokenMs            *int64     `json:"first_token_ms,omitempty"`
-	DurationMs              *int64     `json:"duration_ms,omitempty"`
+	OwnerUserID             int64                              `json:"owner_user_id,omitempty"`
+	OwnerLabel              string                             `json:"owner_label,omitempty"`
+	FirstTokenMs            *int64                             `json:"first_token_ms,omitempty"`
+	DurationMs              *int64                             `json:"duration_ms,omitempty"`
+	LatestFingerprint       *service.AccountFingerprintSummary `json:"latest_fingerprint,omitempty"`
 
 	Schedulable bool `json:"schedulable"`
 

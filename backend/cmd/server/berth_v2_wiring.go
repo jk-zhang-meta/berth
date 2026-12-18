@@ -20,10 +20,12 @@ import (
 	"github.com/jk-zhang-meta/berth/internal/pkg/cage"
 	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
 	"github.com/jk-zhang-meta/berth/internal/service"
+	"github.com/redis/go-redis/v9"
 )
 
 type berthV2Deps struct {
 	db                       *sql.DB
+	redis                    *redis.Client
 	cfg                      *config.Config
 	adminService             service.AdminService
 	oAuthRefreshAPI          *service.OAuthRefreshAPI
@@ -212,6 +214,31 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 		Grok:        deps.grokTokenProvider,
 		Accounts:    deps.adminService,
 	})
+
+	// Track E: Per-account Dubias (lmfpd) model fingerprint diagnostics.
+	if deps.handlers.Admin != nil && deps.handlers.Admin.Account != nil {
+		if ats := deps.handlers.Admin.Account.AccountTestService(); ats != nil {
+			ats.SetOpenAITokenProvider(deps.openAITokenProvider)
+			fpCacheDir := filepath.Join(os.TempDir(), "berth-lmfpd")
+			if deps.cfg != nil && strings.TrimSpace(deps.cfg.Pricing.DataDir) != "" {
+				fpCacheDir = filepath.Join(deps.cfg.Pricing.DataDir, "lmfpd")
+			}
+			fpRepo := service.NewBerthFingerprintRepository(deps.db)
+			fpDetectorMgr := service.NewFingerprintDetectorManager(service.FingerprintDetectorOptions{
+				CacheDir: fpCacheDir,
+			})
+			fpProbe := service.NewBerthAccountTextProbe(ats, deps.concurrencyService, cageService)
+			fpService := service.NewBerthFingerprintService(fpRepo, fpDetectorMgr, fpProbe, deps.redis)
+			if recovered, recErr := fpService.RecoverStaleRuns(ctx); recErr != nil {
+				log.Printf("Warning: berth-v2 fingerprint stale-run recovery failed: %v", recErr)
+			} else if recovered > 0 {
+				log.Printf("Berth-v2: recovered %d stale running fingerprint tests", recovered)
+			}
+			fpService.StartStaleReconciler(ctx)
+			deps.handlers.Admin.Account.SetFingerprintService(fpService)
+			deps.handlers.BerthFingerprint = handler.NewBerthFingerprintHandler(fpService, deps.stewardStore)
+		}
+	}
 
 	return runCleanup, nil
 }

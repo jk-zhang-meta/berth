@@ -474,6 +474,7 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		Status: a.Status, ErrorMessage: a.ErrorMessage, LastUsedAt: a.LastUsedAt, ExpiresAt: a.ExpiresAt,
 		AutoPauseOnExpired: a.AutoPauseOnExpired, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		OwnerUserID: a.OwnerUserID, OwnerLabel: a.OwnerLabel, FirstTokenMs: a.FirstTokenMs, DurationMs: a.DurationMs,
+		LatestFingerprint: a.LatestFingerprint,
 		Schedulable: a.Schedulable, RateLimitedAt: a.RateLimitedAt, RateLimitResetAt: a.RateLimitResetAt,
 		OverloadUntil: a.OverloadUntil, TempUnschedulableUntil: a.TempUnschedulableUntil,
 		TempUnschedulableReason: a.TempUnschedulableReason, SessionWindowStart: a.SessionWindowStart,

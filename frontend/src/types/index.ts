@@ -1451,7 +1451,148 @@ export interface Account {
   owner_label?: string
   first_token_ms?: number | null
   duration_ms?: number | null
+  latest_fingerprint?: AccountFingerprintSummary | null
   grok_model_diagnostics?: GrokModelDiagnostics
+}
+
+export type AccountFingerprintVerdict =
+  | 'matched'
+  | 'suspected_substitution'
+  | 'suspicious_sequence'
+  | 'inconclusive'
+  | 'unlisted_reference'
+  | 'unscorable'
+  | 'failed'
+  | 'cancelled'
+  | ''
+
+export interface AccountFingerprintSummary {
+  id: number
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  requested_model: string
+  upstream_model?: string
+  expected_identity?: string
+  predicted_model?: string
+  predicted_display_name?: string
+  predicted_family?: string
+  verdict: AccountFingerprintVerdict
+  verdict_reason?: string
+  confidence?: number | null
+  model_in_bank: boolean
+  used_outputs: number
+  total_outputs: number
+  duration_ms: number
+  created_at: string
+  updated_at: string
+  finished_at?: string | null
+}
+
+export interface FingerprintCandidate {
+  model: string
+  display_name: string
+  family: string
+  family_name: string
+  score: number
+  probability: number | null
+}
+
+export interface FingerprintSample {
+  index: number
+  challenge_id?: string
+  state: 'queued' | 'running' | 'complete' | 'truncated' | 'failed' | 'cancelled'
+  parsed_numbers: number
+  expected_count: number
+  minimum_numbers: number
+  accepted: boolean
+  raw_out_of_range_count: number
+  first_byte_ms?: number | null
+  duration_ms: number
+  finish_reason?: string
+  truncated?: boolean
+  error?: string
+}
+
+export interface FingerprintSequence {
+  autocorrelation: number
+  small_step_share: number
+  model_like: boolean
+}
+
+export interface AccountFingerprintRecord {
+  id: number
+  account_id: number
+  triggered_by_user_id?: number | null
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  trigger_source: string
+  requested_model: string
+  upstream_model: string
+  expected_identity: string
+  predicted_model: string
+  predicted_display_name: string
+  predicted_family: string
+  predicted_family_name: string
+  decision: string
+  verdict: AccountFingerprintVerdict
+  verdict_reason: string
+  confidence: number | null
+  requested_model_probability: number | null
+  requested_model_rank: number | null
+  ranking_score: number | null
+  probability_status: string
+  probability_scope: string
+  used_outputs: number
+  total_outputs: number
+  model_in_bank: boolean
+  model_like: boolean | null
+  sdk_version: string
+  bank_built_at: string
+  detector_sha256: string
+  bank_sha256: string
+  verdict_policy_version: string
+  protocol: string
+  prompt_profile: string
+  observed_concurrency: number
+  advisor_eligible: boolean
+  advisor_exclusion_reason: string
+  top_candidates: FingerprintCandidate[]
+  samples: FingerprintSample[]
+  sequence: FingerprintSequence | null
+  error_message?: string
+  duration_ms: number
+  started_at: string
+  finished_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface FingerprintReferenceModel {
+  id: string
+  display_name: string
+  family: string
+  family_name: string
+  response_count?: number
+}
+
+export interface FingerprintBankStatus {
+  ready: boolean
+  sdk_version: string
+  bank_built_at?: string
+  detector_sha256?: string
+  bank_sha256?: string
+  model_count: number
+  models?: FingerprintReferenceModel[]
+  source?: string
+  loaded_at?: string | null
+  last_error?: string
+}
+
+export interface FingerprintProgressEvent {
+  type: 'started' | 'sample_started' | 'sample_completed' | 'analyzing' | 'completed' | 'failed' | 'cancelled'
+  test_id?: number
+  model?: string
+  sample?: FingerprintSample
+  record?: AccountFingerprintRecord
+  message?: string
 }
 
 // The admin account list may return this compact shape when lite=1. Detail

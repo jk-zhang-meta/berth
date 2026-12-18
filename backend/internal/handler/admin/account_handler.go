@@ -71,6 +71,7 @@ type AccountHandler struct {
 	cfg                     *config.Config
 	opencodeGoUsage         *service.OpenCodeGoUsageService
 	stewards                *service.StewardStore
+	fingerprintService      *service.BerthFingerprintService
 }
 
 func (h *AccountHandler) SetStewards(store *service.StewardStore) {
@@ -78,6 +79,20 @@ func (h *AccountHandler) SetStewards(store *service.StewardStore) {
 		return
 	}
 	h.stewards = store
+}
+
+func (h *AccountHandler) SetFingerprintService(svc *service.BerthFingerprintService) {
+	if h == nil {
+		return
+	}
+	h.fingerprintService = svc
+}
+
+func (h *AccountHandler) AccountTestService() *service.AccountTestService {
+	if h == nil {
+		return nil
+	}
+	return h.accountTestService
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.
@@ -931,6 +946,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 
 	h.attachStewards(c.Request.Context(), result)
+	h.attachLatestFingerprints(c.Request.Context(), result)
 	h.enrichShadowParents(c.Request.Context(), result)
 
 	if lite {
@@ -3823,6 +3839,30 @@ func (h *AccountHandler) attachStewards(ctx context.Context, result []AccountWit
 			if latency.DurationMs.Valid {
 				result[i].DurationMs = &latency.DurationMs.Int64
 			}
+		}
+	}
+}
+
+func (h *AccountHandler) attachLatestFingerprints(ctx context.Context, result []AccountWithConcurrency) {
+	if h == nil || h.fingerprintService == nil || len(result) == 0 {
+		return
+	}
+	ids := make([]int64, 0, len(result))
+	for i := range result {
+		if result[i].Account != nil {
+			ids = append(ids, result[i].ID)
+		}
+	}
+	summaries := h.fingerprintService.LatestSummariesForAccounts(ctx, ids)
+	if len(summaries) == 0 {
+		return
+	}
+	for i := range result {
+		if result[i].Account == nil {
+			continue
+		}
+		if summary, ok := summaries[result[i].ID]; ok && summary != nil {
+			result[i].LatestFingerprint = summary
 		}
 	}
 }

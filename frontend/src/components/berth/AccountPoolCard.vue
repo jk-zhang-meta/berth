@@ -60,6 +60,27 @@
       </span>
     </div>
 
+    <!-- 单账号独立模型指纹 / 降智检测状态 -->
+    <div class="card-fingerprint-row" data-testid="card-fingerprint-row">
+      <div class="fp-row-label">
+        <span>{{ t('admin.accounts.columns.fingerprint') }}</span>
+      </div>
+      <div class="fp-row-main">
+        <AccountFingerprintBadge
+          :summary="account.latest_fingerprint ?? null"
+          @open="emit('fingerprint', account)"
+        />
+        <button
+          type="button"
+          class="fp-detect-btn"
+          :title="t('admin.accounts.fingerprint.openModal')"
+          @click="emit('fingerprint', account)"
+        >
+          {{ account.latest_fingerprint ? t('admin.accounts.fingerprint.inspectOrRetest') : t('admin.accounts.fingerprint.detectShort') }}
+        </button>
+      </div>
+    </div>
+
     <!-- 关联代理：默认显示在卡片上，下拉框支持自由切换 -->
     <div class="card-proxy-row">
       <div class="proxy-select-wrap">
@@ -356,6 +377,7 @@ import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
+import AccountFingerprintBadge from '@/components/account/AccountFingerprintBadge.vue'
 import { adminAPI } from '@/api'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
@@ -411,6 +433,7 @@ const emit = defineEmits<{
   edit: [account: Account]
   delete: [account: Account]
   more: [account: Account, event: MouseEvent]
+  fingerprint: [account: Account]
   'toggle-schedulable': [account: Account]
   'account-updated': [account: Account]
   'usage-loaded': [usage: AccountUsageInfo]
@@ -1369,5 +1392,61 @@ const onMore = (event: MouseEvent) => {
 .btn-save:disabled {
   opacity: 0.6;
   cursor: not-allowed;
+}
+.card-fingerprint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.025);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+:global(.dark) .card-fingerprint-row {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+.fp-row-label {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  letter-spacing: 0.02em;
+}
+:global(.dark) .fp-row-label {
+  color: #94a3b8;
+}
+.fp-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.fp-detect-btn {
+  flex: none;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(13, 148, 136, 0.25);
+  background: rgba(13, 148, 136, 0.08);
+  color: #0f766e;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.fp-detect-btn:hover {
+  background: rgba(13, 148, 136, 0.16);
+  border-color: rgba(13, 148, 136, 0.45);
+}
+:global(.dark) .fp-detect-btn {
+  border-color: rgba(45, 212, 191, 0.3);
+  background: rgba(20, 184, 166, 0.14);
+  color: #5eead4;
+}
+:global(.dark) .fp-detect-btn:hover {
+  background: rgba(20, 184, 166, 0.24);
 }
 </style>

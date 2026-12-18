@@ -353,11 +353,34 @@ func (h *MarketplaceHandler) ServiceDetails(c *gin.Context) {
 			return
 		}
 		_ = rows.Close()
-		// Only summary fields are shared. Raw prompts, generated HTML, internal
-		// provider errors and account identifiers remain private.
+		// Only sanitized summary fields are shared. Raw prompts, model outputs,
+		// internal provider errors, actor IDs and account identifiers remain private.
+		// Excludes deleted accounts and non-completed runs.
 		tests, e := h.db.QueryContext(c.Request.Context(), `SELECT kind,status,latency_ms,created_at FROM (
-		 SELECT '连通性测试' AS kind,r.status,r.latency_ms,r.created_at FROM scheduled_test_results r JOIN scheduled_test_plans p ON p.id=r.plan_id JOIN account_groups ag ON ag.account_id=p.account_id WHERE ag.group_id=$1
-		 UNION ALL SELECT '鹈鹕测智' AS kind,t.status,t.duration_ms AS latency_ms,t.created_at FROM pelican_tests t JOIN account_groups ag ON ag.account_id=t.account_id WHERE ag.group_id=$1
+		 SELECT '连通性测试' AS kind,r.status,r.latency_ms,r.created_at
+		   FROM scheduled_test_results r
+		   JOIN scheduled_test_plans p ON p.id=r.plan_id
+		   JOIN account_groups ag ON ag.account_id=p.account_id
+		   JOIN accounts a ON a.id=p.account_id AND a.deleted_at IS NULL
+		  WHERE ag.group_id=$1
+		 UNION ALL
+		 SELECT '模型指纹检测' AS kind,
+		        CASE t.verdict
+		            WHEN 'matched' THEN 'matched'
+		            WHEN 'suspected_substitution' THEN 'suspected_substitution'
+		            WHEN 'suspicious_sequence' THEN 'suspicious_sequence'
+		            WHEN 'unlisted_reference' THEN 'unlisted_reference'
+		            WHEN 'inconclusive' THEN 'inconclusive'
+		            WHEN 'unscorable' THEN 'unscorable'
+		            ELSE 'failed'
+		        END AS status,
+		        t.duration_ms AS latency_ms,
+		        t.created_at
+		   FROM berth_fingerprint_tests t
+		   JOIN account_groups ag ON ag.account_id=t.account_id
+		   JOIN accounts a ON a.id=t.account_id AND a.deleted_at IS NULL
+		  WHERE ag.group_id=$1
+		    AND t.status='completed'
 		) results ORDER BY created_at DESC LIMIT 20`, groupID)
 		if e != nil {
 			marketError(c, e)
