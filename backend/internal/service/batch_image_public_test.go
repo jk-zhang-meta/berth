@@ -878,7 +878,7 @@ func (r *publicBatchImageAccountRepo) ListSchedulableUngroupedByPlatform(ctx con
 	}
 	var out []Account
 	for _, account := range accounts {
-		if len(account.GroupIDs) == 0 {
+		if account.matchesSchedulingGroup(nil) {
 			out = append(out, account)
 		}
 	}

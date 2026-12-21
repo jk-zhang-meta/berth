@@ -57,6 +57,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 		"/images/batches/:id/cancel": "control-plane cancellation with no user prompt",
 		"/stt":                       "speech transcription is not a text-generation prompt",
 		"/custom-voices":             "voice profile management has no model prompt",
+		"/files":                     "temporary MP4 staging upload only; prompt inspection occurs on the referencing model request",
 	}
 
 	unclassified := make([]string, 0)
@@ -103,7 +104,7 @@ func TestResponsesWebSocketHasFirstAndSubsequentTurnPromptGates(t *testing.T) {
 	wsSource := string(handlerSource)[wsStart:]
 	require.Less(t,
 		strings.Index(wsSource, `"first_turn"`),
-		strings.Index(wsSource, `TryAcquireUserSlotForAPIKey`),
+		strings.Index(wsSource, `acquireOpenAIWSUserSlot(`),
 		"the first response.create gate must precede per-request user/account slots",
 	)
 }

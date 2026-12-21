@@ -879,7 +879,11 @@ func (p *BerthAccountTextProbe) probeCNResponses(
 		"store":  false,
 	}
 	payloadBytes, _ := json.Marshal(payload)
-	payloadBytes = normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
+	var normErr error
+	payloadBytes, normErr = normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
+	if normErr != nil {
+		return nil, normErr
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(payloadBytes))
 	if err != nil {

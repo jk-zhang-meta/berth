@@ -34,9 +34,9 @@ const (
 )
 
 type BatchImageAccountSelectionRepository interface {
-	ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]Account, error)
 	GetByID(ctx context.Context, id int64) (*Account, error)
 	ListSchedulableByPlatform(ctx context.Context, platform string) ([]Account, error)
+	ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]Account, error)
 	ListSchedulableByGroupIDAndPlatform(ctx context.Context, groupID int64, platform string) ([]Account, error)
 }
 

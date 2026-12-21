@@ -59,14 +59,15 @@ func (s *MarketplaceService) publicAccountIDs(ctx context.Context, ids []int64, 
 }
 
 func (s *SchedulerSnapshotService) filterMarketplacePublicAccounts(ctx context.Context, accounts []Account, groupID *int64) ([]Account, error) {
-	if s.marketplace == nil || (!s.isRunModeSimple() && groupID != nil && *groupID > 0) {
+	sharedSimplePool := s.cfg != nil && s.cfg.UsesSharedSimpleModePool()
+	if s.marketplace == nil || (!sharedSimplePool && groupID != nil && *groupID > 0) {
 		return accounts, nil
 	}
 	ids := make([]int64, len(accounts))
 	for i := range accounts {
 		ids[i] = accounts[i].ID
 	}
-	allowed, err := s.marketplace.publicAccountIDs(ctx, ids, s.isRunModeSimple())
+	allowed, err := s.marketplace.publicAccountIDs(ctx, ids, sharedSimplePool)
 	if err != nil {
 		return nil, err
 	}
