@@ -72,6 +72,7 @@ type AccountHandler struct {
 	opencodeGoUsage         *service.OpenCodeGoUsageService
 	stewards                *service.StewardStore
 	fingerprintService      *service.BerthFingerprintService
+	oauthRefreshAPI         *service.OAuthRefreshAPI
 }
 
 func (h *AccountHandler) SetStewards(store *service.StewardStore) {
@@ -86,6 +87,13 @@ func (h *AccountHandler) SetFingerprintService(svc *service.BerthFingerprintServ
 		return
 	}
 	h.fingerprintService = svc
+}
+
+func (h *AccountHandler) SetOAuthRefreshAPI(api *service.OAuthRefreshAPI) {
+	if h == nil {
+		return
+	}
+	h.oauthRefreshAPI = api
 }
 
 func (h *AccountHandler) AccountTestService() *service.AccountTestService {
@@ -1221,8 +1229,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		createdAccount = account
 		// Antigravity OAuth: 新账号直接设置隐私
 		h.adminService.ForceAntigravityPrivacy(ctx, account)
-		// OpenAI OAuth: 新账号直接设置隐私
-		h.adminService.ForceOpenAIPrivacy(ctx, account)
+		// OpenAI OAuth: 新账号直接设置隐私（SIWC 账号跳过 chatgpt.com 隐私设置）
+		if !account.IsOpenAISIWC() {
+			h.adminService.ForceOpenAIPrivacy(ctx, account)
+		}
 		return h.buildAccountResponseWithRuntime(ctx, account), nil
 	})
 	if err != nil {
@@ -1643,6 +1653,29 @@ func (h *AccountHandler) PreviewFromCRS(c *gin.Context) {
 	response.Success(c, result)
 }
 
+type antigravityManualRefreshExecutor struct {
+	*service.AntigravityTokenRefresher
+	oauthService     *service.AntigravityOAuthService
+	projectIDMissing bool
+}
+
+func (e *antigravityManualRefreshExecutor) Refresh(ctx context.Context, account *service.Account) (map[string]any, error) {
+	tokenInfo, err := e.oauthService.RefreshAccountToken(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	e.projectIDMissing = tokenInfo.ProjectIDMissing
+
+	newCredentials := e.oauthService.BuildAccountCredentials(tokenInfo)
+	newCredentials = service.MergeCredentials(account.Credentials, newCredentials)
+	if newProjectID, _ := newCredentials["project_id"].(string); newProjectID == "" {
+		if oldProjectID := strings.TrimSpace(account.GetCredential("project_id")); oldProjectID != "" {
+			newCredentials["project_id"] = oldProjectID
+		}
+	}
+	return newCredentials, nil
+}
+
 // refreshSingleAccount refreshes credentials for a single OAuth account.
 // Returns (updatedAccount, warning, error) where warning is used for Antigravity ProjectIDMissing scenario.
 func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *service.Account) (*service.Account, string, error) {
@@ -1656,15 +1689,21 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
 
+	if h.oauthRefreshAPI != nil {
+		return h.refreshSingleAccountViaAPI(ctx, account)
+	}
+
 	var newCredentials map[string]any
 
 	if account.IsOpenAI() {
 		tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(ctx, account)
 		if err != nil {
-			// 刷新失败但 access_token 可能仍有效，尝试设置隐私
-			service.AfterAccountCommit(ctx, func(committed context.Context) {
-				h.adminService.EnsureOpenAIPrivacy(committed, account)
-			})
+			// 刷新失败但 access_token 可能仍有效，尝试设置隐私（SIWC 账号跳过）
+			if !account.IsOpenAISIWC() {
+				service.AfterAccountCommit(ctx, func(committed context.Context) {
+					h.adminService.EnsureOpenAIPrivacy(committed, account)
+				})
+			}
 			return nil, "", err
 		}
 
@@ -1783,10 +1822,110 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			}
 		}
 
-		// OpenAI OAuth: 刷新成功后检查并设置 privacy_mode
-		h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
+		// OpenAI OAuth: 刷新成功后检查并设置 privacy_mode（SIWC 账号跳过）
+		if !updatedAccount.IsOpenAISIWC() {
+			h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
+		}
 		// Antigravity OAuth: 刷新成功后检查并设置 privacy_mode
 		h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
+	})
+
+	return updatedAccount, "", nil
+}
+
+func (h *AccountHandler) refreshSingleAccountViaAPI(ctx context.Context, account *service.Account) (*service.Account, string, error) {
+	var executor service.OAuthRefreshExecutor
+	var agExec *antigravityManualRefreshExecutor
+
+	switch {
+	case account.IsOpenAI():
+		if h.openaiOAuthService == nil {
+			return nil, "", fmt.Errorf("openai oauth service is not configured")
+		}
+		executor = service.NewOpenAITokenRefresher(h.openaiOAuthService, nil)
+	case account.Platform == service.PlatformGemini:
+		if h.geminiOAuthService == nil {
+			return nil, "", fmt.Errorf("gemini oauth service is not configured")
+		}
+		executor = service.NewGeminiTokenRefresher(h.geminiOAuthService)
+	case account.Platform == service.PlatformAntigravity:
+		if h.antigravityOAuthService == nil {
+			return nil, "", fmt.Errorf("antigravity oauth service is not configured")
+		}
+		agExec = &antigravityManualRefreshExecutor{
+			AntigravityTokenRefresher: service.NewAntigravityTokenRefresher(h.antigravityOAuthService),
+			oauthService:              h.antigravityOAuthService,
+		}
+		executor = agExec
+	case account.Platform == service.PlatformGrok:
+		if h.grokOAuthService == nil {
+			return nil, "", fmt.Errorf("grok oauth service is not configured")
+		}
+		executor = service.NewGrokTokenRefresher(h.grokOAuthService)
+	default:
+		if h.oauthService == nil {
+			return nil, "", fmt.Errorf("oauth service is not configured")
+		}
+		executor = service.NewClaudeTokenRefresher(h.oauthService)
+	}
+
+	result, err := h.oauthRefreshAPI.ForceRefresh(ctx, account, executor)
+	if err != nil {
+		if account.IsOpenAI() && !account.IsOpenAISIWC() {
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				h.adminService.EnsureOpenAIPrivacy(committed, account)
+			})
+		}
+		switch account.Platform {
+		case service.PlatformGemini:
+			return nil, "", fmt.Errorf("failed to refresh credentials: %w", err)
+		case service.PlatformGrok:
+			return nil, "", fmt.Errorf("failed to refresh Grok credentials: %w", err)
+		default:
+			return nil, "", err
+		}
+	}
+	if result == nil || result.LockHeld {
+		return nil, "", infraerrors.Conflict("OAUTH_REFRESH_IN_PROGRESS", "token refresh is already in progress on another worker; retry in a few seconds")
+	}
+	if !result.Refreshed {
+		return nil, "", infraerrors.Conflict("OAUTH_REFRESH_NOT_APPLIED", "token refresh was not executed or was superseded by a concurrent credential update; retry if needed")
+	}
+
+	updatedAccount := result.Account
+	if updatedAccount == nil {
+		updatedAccount = account
+	}
+
+	if agExec != nil && agExec.projectIDMissing {
+		h.invalidateScopedAccountToken(ctx, updatedAccount)
+		service.AfterAccountCommit(ctx, func(committed context.Context) {
+			h.adminService.EnsureAntigravityPrivacy(committed, updatedAccount)
+		})
+		return updatedAccount, "missing_project_id_temporary", nil
+	}
+
+	if result.Refreshed &&
+		account.Platform == service.PlatformAntigravity &&
+		account.Status == service.StatusError &&
+		strings.Contains(account.ErrorMessage, "missing_project_id:") {
+		if cleared, clearErr := h.adminService.ClearAccountError(ctx, account.ID); clearErr != nil {
+			return nil, "", fmt.Errorf("failed to clear account error: %w", clearErr)
+		} else if cleared != nil {
+			updatedAccount = cleared
+		}
+	}
+
+	service.AfterAccountCommit(ctx, func(commitCtx context.Context) {
+		if h.tokenCacheInvalidator != nil {
+			if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(commitCtx, updatedAccount); invalidateErr != nil {
+				log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", updatedAccount.ID, invalidateErr)
+			}
+		}
+		if !updatedAccount.IsOpenAISIWC() {
+			h.adminService.EnsureOpenAIPrivacy(commitCtx, updatedAccount)
+		}
+		h.adminService.EnsureAntigravityPrivacy(commitCtx, updatedAccount)
 	})
 
 	return updatedAccount, "", nil
@@ -1893,7 +2032,42 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 	// Re-auth only returns authentication fields. Preserve account configuration
 	// stored alongside them (for example model_mapping), while allowing the new
 	// OAuth values to replace their existing counterparts.
+	incomingCreds := req.Credentials
 	req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
+	// Clean obsolete OpenAI auth-mode keys so reauthorizing an SIWC or PAT account
+	// with standard OAuth / Device Code (or migrating PAT -> SIWC) never inherits
+	// stale mode-specific credentials.
+	if existing.Platform == service.PlatformOpenAI && req.Type == service.AccountTypeOAuth {
+		incomingAuthMode := ""
+		if rawMode, ok := incomingCreds["auth_mode"].(string); ok {
+			incomingAuthMode = strings.TrimSpace(rawMode)
+		}
+		incomingIsSIWC := strings.EqualFold(incomingAuthMode, service.OpenAIAuthModeSIWC)
+		incomingIsPAT := strings.EqualFold(incomingAuthMode, service.OpenAIAuthModePersonalAccessToken) ||
+			strings.EqualFold(incomingAuthMode, "personal_access_token")
+		if !incomingIsSIWC {
+			delete(req.Credentials, "device_id")
+			delete(req.Credentials, "earliest_refresh_at")
+			if existing.IsOpenAISIWC() {
+				if rawScope, _ := incomingCreds["scope"].(string); strings.TrimSpace(rawScope) == "" {
+					delete(req.Credentials, "scope")
+				}
+				if rawClientID, _ := incomingCreds["client_id"].(string); strings.TrimSpace(rawClientID) == "" {
+					delete(req.Credentials, "client_id")
+				}
+			}
+			if !incomingIsPAT && incomingAuthMode == "" {
+				delete(req.Credentials, "auth_mode")
+			}
+		} else {
+			req.Credentials["auth_mode"] = service.OpenAIAuthModeSIWC
+		}
+		if !incomingIsPAT {
+			delete(req.Credentials, "openai_auth_mode")
+		} else {
+			req.Credentials = service.NormalizeOpenAIPersonalAccessTokenCredentials(nil, nil, req.Credentials)
+		}
+	}
 	// Drop SSO/password residue; re-auth must leave only OAuth tokens on disk.
 	req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
 
@@ -2531,7 +2705,9 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 				case service.PlatformAntigravity:
 					antigravityPrivacyAccounts = append(antigravityPrivacyAccounts, account)
 				case service.PlatformOpenAI:
-					openaiPrivacyAccounts = append(openaiPrivacyAccounts, account)
+					if !account.IsOpenAISIWC() {
+						openaiPrivacyAccounts = append(openaiPrivacyAccounts, account)
+					}
 				}
 			}
 			// OpenAI APIKey 账号异步探测 /v1/responses 能力。
@@ -3633,6 +3809,10 @@ func (h *AccountHandler) SetPrivacy(c *gin.Context) {
 	var mode string
 	switch account.Platform {
 	case service.PlatformOpenAI:
+		if account.IsOpenAISIWC() {
+			response.BadRequest(c, "SIWC OpenAI accounts do not support ChatGPT privacy setting")
+			return
+		}
 		mode = h.adminService.ForceOpenAIPrivacy(c.Request.Context(), account)
 	case service.PlatformAntigravity:
 		mode = h.adminService.ForceAntigravityPrivacy(c.Request.Context(), account)

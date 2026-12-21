@@ -18,7 +18,7 @@ import (
 type reqClientOptions struct {
 	ProxyURL    string        // 代理 URL（支持 http/https/socks5）
 	Timeout     time.Duration // 请求超时时间
-	Impersonate bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
+	Impersonate bool          // 是否模拟浏览器指纹（Chrome uTLS + H2 + 剥离导航头）
 	ForceHTTP2  bool          // 是否强制使用 HTTP/2
 }
 
@@ -39,6 +39,16 @@ var sharedReqClients sync.Map
 // getSharedReqClient 获取共享的 req 客户端实例
 // 性能优化：相同配置复用同一客户端，避免重复创建
 func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
+	trimmed, _, err := proxyurl.Parse(opts.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	// Fail-closed BEFORE cache lookup so toggling EDGE_DATA_PLANE_STRICT=true
+	// can never reuse a previously cached direct-egress client.
+	if trimmed == "" && isEdgeDataPlaneStrict() {
+		return nil, service.ErrCentralDirectEgressBlocked
+	}
+
 	key := buildReqClientKey(opts)
 	if cached, ok := sharedReqClients.Load(key); ok {
 		if c, ok := cached.(*req.Client); ok {
@@ -47,24 +57,30 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 	}
 
 	client := req.C().SetTimeout(opts.Timeout)
-	// Prevent cross-account TLS session ticket/PSK correlation across shared OAuth
-	// refresh HTTP clients (C-10).
-	if tlsCfg := client.GetTLSClientConfig(); tlsCfg != nil {
-		tlsCfg.SessionTicketsDisabled = true
-		tlsCfg.ClientSessionCache = nil
-	}
 	if opts.ForceHTTP2 {
 		client = client.EnableForceHTTP2()
 	}
 	if opts.Impersonate {
-		// Berth v2: Do NOT call client.ImpersonateFirefox() (eliminates the
-		// Firefox TLS/UA Frankensignature on Codex/OpenAI backend-api calls).
-		// Use a neutral HTTP/2-capable client with explicit Codex headers.
-		client = client.SetCommonHeader("Accept-Language", "en-US,en;q=0.9")
+		// Upgrade privacy/backend-api client to consistent Chrome uTLS + H2 settings,
+		// stripping navigation-only defaults and imroc/req's zh-CN Accept-Language so
+		// Chrome TLS matches the browser/API headers cleanly.
+		client = client.ImpersonateChrome().SetCookieJar(nil)
+		client.Headers.Del("Upgrade-Insecure-Requests")
+		client.Headers.Del("Sec-Fetch-User")
+		client.Headers.Del("Pragma")
+		client.Headers.Del("Cache-Control")
+		client = client.
+			SetCommonHeader("Accept-Language", "en-US,en;q=0.9").
+			SetCommonHeader("Sec-Fetch-Site", "same-origin").
+			SetCommonHeader("Sec-Fetch-Mode", "cors").
+			SetCommonHeader("Sec-Fetch-Dest", "empty")
 	}
-	trimmed, _, err := proxyurl.Parse(opts.ProxyURL)
-	if err != nil {
-		return nil, err
+	// Prevent cross-account TLS session ticket/PSK correlation across shared OAuth
+	// and privacy HTTP clients (C-10). Applied after ImpersonateChrome() so uTLS
+	// setup never re-enables session tickets or a shared ClientSessionCache.
+	if tlsCfg := client.GetTLSClientConfig(); tlsCfg != nil {
+		tlsCfg.SessionTicketsDisabled = true
+		tlsCfg.ClientSessionCache = nil
 	}
 	if edgeRT := service.NewEdgeLandingRoundTripper(trimmed); edgeRT != nil {
 		client.GetTransport().WrapRoundTripFunc(func(_ http.RoundTripper) req.HttpRoundTripFunc {
@@ -109,6 +125,6 @@ func CreatePrivacyReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:    proxyURL,
 		Timeout:     30 * time.Second,
-		Impersonate: true, // Enable browser TLS fingerprint impersonation (Firefox, see getSharedReqClient)
+		Impersonate: true, // Enable Chrome browser TLS fingerprint impersonation (see getSharedReqClient)
 	})
 }

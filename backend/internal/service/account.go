@@ -131,6 +131,7 @@ const GrokMediaEligibleExtraKey = "grok_media_eligible"
 
 const (
 	OpenAIAuthModePersonalAccessToken = "personalAccessToken"
+	OpenAIAuthModeSIWC                = "siwc"
 	openAIAuthModeCredentialKey       = "auth_mode"
 	openAIAuthModeLegacyCredentialKey = "openai_auth_mode"
 )
@@ -1641,8 +1642,31 @@ func (a *Account) IsOpenAIOAuthLike() bool {
 
 // UsesOpenAICodexProtocol preserves legacy OpenAI gateway OAuth routing for
 // accounts whose platform is implicit, while adding OpenAI SetupToken.
+// Sign in with ChatGPT (SIWC) OAuth accounts target api.openai.com/v1 directly
+// and MUST NOT use the private ChatGPT/Codex backend protocol.
 func (a *Account) UsesOpenAICodexProtocol() bool {
-	return a != nil && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
+	if a == nil || a.IsOpenAISIWC() {
+		return false
+	}
+	return a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike()
+}
+
+// IsOpenAISIWC reports whether this account uses Sign in with ChatGPT (SIWC /
+// dynamic_agent_client) OAuth targeting https://api.openai.com/v1.
+func (a *Account) IsOpenAISIWC() bool {
+	if !a.IsOpenAIOAuth() {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.GetCredential(openAIAuthModeCredentialKey)), OpenAIAuthModeSIWC)
+}
+
+// GetOpenAISIWCDeviceID returns the persistent SIWC device UUID stored in
+// credentials["device_id"], kept strictly separate from Codex extra["openai_device_id"].
+func (a *Account) GetOpenAISIWCDeviceID() string {
+	if !a.IsOpenAISIWC() {
+		return ""
+	}
+	return strings.TrimSpace(a.GetCredential("device_id"))
 }
 
 func (a *Account) IsOpenAIChatGPTSubscription() bool {
@@ -2076,7 +2100,7 @@ func (a *Account) IsChatGPTAccountFedRAMP() bool {
 }
 
 func (a *Account) GetOpenAIDeviceID() string {
-	if !a.IsOpenAIOAuth() {
+	if !a.IsOpenAIOAuth() || a.IsOpenAISIWC() {
 		return ""
 	}
 	return strings.TrimSpace(a.GetExtraString("openai_device_id"))
@@ -2125,12 +2149,14 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		return a.Platform == PlatformOpenAI &&
 			a.Type == AccountTypeOAuth &&
 			!a.IsOpenAIPersonalAccessToken() &&
-			!a.IsOpenAIAgentIdentity()
+			!a.IsOpenAIAgentIdentity() &&
+			!a.IsOpenAISIWC()
 	case OpenAIEndpointCapabilityCodexVideoRead:
 		if a.Platform != PlatformOpenAI ||
 			a.Type != AccountTypeOAuth ||
 			a.IsOpenAIPersonalAccessToken() ||
 			a.IsOpenAIAgentIdentity() ||
+			a.IsOpenAISIWC() ||
 			a.IsOpenAIPassthroughEnabled() ||
 			a.IsShadow() ||
 			strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
@@ -2155,8 +2181,11 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		// alpha/search 的转发按账号类型分流：OAuth/PAT 走
 		// chatgpt.com/backend-api/codex/alpha/search，API key 走
 		// {base_url}/v1/alpha/search（见 openAIAlphaSearchURL），两类账号
-		// 都可承接独立搜索请求。上游不支持该端点时由转发层 failover 兜底。
+		// 都可承接独立搜索请求。SIWC 账号不具备 Codex alpha/search 能力。
 		if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey {
+			return false
+		}
+		if a.IsOpenAISIWC() {
 			return false
 		}
 	case OpenAIEndpointCapabilityEmbeddings:
@@ -2295,7 +2324,7 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 	if capability == "" {
 		return true
 	}
-	if !a.IsOpenAI() {
+	if !a.IsOpenAI() || a.IsOpenAISIWC() {
 		return false
 	}
 	switch capability {

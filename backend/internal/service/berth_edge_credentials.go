@@ -3,15 +3,18 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 	"github.com/jk-zhang-meta/berth/internal/pkg/claude"
 	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
+	"github.com/jk-zhang-meta/berth/internal/pkg/xai"
 )
 
 var (
@@ -67,12 +70,33 @@ type EdgeUpstreamCredential struct {
 	AccountID          int64             `json:"account_id"`
 	Platform           string            `json:"platform"`
 	AccountType        string            `json:"account_type"`
+	AuthMode           string            `json:"auth_mode,omitempty"`
 	Headers            map[string]string `json:"headers"`
 	BaseURL            string            `json:"base_url,omitempty"`
 	ExpiresAtUnix      int64             `json:"expires_at_unix"`
 	AccountConcurrency int               `json:"account_concurrency,omitempty"`
 	PolicyVersion      int64             `json:"policy_version,omitempty"`
 	CageIdentity       *EdgeCageIdentity `json:"cage_identity,omitempty"`
+}
+
+// EnvelopeCacheKey returns a deterministic invalidation key that includes auth_mode
+// so switching an account between Codex OAuth and SIWC never reuses a stale envelope.
+func (c *EdgeUpstreamCredential) EnvelopeCacheKey() string {
+	if c == nil {
+		return ""
+	}
+	tlsProfile := ""
+	if c.CageIdentity != nil {
+		tlsProfile = strings.TrimSpace(c.CageIdentity.TLSProfile)
+	}
+	return fmt.Sprintf("%d|%s|%s|%s|%d|%s",
+		c.AccountID,
+		strings.ToLower(strings.TrimSpace(c.Platform)),
+		strings.ToLower(strings.TrimSpace(c.AccountType)),
+		strings.ToLower(strings.TrimSpace(c.AuthMode)),
+		c.PolicyVersion,
+		tlsProfile,
+	)
 }
 
 const (
@@ -249,6 +273,22 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 		credAcc = parent
 	}
 
+	// Fail closed for SIWC accounts unless the calling Landing node explicitly advertises
+	// `"siwc_auth_mode": true` in its heartbeat meta; legacy Edge 2.4.0 nodes do not
+	// understand auth_mode="siwc" and would misroute traffic onto ChatGPT/Codex endpoints.
+	if credAcc.IsOpenAISIWC() {
+		if leases.zones == nil {
+			return nil, fmt.Errorf("%w: edge node metadata unavailable for SIWC capability check", ErrEdgeCredentialUnavailable)
+		}
+		node, nodeErr := leases.zones.GetNode(ctx, callingNodeID)
+		if nodeErr != nil {
+			return nil, fmt.Errorf("%w: lookup edge node %d for SIWC capability check: %v", ErrEdgeCredentialUnavailable, callingNodeID, nodeErr)
+		}
+		if !edgeNodeSupportsSIWCAuthMode(node) {
+			return nil, fmt.Errorf("%w: landing node %d does not advertise siwc_auth_mode capability; upgrade berth-edge to route SIWC accounts", ErrEdgeCredentialForbidden, callingNodeID)
+		}
+	}
+
 	// Coordinate OAuth token freshness via unified TokenProvider / OAuthRefreshAPI + WAL.
 	freshToken := ""
 	tokenExpiresAt := credAcc.GetCredentialAsTime("expires_at")
@@ -307,11 +347,13 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 	if credAcc != nil && credAcc.UpdatedAt.UnixNano() > policyVersion {
 		policyVersion = credAcc.UpdatedAt.UnixNano()
 	}
+	authMode := resolveEdgeCredentialAuthMode(credAcc)
 
 	return &EdgeUpstreamCredential{
 		AccountID:          acc.ID,
 		Platform:           acc.Platform,
 		AccountType:        credAcc.Type,
+		AuthMode:           authMode,
 		Headers:            headers,
 		BaseURL:            baseURL,
 		ExpiresAtUnix:      exp.Unix(),
@@ -319,6 +361,31 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 		PolicyVersion:      policyVersion,
 		CageIdentity:       cageIdentity,
 	}, nil
+}
+
+func resolveEdgeCredentialAuthMode(credAcc *Account) string {
+	if credAcc == nil {
+		return ""
+	}
+	if credAcc.IsOpenAISIWC() {
+		return OpenAIAuthModeSIWC
+	}
+	return strings.TrimSpace(credAcc.GetCredential(openAIAuthModeCredentialKey))
+}
+
+type edgeNodeSIWCCapabilityMeta struct {
+	SIWCAuthMode bool `json:"siwc_auth_mode"`
+}
+
+func edgeNodeSupportsSIWCAuthMode(node *EdgeNode) bool {
+	if node == nil || len(node.Meta) == 0 {
+		return false
+	}
+	var meta edgeNodeSIWCCapabilityMeta
+	if err := json.Unmarshal(node.Meta, &meta); err != nil {
+		return false
+	}
+	return meta.SIWCAuthMode
 }
 
 func maxNonEmptySemver(candidates ...string) string {
@@ -375,19 +442,26 @@ func buildEdgeCageIdentity(acc, credAcc *Account, cageRow *AccountCage) *EdgeCag
 			id.ClaudeAccountUUID = uuid
 		}
 	case PlatformOpenAI, "codex":
-		id.TLSProfile = "openai_codex"
-		id.ClientAppVersion = maxNonEmptySemver(id.ClientAppVersion, CodexCanonicalClientVersion(), codexUpstreamMinVersion)
-		if id.Originator == "" || strings.EqualFold(id.Originator, "codex-tui") {
-			id.Originator = "codex_cli_rs"
-		}
-		if credAcc != nil {
-			id.CodexFingerprintMode = string(credAcc.GetCodexFingerprintMode())
-			if devID := strings.TrimSpace(credAcc.GetOpenAIDeviceID()); devID != "" {
-				id.CodexInstallationID = devID
+		if credAcc != nil && credAcc.IsOpenAISIWC() {
+			id.TLSProfile = "openai_siwc"
+			id.Originator = ""
+			id.CodexInstallationID = ""
+			id.CodexFingerprintMode = ""
+		} else {
+			id.TLSProfile = "openai_codex"
+			id.ClientAppVersion = maxNonEmptySemver(id.ClientAppVersion, CodexCanonicalClientVersion(), codexUpstreamMinVersion)
+			if id.Originator == "" || strings.EqualFold(id.Originator, "codex-tui") {
+				id.Originator = "codex_cli_rs"
 			}
-		}
-		if id.CodexFingerprintMode == "" {
-			id.CodexFingerprintMode = string(codexFingerprintDevice)
+			if credAcc != nil {
+				id.CodexFingerprintMode = string(credAcc.GetCodexFingerprintMode())
+				if devID := strings.TrimSpace(credAcc.GetOpenAIDeviceID()); devID != "" {
+					id.CodexInstallationID = devID
+				}
+			}
+			if id.CodexFingerprintMode == "" {
+				id.CodexFingerprintMode = string(codexFingerprintDevice)
+			}
 		}
 	case PlatformAntigravity, PlatformGemini:
 		id.TLSProfile = "antigravity_cli"
@@ -402,6 +476,10 @@ func buildEdgeCageIdentity(acc, credAcc *Account, cageRow *AccountCage) *EdgeCag
 		}
 	case PlatformGrok, "xai":
 		id.TLSProfile = "grok_cli"
+		id.ClientAppVersion = maxNonEmptySemver(id.ClientAppVersion, xai.ResolveCLIVersion())
+		if id.UserAgentInference == "" {
+			id.UserAgentInference = xai.CLIUserAgent(id.ClientAppVersion)
+		}
 	default:
 		id.TLSProfile = "default"
 	}
@@ -446,6 +524,13 @@ func extractUpstreamAuthWithToken(acc *Account, freshOAuthToken string) (map[str
 				return nil, "", fmt.Errorf("%w: openai oauth access_token missing", ErrEdgeCredentialUnavailable)
 			}
 			headers["Authorization"] = "Bearer " + tok
+			if acc.IsOpenAISIWC() {
+				base := firstNonEmpty("base_url")
+				if base == "" {
+					base = "https://api.openai.com/v1"
+				}
+				return headers, strings.TrimRight(base, "/"), nil
+			}
 			chatgptID := strings.TrimSpace(acc.GetChatGPTAccountID())
 			if chatgptID == "" {
 				chatgptID = strings.TrimSpace(acc.GetExtraString("chatgpt_account_id"))
@@ -529,12 +614,28 @@ func extractUpstreamAuthWithToken(acc *Account, freshOAuthToken string) (map[str
 		return headers, base, nil
 
 	case PlatformGrok, "xai":
+		if accType == AccountTypeOAuth {
+			tok := oauthTok("access_token", "oauth_token", "api_key", "key")
+			if tok == "" {
+				return nil, "", fmt.Errorf("%w: grok oauth token missing", ErrEdgeCredentialUnavailable)
+			}
+			headers["Authorization"] = "Bearer " + tok
+			base := strings.TrimRight(strings.TrimSpace(acc.GetGrokBaseURLOr(xai.DefaultCLIBaseURL)), "/")
+			if base == "" {
+				base = strings.TrimRight(xai.DefaultCLIBaseURL, "/")
+			}
+			stampEdgeGrokCLIIdentityHeaders(headers)
+			return headers, base, nil
+		}
 		tok := oauthTok("api_key", "access_token", "key")
 		if tok == "" {
 			return nil, "", fmt.Errorf("%w: grok api_key missing", ErrEdgeCredentialUnavailable)
 		}
 		headers["Authorization"] = "Bearer " + tok
 		base := strings.TrimRight(strings.TrimSpace(acc.GetGrokBaseURLOr("https://api.x.ai")), "/")
+		if parsedBase, pErr := url.Parse(base); pErr == nil && strings.EqualFold(strings.TrimSpace(parsedBase.Hostname()), xai.CLIProxyHost) {
+			stampEdgeGrokCLIIdentityHeaders(headers)
+		}
 		return headers, base, nil
 
 	default:
@@ -545,4 +646,17 @@ func extractUpstreamAuthWithToken(acc *Account, freshOAuthToken string) (map[str
 		headers["Authorization"] = "Bearer " + tok
 		return headers, strings.TrimRight(strings.TrimSpace(acc.GetBaseURL()), "/"), nil
 	}
+}
+
+func stampEdgeGrokCLIIdentityHeaders(headers map[string]string) {
+	if headers == nil {
+		return
+	}
+	version := xai.ResolveCLIVersion()
+	headers["X-XAI-Token-Auth"] = xai.CLITokenAuth
+	headers[xai.CLIClientVersionHeader] = version
+	headers["x-grok-client-identifier"] = xai.CLIClientIdentifier
+	headers["x-grok-client-mode"] = xai.CLIClientMode
+	headers["x-authenticateresponse"] = "authenticate-response"
+	headers["User-Agent"] = xai.CLIUserAgent(version)
 }

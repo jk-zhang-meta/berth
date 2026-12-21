@@ -18,7 +18,10 @@ use crate::central::{CageIdentityDto, UpstreamCredentialDto};
 use crate::proto::SessionLeaseClaims;
 
 const CLAUDE_FINGERPRINT_SALT: &str = "59cf53e54c78";
-const CODEX_MIN_UPSTREAM_VERSION: &str = "0.144.0";
+const CLAUDE_MIN_UPSTREAM_VERSION: &str = "2.1.321";
+const CODEX_MIN_UPSTREAM_VERSION: &str = "0.177.3";
+const GROK_MIN_CLI_VERSION: &str = "1.0.46";
+const GROK_CLI_PROXY_HOST: &str = "cli-chat-proxy.grok.com";
 const MAX_DECODED_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const BERTH_SESSION_UUID_NS: Uuid = Uuid::from_bytes([
     0x6b, 0x1e, 0x9f, 0x41, 0x7c, 0x2d, 0x4a, 0x8b, 0x91, 0x5c, 0x3e, 0x77, 0xa2, 0xd4, 0x56, 0x09,
@@ -59,9 +62,10 @@ impl std::fmt::Display for IdentityError {
     }
 }
 
-/// Decodes a single `gzip` Content-Encoding under bounded expanded limits for JSON-inspected
-/// OAuth routes. Rejects stacked encodings, unsupported encodings, corrupt gzip, or oversize
-/// expanded bodies locally so compressed bytes are NEVER mislabeled or silently replaced.
+/// Decodes a single `gzip` or `zstd` Content-Encoding under bounded expanded limits for
+/// JSON-inspected OAuth routes. Rejects stacked encodings, unsupported encodings, corrupt
+/// payloads, oversized zstd window_log (> 24 / 16 MiB), or oversize expanded bodies locally
+/// so compressed bytes are NEVER mislabeled or silently replaced.
 pub fn decode_request_body_if_encoded(
     headers: &HeaderMap,
     body: Bytes,
@@ -111,6 +115,32 @@ pub fn decode_request_body_if_encoded(
             if decoded.len() > max_decoded_bytes {
                 return Err(IdentityError::PayloadTooLarge(format!(
                     "decoded gzip request body exceeds {max_decoded_bytes} bytes"
+                )));
+            }
+            Ok(Bytes::from(decoded))
+        }
+        "zstd" => {
+            if body.is_empty() {
+                return Err(IdentityError::BadRequest(
+                    "invalid zstd request body: empty payload".into(),
+                ));
+            }
+            let mut decoder =
+                zstd::stream::read::Decoder::with_buffer(std::io::Cursor::new(body.as_ref()))
+                    .map_err(|e| {
+                        IdentityError::BadRequest(format!("invalid zstd request body: {e}"))
+                    })?;
+            decoder.window_log_max(24).map_err(|e| {
+                IdentityError::BadRequest(format!("zstd decoder window_log_max failed: {e}"))
+            })?;
+            let mut limited = (&mut decoder).take((max_decoded_bytes as u64).saturating_add(1));
+            let mut decoded = Vec::new();
+            limited.read_to_end(&mut decoded).map_err(|e| {
+                IdentityError::BadRequest(format!("invalid zstd request body: {e}"))
+            })?;
+            if decoded.len() > max_decoded_bytes {
+                return Err(IdentityError::PayloadTooLarge(format!(
+                    "decoded zstd request body exceeds {max_decoded_bytes} bytes"
                 )));
             }
             Ok(Bytes::from(decoded))
@@ -165,6 +195,7 @@ pub fn prepare_landing_http_request(
     let acc_type = cred
         .map(|c| c.account_type.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let is_siwc = cred.is_some_and(|c| c.auth_mode.trim().eq_ignore_ascii_case("siwc"));
     let cage = cred.and_then(|c| c.cage_identity.as_ref());
 
     match (platform.as_str(), acc_type.as_str()) {
@@ -172,6 +203,19 @@ pub fn prepare_landing_http_request(
             let body =
                 decode_request_body_if_encoded(client_headers, body, MAX_DECODED_REQUEST_BODY_BYTES)?;
             prepare_anthropic_oauth_http(
+                method,
+                up_url,
+                client_headers,
+                body,
+                claims,
+                cred,
+                cage,
+            )
+        }
+        ("openai" | "codex", "oauth") if is_siwc => {
+            let body =
+                decode_request_body_if_encoded(client_headers, body, MAX_DECODED_REQUEST_BODY_BYTES)?;
+            prepare_openai_siwc_oauth_http(
                 method,
                 up_url,
                 client_headers,
@@ -200,6 +244,9 @@ pub fn prepare_landing_http_request(
                 decode_request_body_if_encoded(client_headers, body, MAX_DECODED_REQUEST_BODY_BYTES)?;
             prepare_antigravity_oauth_http(method, up_url, client_headers, body, claims, cred, cage)
         }
+        ("grok" | "xai", "oauth") => {
+            prepare_grok_oauth_http(method, up_url, client_headers, body, claims, cred, cage)
+        }
         _ => Ok(prepare_generic_allowlisted_http(
             method,
             up_url,
@@ -219,6 +266,14 @@ pub struct CodexWsContext {
     pub sandbox: String,
 }
 
+/// Authoritative WebSocket session frame-normalization policy shared between
+/// the HTTP Upgrade handshake and every subsequent client message frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsFrameContext {
+    Codex(CodexWsContext),
+    OpenAiSiwc,
+}
+
 /// Normalizes a Codex WebSocket client text message (e.g., `response.create`) so
 /// embedded `client_metadata` and `x-codex-turn-metadata` match the upgraded socket's
 /// per-(os, arch) `installation_id` and OS-aligned `sandbox`.
@@ -234,13 +289,67 @@ pub fn normalize_codex_ws_client_frame(
     rewrite_codex_body_client_metadata_surgical(payload, &ctx.install_id, &ctx.sandbox)
 }
 
+/// Normalizes an OpenAI SIWC WebSocket client JSON frame.
+/// Only `response.create` frames are normalized, surgically enforcing `store: false`
+/// and `stream: true` without introducing any Codex metadata, instructions, or session IDs.
+/// Fails closed (`Err(IdentityError::BadRequest)`) on malformed JSON, non-object JSON,
+/// or duplicate `type`/`store`/`stream` keys.
+pub fn normalize_openai_siwc_ws_client_frame(
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>, IdentityError> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    let type_spans = find_all_top_level_field_value_spans_strict(payload, "type")?;
+    if type_spans.len() > 1 {
+        return Err(IdentityError::BadRequest(
+            "duplicate top-level `type` key in SIWC WebSocket frame".into(),
+        ));
+    }
+    let Some(&(t_start, t_end)) = type_spans.first() else {
+        return Ok(None);
+    };
+    let Ok(frame_type) = serde_json::from_slice::<String>(&payload[t_start..t_end]) else {
+        return Ok(None);
+    };
+    if frame_type != "response.create" {
+        return Ok(None);
+    }
+    let mut raw = payload.to_vec();
+    let mut modified = false;
+    if let Some(patched) = ensure_json_bool_field_surgical(&raw, "store", false)? {
+        raw = patched;
+        modified = true;
+    }
+    if let Some(patched) = ensure_json_bool_field_surgical(&raw, "stream", true)? {
+        raw = patched;
+        modified = true;
+    }
+    if modified {
+        Ok(Some(raw))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Dispatches WebSocket client frame normalization according to the session's `WsFrameContext`.
+pub fn normalize_ws_client_frame(
+    payload: &[u8],
+    ctx: &WsFrameContext,
+) -> Result<Option<Vec<u8>>, IdentityError> {
+    match ctx {
+        WsFrameContext::Codex(codex_ctx) => normalize_codex_ws_client_frame(payload, codex_ctx),
+        WsFrameContext::OpenAiSiwc => normalize_openai_siwc_ws_client_frame(payload),
+    }
+}
+
 /// Builds strictly allowlisted, Cage-converged WebSocket upgrade headers AND optional
-/// Codex frame-normalization context for Landing execution.
+/// frame-normalization context for Landing execution.
 pub fn prepare_landing_ws_session(
     client_headers: &HeaderMap,
     claims: &SessionLeaseClaims,
     cred: Option<&UpstreamCredentialDto>,
-) -> Result<(HeaderMap, Option<CodexWsContext>), IdentityError> {
+) -> Result<(HeaderMap, Option<WsFrameContext>), IdentityError> {
     let platform = cred
         .map(|c| c.platform.as_str())
         .filter(|s| !s.is_empty())
@@ -250,7 +359,12 @@ pub fn prepare_landing_ws_session(
     let acc_type = cred
         .map(|c| c.account_type.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let is_siwc = cred.is_some_and(|c| c.auth_mode.trim().eq_ignore_ascii_case("siwc"));
     let cage = cred.and_then(|c| c.cage_identity.as_ref());
+
+    if matches!(platform.as_str(), "openai" | "codex") && acc_type == "oauth" && is_siwc {
+        return prepare_openai_siwc_ws_session(client_headers, claims, cred, cage);
+    }
 
     if matches!(platform.as_str(), "openai" | "codex") && acc_type == "oauth" {
         let mut h = prepare_openai_codex_oauth_http(
@@ -281,10 +395,10 @@ pub fn prepare_landing_ws_session(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
                 let (codex_os, _, _) = resolve_codex_os_arch(ua, client_headers, cage);
-                CodexWsContext {
+                WsFrameContext::Codex(CodexWsContext {
                     install_id: iid.to_string(),
                     sandbox: codex_sandbox_for_os(&codex_os).to_string(),
-                }
+                })
             });
         return Ok((h, ws_ctx));
     }
@@ -396,7 +510,7 @@ fn prepare_anthropic_oauth_http(
     let cage_ver = cage
         .map(|c| c.client_app_version.as_str())
         .unwrap_or_default();
-    let effective_ver = max_semver(&[&client_ver, cage_ver, "2.1.283"]);
+    let effective_ver = max_semver(&[&client_ver, cage_ver, CLAUDE_MIN_UPSTREAM_VERSION]);
     let ua_suffix = if client_ua.contains("sdk-cli") {
         "(external, sdk-cli)"
     } else {
@@ -541,6 +655,171 @@ fn prepare_anthropic_oauth_http(
         body,
         agy_bridge: AntigravityBridgeMode::None,
     })
+}
+
+// ---------- OpenAI Sign in with ChatGPT (SIWC) OAuth Convergence ----------
+
+fn strip_codex_only_headers(dst: &mut HeaderMap) {
+    for name in [
+        "originator",
+        "chatgpt-account-id",
+        "x-openai-fedramp",
+        "version",
+        "oai-language",
+        "session_id",
+        "session-id",
+        "conversation_id",
+        "thread-id",
+        "x-codex-installation-id",
+        "x-codex-turn-metadata",
+        "x-codex-turn-state",
+        "x-codex-window-id",
+        "x-codex-beta-features",
+        "x-openai-internal-codex-responses-lite",
+    ] {
+        dst.remove(name);
+    }
+}
+
+fn openai_responses_path_kind(up_url: &str) -> (bool, bool) {
+    let parsed_path = Url::parse(up_url).ok().map(|u| u.path().to_string());
+    let path = parsed_path
+        .as_deref()
+        .unwrap_or_else(|| up_url.split(['?', '#']).next().unwrap_or(up_url));
+    let normalized = path.trim_end_matches('/');
+    let is_compact = normalized == "/compact" || normalized.ends_with("/compact");
+    let is_responses_create =
+        !is_compact && (normalized == "/responses" || normalized.ends_with("/responses"));
+    (is_responses_create, is_compact)
+}
+
+fn prepare_openai_siwc_oauth_http(
+    method: Method,
+    up_url: &str,
+    client_headers: &HeaderMap,
+    mut body: Bytes,
+    claims: &SessionLeaseClaims,
+    cred: Option<&UpstreamCredentialDto>,
+    cage: Option<&CageIdentityDto>,
+) -> Result<PreparedUpstreamRequest, IdentityError> {
+    let mut dst = HeaderMap::new();
+
+    // Strict allowlist of clean OpenAI API headers (no Codex-only headers, no client secrets,
+    // no cookies, no x-berth-*, no content-encoding because body is already decoded).
+    for (k, v) in client_headers {
+        let lk = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lk.as_str(),
+            "content-type" | "accept" | "accept-encoding" | "openai-beta" | "x-client-request-id"
+        ) {
+            dst.append(k.clone(), v.clone());
+        }
+    }
+
+    // Strip legacy `responses=experimental` beta token if present.
+    if let Some(beta_val) = dst
+        .get("openai-beta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    {
+        let kept: Vec<&str> = beta_val
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("responses=experimental"))
+            .collect();
+        if kept.is_empty() {
+            dst.remove("openai-beta");
+        } else {
+            insert_header_str(&mut dst, "openai-beta", &kept.join(","));
+        }
+    }
+
+    let (is_responses_create, is_compact) = openai_responses_path_kind(up_url);
+    if is_compact {
+        insert_header_str(&mut dst, "accept", "application/json");
+    } else if !dst.contains_key(http::header::ACCEPT) {
+        if is_responses_create && method == Method::POST {
+            insert_header_str(&mut dst, "accept", "text/event-stream");
+        } else {
+            insert_header_str(&mut dst, "accept", "application/json");
+        }
+    }
+    if !dst.contains_key(http::header::CONTENT_TYPE) && method == Method::POST {
+        insert_header_str(&mut dst, "content-type", "application/json");
+    }
+
+    // Apply trusted Central credentials (`Authorization: Bearer ...`), then defensively strip
+    // any Codex-only headers so SIWC traffic NEVER carries Codex identity markers.
+    if let Some(c) = cred {
+        apply_credential_headers(&mut dst, &c.headers);
+    }
+    strip_codex_only_headers(&mut dst);
+    set_accept_language(&mut dst, cage, claims);
+
+    // On exact Responses creation paths (e.g. `/v1/responses` or `/responses`, never
+    // subresources like `/responses/input_tokens` or `/responses/compact`), surgically enforce
+    // `store: false` and `stream: true` without injecting Codex instructions, client_metadata,
+    // or session IDs.
+    if !body.is_empty() && method == Method::POST && is_responses_create {
+        let mut raw = body.to_vec();
+        if let Some(patched) = ensure_json_bool_field_surgical(&raw, "store", false)? {
+            raw = patched;
+        }
+        if let Some(patched) = ensure_json_bool_field_surgical(&raw, "stream", true)? {
+            raw = patched;
+        }
+        body = Bytes::from(raw);
+    }
+
+    Ok(PreparedUpstreamRequest {
+        method,
+        url: up_url.to_string(),
+        headers: dst,
+        body,
+        agy_bridge: AntigravityBridgeMode::None,
+    })
+}
+
+fn prepare_openai_siwc_ws_session(
+    client_headers: &HeaderMap,
+    claims: &SessionLeaseClaims,
+    cred: Option<&UpstreamCredentialDto>,
+    cage: Option<&CageIdentityDto>,
+) -> Result<(HeaderMap, Option<WsFrameContext>), IdentityError> {
+    let mut dst = HeaderMap::new();
+    for (k, v) in client_headers {
+        let lk = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lk.as_str(),
+            "accept" | "accept-language" | "openai-beta" | "sec-websocket-protocol"
+        ) {
+            dst.append(k.clone(), v.clone());
+        }
+    }
+    if let Some(beta_val) = dst
+        .get("openai-beta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    {
+        let kept: Vec<&str> = beta_val
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("responses=experimental"))
+            .collect();
+        if kept.is_empty() {
+            dst.remove("openai-beta");
+        } else {
+            insert_header_str(&mut dst, "openai-beta", &kept.join(","));
+        }
+    }
+    if let Some(c) = cred {
+        apply_credential_headers(&mut dst, &c.headers);
+    }
+    strip_codex_only_headers(&mut dst);
+    set_accept_language(&mut dst, cage, claims);
+    // Enforce `store: false` and `stream: true` on `response.create` WS frames without
+    // injecting any Codex metadata, instructions, or session IDs.
+    Ok((dst, Some(WsFrameContext::OpenAiSiwc)))
 }
 
 // ---------- OpenAI Codex OAuth Convergence ----------
@@ -830,6 +1109,113 @@ fn prepare_antigravity_oauth_http(
             ));
         }
     }
+    Ok(PreparedUpstreamRequest {
+        method,
+        url: up_url.to_string(),
+        headers: dst,
+        body,
+        agy_bridge: AntigravityBridgeMode::None,
+    })
+}
+
+// ---------- Grok / xAI OAuth Convergence ----------
+
+fn build_grok_cli_user_agent(
+    client_headers: &HeaderMap,
+    cage: Option<&CageIdentityDto>,
+    version: &str,
+) -> String {
+    if let Some(ua) = cage
+        .map(|c| c.user_agent_inference.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return ua.to_string();
+    }
+    let exec_hint = resolve_exec_os_hint(client_headers);
+    let os_family = exec_hint
+        .os_family
+        .or_else(|| cage.and_then(|c| normalize_os_family(&c.client_os)))
+        .unwrap_or("Linux");
+    let platform_tok = match os_family {
+        "MacOS" => "macos",
+        "Windows" => "windows",
+        _ => "linux",
+    };
+    let arch_tok = match exec_hint
+        .arch
+        .or_else(|| cage.and_then(|c| normalize_arch_stainless(&c.client_arch)))
+        .unwrap_or("x64")
+    {
+        "arm64" => "aarch64",
+        _ => "x86_64",
+    };
+    format!("grok-pager/{version} grok-shell/{version} ({platform_tok}; {arch_tok})")
+}
+
+fn prepare_grok_oauth_http(
+    method: Method,
+    up_url: &str,
+    client_headers: &HeaderMap,
+    body: Bytes,
+    claims: &SessionLeaseClaims,
+    cred: Option<&UpstreamCredentialDto>,
+    cage: Option<&CageIdentityDto>,
+) -> Result<PreparedUpstreamRequest, IdentityError> {
+    // Strict allowlisted outbound headers (replaces raw generic blocklist passthrough).
+    let mut dst = HeaderMap::new();
+    for (k, v) in client_headers {
+        let lk = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lk.as_str(),
+            "content-type"
+                | "accept"
+                | "accept-encoding"
+                | "content-encoding"
+                | "x-client-request-id"
+        ) {
+            dst.append(k.clone(), v.clone());
+        }
+    }
+
+    if !dst.contains_key(http::header::CONTENT_TYPE) && method == Method::POST {
+        insert_header_str(&mut dst, "content-type", "application/json");
+    }
+    if !dst.contains_key(http::header::ACCEPT) {
+        insert_header_str(&mut dst, "accept", "application/json");
+    }
+
+    // Canonical Grok CLI version & User-Agent aligned with xai/cli_identity.go.
+    let client_ver = header_str(client_headers, "x-grok-client-version").unwrap_or_default();
+    let cage_ver = cage
+        .map(|c| c.client_app_version.as_str())
+        .unwrap_or_default();
+    let effective_ver = max_semver(&[&client_ver, cage_ver, GROK_MIN_CLI_VERSION]);
+    let ua = build_grok_cli_user_agent(client_headers, cage, &effective_ver);
+    insert_header_str(&mut dst, "user-agent", &ua);
+
+    let targets_cli_proxy = Url::parse(up_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(GROK_CLI_PROXY_HOST)))
+        .unwrap_or(false)
+        || cred
+            .and_then(|c| Url::parse(c.base_url.trim()).ok())
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(GROK_CLI_PROXY_HOST)))
+            .unwrap_or(false);
+    if targets_cli_proxy {
+        insert_header_str(&mut dst, "x-xai-token-auth", "xai-grok-cli");
+        insert_header_str(&mut dst, "x-grok-client-version", &effective_ver);
+        insert_header_str(&mut dst, "x-grok-client-identifier", "grok-pager");
+        insert_header_str(&mut dst, "x-grok-client-mode", "interactive");
+        insert_header_str(&mut dst, "x-authenticateresponse", "authenticate-response");
+    }
+
+    set_accept_language(&mut dst, cage, claims);
+    // Apply trusted Central credential headers LAST (`Authorization: Bearer ...` and any
+    // Central-provided xai/grok headers).
+    if let Some(c) = cred {
+        apply_credential_headers(&mut dst, &c.headers);
+    }
+
     Ok(PreparedUpstreamRequest {
         method,
         url: up_url.to_string(),
@@ -1726,6 +2112,50 @@ pub fn rewrite_codex_body_client_metadata_surgical(
     Ok(Some(out))
 }
 
+fn ensure_json_bool_field_surgical(
+    body: &[u8],
+    key: &str,
+    desired: bool,
+) -> Result<Option<Vec<u8>>, IdentityError> {
+    let spans = find_all_top_level_field_value_spans_strict(body, key)?;
+    if spans.len() > 1 {
+        return Err(IdentityError::BadRequest(format!(
+            "duplicate top-level `{key}` key in request body"
+        )));
+    }
+    let lit: &[u8] = if desired { b"true" } else { b"false" };
+    if let Some(&(start, end)) = spans.first() {
+        if body[start..end].trim_ascii() == lit {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(body.len() + lit.len());
+        out.extend_from_slice(&body[..start]);
+        out.extend_from_slice(lit);
+        out.extend_from_slice(&body[end..]);
+        return Ok(Some(out));
+    }
+    let trimmed = body.trim_ascii_end();
+    let open_idx = skip_ws(trimmed, 0);
+    if trimmed.get(open_idx) != Some(&b'{') || trimmed.last() != Some(&b'}') {
+        return Err(IdentityError::BadRequest(
+            "expected JSON object in request payload".into(),
+        ));
+    }
+    let close_idx = trimmed.len() - 1;
+    let is_empty_obj = trimmed[open_idx + 1..close_idx].trim_ascii().is_empty();
+    let mut out = Vec::with_capacity(trimmed.len() + key.len() + 12);
+    out.extend_from_slice(&trimmed[..close_idx]);
+    if !is_empty_obj {
+        out.push(b',');
+    }
+    out.push(b'"');
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+    out.extend_from_slice(lit);
+    out.push(b'}');
+    Ok(Some(out))
+}
+
 fn ensure_json_store_false_surgical(body: &[u8]) -> Option<Vec<u8>> {
     if let Some((start, end)) = find_top_level_field_value_span(body, "store") {
         let cur = body[start..end].trim_ascii();
@@ -1739,11 +2169,12 @@ fn ensure_json_store_false_surgical(body: &[u8]) -> Option<Vec<u8>> {
         return Some(out);
     }
     let trimmed = body.trim_ascii_end();
-    if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+    let open_idx = skip_ws(trimmed, 0);
+    if trimmed.get(open_idx) != Some(&b'{') || trimmed.last() != Some(&b'}') {
         return None;
     }
     let close_idx = trimmed.len() - 1;
-    let is_empty_obj = trimmed[1..close_idx].trim_ascii().is_empty();
+    let is_empty_obj = trimmed[open_idx + 1..close_idx].trim_ascii().is_empty();
     let mut out = Vec::with_capacity(trimmed.len() + 16);
     out.extend_from_slice(&trimmed[..close_idx]);
     if !is_empty_obj {
@@ -2062,6 +2493,7 @@ mod tests {
             account_id: 26,
             platform: "anthropic".into(),
             account_type: "oauth".into(),
+            auth_mode: String::new(),
             headers: cred_hdrs,
             base_url: "https://api.anthropic.com".into(),
             expires_at_unix: 9999999999,
@@ -2197,6 +2629,7 @@ mod tests {
             account_id: 24,
             platform: "openai".into(),
             account_type: "oauth".into(),
+            auth_mode: String::new(),
             headers: cred_hdrs,
             base_url: "https://chatgpt.com/backend-api/codex".into(),
             expires_at_unix: 9999999999,
@@ -2229,7 +2662,7 @@ mod tests {
         assert_eq!(out.headers.get("chatgpt-account-id").unwrap(), "real-acct-24");
         assert!(out.headers.get("x-codex-turn-state").is_none());
         assert_eq!(out.headers.get("originator").unwrap(), "codex_exec");
-        assert_eq!(out.headers.get("version").unwrap(), "0.172.0");
+        assert_eq!(out.headers.get("version").unwrap(), "0.177.3");
         // Primary MacOS/arm64 preserves exact base codex_installation_id.
         assert!(out.headers.get("user-agent").unwrap().to_str().unwrap().contains("Mac OS 27.0.1; arm64"));
         assert_eq!(
@@ -2290,6 +2723,7 @@ mod tests {
             account_id: 25,
             platform: "antigravity".into(),
             account_type: "oauth".into(),
+            auth_mode: String::new(),
             headers: cred_hdrs,
             base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
             expires_at_unix: 9999999999,
@@ -2533,6 +2967,7 @@ mod tests {
             account_id: 24,
             platform: "openai".into(),
             account_type: "oauth".into(),
+            auth_mode: String::new(),
             headers: cred_hdrs.clone(),
             base_url: "https://chatgpt.com/backend-api/codex".into(),
             expires_at_unix: 9999999999,
@@ -2547,7 +2982,9 @@ mod tests {
         let (ws_hdrs, ws_ctx) =
             prepare_landing_ws_session(&custom_linux_hdrs, &dummy_claims("openai"), Some(&codex_cred))
                 .expect("prepare_landing_ws_session must succeed");
-        let ws_ctx = ws_ctx.expect("codex oauth WS must return normalization context");
+        let Some(WsFrameContext::Codex(ws_ctx)) = ws_ctx else {
+            panic!("codex oauth WS must return WsFrameContext::Codex");
+        };
         assert_eq!(ws_ctx.sandbox, "linux-sandbox");
         assert_ne!(ws_ctx.install_id, base_codex_iid);
         assert_eq!(
@@ -2679,6 +3116,7 @@ mod tests {
             account_id: 26,
             platform: "anthropic".into(),
             account_type: "oauth".into(),
+            auth_mode: String::new(),
             headers: cred_hdrs.clone(),
             base_url: "https://api.anthropic.com".into(),
             expires_at_unix: 9999999999,
@@ -2703,6 +3141,7 @@ mod tests {
             account_id: 25,
             platform: "antigravity".into(),
             account_type: "oauth".into(),
+            auth_mode: String::new(),
             headers: cred_hdrs,
             base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
             expires_at_unix: 9999999999,
@@ -2723,5 +3162,464 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.status_code(), 400);
         }
+    }
+
+    #[test]
+    fn zstd_request_decoding_adversarial_suite() {
+        use std::io::Write;
+
+        let mut z_hdrs = HeaderMap::new();
+        z_hdrs.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+
+        // 1) Single-frame zstd
+        let single_plain = br#"{"model":"gpt-5.4","input":"hello zstd"}"#;
+        let single_zst = zstd::stream::encode_all(std::io::Cursor::new(single_plain), 3).unwrap();
+        let dec1 = decode_request_body_if_encoded(&z_hdrs, Bytes::from(single_zst.clone()), 1024)
+            .unwrap();
+        assert_eq!(dec1.as_ref(), single_plain);
+
+        // 2) Exact decoded size boundary -> OK; 1 byte below limit -> 413
+        assert!(
+            decode_request_body_if_encoded(
+                &z_hdrs,
+                Bytes::from(single_zst.clone()),
+                single_plain.len(),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            decode_request_body_if_encoded(&z_hdrs, Bytes::from(single_zst), single_plain.len() - 1)
+                .unwrap_err()
+                .status_code(),
+            413
+        );
+
+        // 3) Multi-frame concatenated zstd
+        let part_a = br#"{"model":"gpt-5.4","#;
+        let part_b = br#""input":"multi-frame zstd ok"}"#;
+        let mut multi = zstd::stream::encode_all(std::io::Cursor::new(part_a), 3).unwrap();
+        multi.extend_from_slice(&zstd::stream::encode_all(std::io::Cursor::new(part_b), 3).unwrap());
+        let mut expected_multi = Vec::new();
+        expected_multi.extend_from_slice(part_a);
+        expected_multi.extend_from_slice(part_b);
+        let dec_multi =
+            decode_request_body_if_encoded(&z_hdrs, Bytes::from(multi.clone()), expected_multi.len())
+                .unwrap();
+        assert_eq!(dec_multi.as_ref(), expected_multi.as_slice());
+        assert_eq!(
+            decode_request_body_if_encoded(&z_hdrs, Bytes::from(multi.clone()), expected_multi.len() - 1)
+                .unwrap_err()
+                .status_code(),
+            413
+        );
+
+        // 4) Empty payload -> 400
+        assert_eq!(
+            decode_request_body_if_encoded(&z_hdrs, Bytes::new(), 1024)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+
+        // 5) Corrupt payload and trailing garbage -> 400
+        assert_eq!(
+            decode_request_body_if_encoded(&z_hdrs, Bytes::from_static(b"not-valid-zstd-frame"), 1024)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+        let mut trailing_garbage = multi;
+        trailing_garbage.extend_from_slice(b"TRAILING_GARBAGE");
+        assert_eq!(
+            decode_request_body_if_encoded(&z_hdrs, Bytes::from(trailing_garbage), 1024)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+
+        // 6) Stacked Content-Encoding -> 415
+        for stacked in ["gzip, zstd", "zstd, zstd", "zstd, gzip"] {
+            let mut sh = HeaderMap::new();
+            sh.insert(
+                http::header::CONTENT_ENCODING,
+                HeaderValue::from_str(stacked).unwrap(),
+            );
+            assert_eq!(
+                decode_request_body_if_encoded(&sh, Bytes::from_static(b"abc"), 1024)
+                    .unwrap_err()
+                    .status_code(),
+                415,
+                "stacked encoding {stacked} must return 415"
+            );
+        }
+
+        // 7) Oversized window_log (25 > 24 anti-OOM cap) -> 400
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(25).unwrap();
+        enc.write_all(single_plain).unwrap();
+        let big_win = enc.finish().unwrap();
+        assert_eq!(
+            decode_request_body_if_encoded(&z_hdrs, Bytes::from(big_win), 1024 * 1024)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+    }
+
+    #[test]
+    fn openai_siwc_oauth_http_and_ws_strip_codex_and_enforce_store_false_stream_true() {
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("originator", HeaderValue::from_static("codex_cli_rs"));
+        client_hdrs.insert("chatgpt-account-id", HeaderValue::from_static("spoof-acct"));
+        client_hdrs.insert("x-openai-fedramp", HeaderValue::from_static("true"));
+        client_hdrs.insert("version", HeaderValue::from_static("0.177.3"));
+        client_hdrs.insert("x-codex-installation-id", HeaderValue::from_static("local-id"));
+        client_hdrs.insert("x-codex-turn-metadata", HeaderValue::from_static("{}"));
+        client_hdrs.insert("cookie", HeaderValue::from_static("sid=secret"));
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-spoof"));
+        client_hdrs.insert("openai-beta", HeaderValue::from_static("responses=experimental,realtime=v1"));
+        client_hdrs.insert("content-encoding", HeaderValue::from_static("zstd"));
+        client_hdrs.insert("sec-websocket-protocol", HeaderValue::from_static("realtime-v1"));
+
+        let mut cred_hdrs = HashMap::new();
+        cred_hdrs.insert("Authorization".into(), "Bearer siwc-real-token".into());
+        // Even if cred_hdrs accidentally carries a Codex header, SIWC MUST strip it!
+        cred_hdrs.insert("Chatgpt-Account-Id".into(), "stale-codex-id".into());
+        cred_hdrs.insert("x-openai-fedramp".into(), "true".into());
+
+        let cred = UpstreamCredentialDto {
+            account_id: 88,
+            platform: "openai".into(),
+            account_type: "oauth".into(),
+            auth_mode: "siwc".into(),
+            headers: cred_hdrs,
+            base_url: "https://api.openai.com".into(),
+            expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
+            cage_identity: Some(CageIdentityDto {
+                accept_language: "en-US,en;q=0.9".into(),
+                codex_installation_id: "should-not-be-used".into(),
+                ..Default::default()
+            }),
+        };
+
+        // Zstd-encoded /v1/responses request with store:true and missing stream
+        let raw_json = br#"{"model":"gpt-5.4","store":true,"input":"hello siwc"}"#;
+        let zstd_body = zstd::stream::encode_all(std::io::Cursor::new(raw_json), 3).unwrap();
+
+        let out = prepare_landing_http_request(
+            Method::POST,
+            "https://api.openai.com/v1/responses",
+            &client_hdrs,
+            Bytes::from(zstd_body),
+            &dummy_claims("openai"),
+            Some(&cred),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(out.url, "https://api.openai.com/v1/responses");
+        assert_eq!(out.headers.get("authorization").unwrap(), "Bearer siwc-real-token");
+        assert_eq!(out.headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(out.headers.get("accept").unwrap(), "text/event-stream");
+        assert_eq!(out.headers.get("accept-language").unwrap(), "en-US,en;q=0.9");
+        assert_eq!(out.headers.get("openai-beta").unwrap(), "realtime=v1");
+
+        // All Codex-only & secret/encoded headers MUST be absent!
+        for forbidden in [
+            "originator",
+            "chatgpt-account-id",
+            "x-openai-fedramp",
+            "version",
+            "x-codex-installation-id",
+            "x-codex-turn-metadata",
+            "oai-language",
+            "cookie",
+            "content-encoding",
+        ] {
+            assert!(
+                out.headers.get(forbidden).is_none(),
+                "SIWC HTTP must strip header `{forbidden}`"
+            );
+        }
+
+        let parsed: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(parsed["model"], "gpt-5.4");
+        assert_eq!(parsed["input"], "hello siwc");
+        assert_eq!(parsed["store"], false);
+        assert_eq!(parsed["stream"], true);
+        assert!(parsed.get("instructions").is_none());
+        assert!(parsed.get("client_metadata").is_none());
+        assert!(parsed.get("session_id").is_none());
+
+        // Already-normalized body remains byte-identical.
+        let clean_body = br#"{"model":"gpt-5.4","store":false,"stream":true,"input":"exact"}"#;
+        let mut plain_hdrs = HeaderMap::new();
+        plain_hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        let out_clean = prepare_landing_http_request(
+            Method::POST,
+            "https://api.openai.com/v1/responses",
+            &plain_hdrs,
+            Bytes::from_static(clean_body),
+            &dummy_claims("openai"),
+            Some(&cred),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_clean.body.as_ref(), clean_body);
+
+        // SIWC WebSocket session: strips Codex headers, preserves Bearer + subprotocol,
+        // and attaches `WsFrameContext::OpenAiSiwc` (NOT CodexWsContext!).
+        let (ws_hdrs, ws_ctx) =
+            prepare_landing_ws_session(&client_hdrs, &dummy_claims("openai"), Some(&cred)).unwrap();
+        assert_eq!(
+            ws_ctx,
+            Some(WsFrameContext::OpenAiSiwc),
+            "SIWC WS must attach OpenAiSiwc frame normalizer"
+        );
+        assert_eq!(ws_hdrs.get("authorization").unwrap(), "Bearer siwc-real-token");
+        assert_eq!(ws_hdrs.get("accept-language").unwrap(), "en-US,en;q=0.9");
+        assert_eq!(ws_hdrs.get("sec-websocket-protocol").unwrap(), "realtime-v1");
+        for forbidden in [
+            "originator",
+            "chatgpt-account-id",
+            "x-openai-fedramp",
+            "version",
+            "x-codex-installation-id",
+            "cookie",
+        ] {
+            assert!(
+                ws_hdrs.get(forbidden).is_none(),
+                "SIWC WS must strip header `{forbidden}`"
+            );
+        }
+
+        // SIWC WS `response.create` frame normalization enforces `store:false` and `stream:true`
+        // without adding any Codex metadata, instructions, or session IDs.
+        let siwc_ctx = ws_ctx.as_ref().unwrap();
+        let ws_in = br#"{"type":"response.create","model":"gpt-5.4","store":true,"stream":false,"input":"ws hi"}"#;
+        let ws_out = normalize_ws_client_frame(ws_in, siwc_ctx)
+            .expect("valid SIWC response.create frame must succeed")
+            .expect("SIWC response.create with store:true/stream:false must be rewritten");
+        let ws_parsed: Value = serde_json::from_slice(&ws_out).unwrap();
+        assert_eq!(ws_parsed["type"], "response.create");
+        assert_eq!(ws_parsed["model"], "gpt-5.4");
+        assert_eq!(ws_parsed["input"], "ws hi");
+        assert_eq!(ws_parsed["store"], false);
+        assert_eq!(ws_parsed["stream"], true);
+        assert!(ws_parsed.get("client_metadata").is_none());
+        assert!(ws_parsed.get("instructions").is_none());
+        assert!(ws_parsed.get("session_id").is_none());
+
+        // Missing `store`/`stream` with leading whitespace on WS `response.create` is also normalized.
+        let ws_ws_in = b" \n\t{\"type\":\"response.create\",\"model\":\"gpt-5\"} ";
+        let ws_ws_out = normalize_ws_client_frame(ws_ws_in, siwc_ctx)
+            .expect("leading-whitespace SIWC WS frame must succeed")
+            .expect("missing store/stream must be inserted");
+        let ws_ws_parsed: Value = serde_json::from_slice(&ws_ws_out).unwrap();
+        assert_eq!(ws_ws_parsed["store"], false);
+        assert_eq!(ws_ws_parsed["stream"], true);
+        assert!(ws_ws_parsed.get("client_metadata").is_none());
+
+        // Already-normalized WS `response.create` stays byte-identical (`Ok(None)`).
+        let ws_clean = br#"{"type":"response.create","model":"gpt-5","store":false,"stream":true}"#;
+        assert!(normalize_ws_client_frame(ws_clean, siwc_ctx).unwrap().is_none());
+
+        // Non-`response.create` WS frames are passed through unmodified.
+        let ws_cancel = br#"{"type":"response.cancel","response_id":"resp_123"}"#;
+        assert!(normalize_ws_client_frame(ws_cancel, siwc_ctx).unwrap().is_none());
+
+        // Malformed JSON or duplicate `type`/`store` fails closed with 400.
+        assert_eq!(
+            normalize_ws_client_frame(br#"{"type":"response.create","store":false,"store":true}"#, siwc_ctx)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+        assert_eq!(
+            normalize_ws_client_frame(br#"{"type":"ping","type":"response.create"}"#, siwc_ctx)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+        assert_eq!(
+            normalize_ws_client_frame(b"{broken-json", siwc_ctx)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+
+        // Leading-whitespace JSON bodies succeed cleanly on SIWC HTTP `/v1/responses`.
+        for raw_leading in [
+            b" {\"model\":\"gpt-5\"}".as_slice(),
+            b"\n\t  {\"model\":\"gpt-5\",\"input\":\"hi\"}  \n".as_slice(),
+            b"  {  }  ".as_slice(),
+        ] {
+            let out_ws = prepare_landing_http_request(
+                Method::POST,
+                "https://api.openai.com/v1/responses?foo=1&bar=/compact",
+                &plain_hdrs,
+                Bytes::copy_from_slice(raw_leading),
+                &dummy_claims("openai"),
+                Some(&cred),
+                false,
+            )
+            .expect("valid JSON with leading whitespace must succeed");
+            assert_eq!(out_ws.headers.get("accept").unwrap(), "text/event-stream");
+            let v: Value = serde_json::from_slice(&out_ws.body).unwrap();
+            assert_eq!(v["store"], false);
+            assert_eq!(v["stream"], true);
+        }
+
+        // Exact Responses path matching: `/v1/responses/input_tokens` (and other subresources,
+        // even with `/responses` in query params) MUST NOT get `store:false`, `stream:true`,
+        // or `Accept: text/event-stream`.
+        let input_tokens_body = br#"{"model":"gpt-5","input":"count my tokens"}"#;
+        for subresource_url in [
+            "https://api.openai.com/v1/responses/input_tokens",
+            "https://api.openai.com/v1/responses/input_tokens?redirect=/responses",
+            "https://api.openai.com/v1/responses/resp_abc123",
+            "https://api.openai.com/v1/responses/compact?x=/responses",
+        ] {
+            let out_sub = prepare_landing_http_request(
+                Method::POST,
+                subresource_url,
+                &plain_hdrs,
+                Bytes::from_static(input_tokens_body),
+                &dummy_claims("openai"),
+                Some(&cred),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                out_sub.headers.get("accept").unwrap(),
+                "application/json",
+                "subresource `{subresource_url}` must NOT receive SSE Accept"
+            );
+            assert_eq!(
+                out_sub.body.as_ref(),
+                input_tokens_body,
+                "subresource `{subresource_url}` body must remain untouched"
+            );
+        }
+
+        // Exact `/responses` path without `/v1` prefix (and with query params) still normalizes.
+        let out_root_resp = prepare_landing_http_request(
+            Method::POST,
+            "https://api.openai.com/responses?api-version=2025",
+            &plain_hdrs,
+            Bytes::from_static(b" {\"model\":\"gpt-5\"}"),
+            &dummy_claims("openai"),
+            Some(&cred),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_root_resp.headers.get("accept").unwrap(), "text/event-stream");
+        let root_v: Value = serde_json::from_slice(&out_root_resp.body).unwrap();
+        assert_eq!(root_v["store"], false);
+        assert_eq!(root_v["stream"], true);
+    }
+
+    #[test]
+    fn grok_oauth_identity_branch_enforces_strict_allowlist_and_cli_identity() {
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-leak"));
+        client_hdrs.insert("x-api-key", HeaderValue::from_static("leak-key"));
+        client_hdrs.insert("cookie", HeaderValue::from_static("session=leak"));
+        client_hdrs.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        client_hdrs.insert("x-berth-exec-os", HeaderValue::from_static("MacOS"));
+        client_hdrs.insert("x-berth-exec-arch", HeaderValue::from_static("arm64"));
+        client_hdrs.insert("x-random-spoof", HeaderValue::from_static("drop-me"));
+        client_hdrs.insert("accept", HeaderValue::from_static("text/event-stream"));
+
+        let mut cred_hdrs = HashMap::new();
+        cred_hdrs.insert("Authorization".into(), "Bearer real-grok-oauth".into());
+
+        let cred = UpstreamCredentialDto {
+            account_id: 91,
+            platform: "grok".into(),
+            account_type: "oauth".into(),
+            auth_mode: String::new(),
+            headers: cred_hdrs.clone(),
+            base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+            expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
+            cage_identity: Some(CageIdentityDto {
+                client_os: "MacOS".into(),
+                client_arch: "arm64".into(),
+                client_app_version: "1.0.48".into(),
+                accept_language: "en-US,en;q=0.9".into(),
+                ..Default::default()
+            }),
+        };
+
+        let out_cli = prepare_landing_http_request(
+            Method::POST,
+            "https://cli-chat-proxy.grok.com/v1/chat/completions",
+            &client_hdrs,
+            Bytes::from_static(br#"{"model":"grok-4","messages":[]}"#),
+            &dummy_claims("grok"),
+            Some(&cred),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(out_cli.headers.get("authorization").unwrap(), "Bearer real-grok-oauth");
+        assert_eq!(out_cli.headers.get("x-xai-token-auth").unwrap(), "xai-grok-cli");
+        assert_eq!(out_cli.headers.get("x-grok-client-version").unwrap(), "1.0.48");
+        assert_eq!(out_cli.headers.get("x-grok-client-identifier").unwrap(), "grok-pager");
+        assert_eq!(out_cli.headers.get("x-grok-client-mode").unwrap(), "interactive");
+        assert_eq!(out_cli.headers.get("x-authenticateresponse").unwrap(), "authenticate-response");
+        assert_eq!(
+            out_cli.headers.get("user-agent").unwrap(),
+            "grok-pager/1.0.48 grok-shell/1.0.48 (macos; aarch64)"
+        );
+        assert_eq!(out_cli.headers.get("accept").unwrap(), "text/event-stream");
+        assert_eq!(out_cli.headers.get("accept-language").unwrap(), "en-US,en;q=0.9");
+        for stripped in [
+            "x-api-key",
+            "cookie",
+            "x-forwarded-for",
+            "x-berth-exec-os",
+            "x-random-spoof",
+        ] {
+            assert!(
+                out_cli.headers.get(stripped).is_none(),
+                "Grok OAuth allowlist must drop `{stripped}`"
+            );
+        }
+
+        // Direct api.x.ai with platform="xai": still allowlisted + canonical UA, no cli-chat-proxy-only headers unless provided in cred.headers.
+        let cred_xai = UpstreamCredentialDto {
+            account_id: 92,
+            platform: "xai".into(),
+            account_type: "oauth".into(),
+            auth_mode: String::new(),
+            headers: cred_hdrs,
+            base_url: "https://api.x.ai/v1".into(),
+            expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
+            cage_identity: None,
+        };
+        let out_xai = prepare_landing_http_request(
+            Method::POST,
+            "https://api.x.ai/v1/responses",
+            &client_hdrs,
+            Bytes::from_static(br#"{"model":"grok-4","input":"hi"}"#),
+            &dummy_claims("xai"),
+            Some(&cred_xai),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_xai.headers.get("authorization").unwrap(), "Bearer real-grok-oauth");
+        assert_eq!(
+            out_xai.headers.get("user-agent").unwrap(),
+            "grok-pager/1.0.46 grok-shell/1.0.46 (macos; aarch64)"
+        );
+        assert!(out_xai.headers.get("x-xai-token-auth").is_none());
+        assert!(out_xai.headers.get("x-random-spoof").is_none());
     }
 }

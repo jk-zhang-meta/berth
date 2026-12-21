@@ -1364,8 +1364,52 @@ export default {
           failedToValidateRT: 'Failed to validate refresh token',
           errors: {
             OPENAI_OAUTH_PROXY_REQUIRED:
-              'No proxy is configured and this server could not reach OpenAI directly, so the OpenAI OAuth request failed. Select a proxy that can access OpenAI and retry; if the authorization code has expired, regenerate the authorization URL.'
+              'No proxy is configured and this server could not reach OpenAI directly, so the OpenAI OAuth request failed. Select a proxy that can access OpenAI and retry; if the authorization code has expired, regenerate the authorization URL.',
+            OPENAI_DEVICE_AUTH_UNSUPPORTED:
+              'Device code login is not enabled for this OpenAI server. Use browser OAuth or Sign in with ChatGPT instead.',
+            OPENAI_DEVICE_AUTH_SESSION_NOT_FOUND:
+              'Device code session was not found or has already been consumed. Start a new device code flow.',
+            OPENAI_SIWC_CLIENT_ID_REQUIRED:
+              'The Sign in with ChatGPT callback is missing an issued client_id. Paste the complete callback URL including client_id.',
+            OPENAI_SIWC_CLIENT_ID_MISMATCH:
+              'The callback client_id does not match the saved registration for this reauthorization session.',
+            OPENAI_OAUTH_INVALID_REDIRECT_URI:
+              'The callback redirect_uri does not match the generated OAuth session.'
           },
+          // Device Code Auth (Codex deviceauth)
+          deviceCodeAuth: 'Device Code Login',
+          deviceCodeDesc:
+            'Sign in with ChatGPT using a one-time device code. No local localhost redirect is required — open the verification link on any device and enter the code.',
+          deviceCodeStart: 'Generate Device Code',
+          deviceCodeStep1: '1. Open this verification URL in your browser and sign in',
+          deviceCodeStep2: '2. Enter this one-time code (expires in 15 minutes)',
+          deviceCodeWaiting: 'Waiting for authorization in browser...',
+          deviceCodeCompleted: 'Authorization complete! Saving account...',
+          deviceCodeExpired: 'Device code expired. Generate a new code to try again.',
+          deviceCodeStartFailed: 'Failed to start OpenAI device code authorization',
+          deviceCodePollFailed: 'Failed to poll OpenAI device code authorization',
+          // Sign in with ChatGPT (SIWC / dynamic_agent_client)
+          siwcAuth: 'Sign in with ChatGPT (SIWC)',
+          siwcDesc:
+            'Authorize directly against the OpenAI API (api.openai.com/v1) using Sign in with ChatGPT dynamic client registration.',
+          siwcStep1GenerateUrl: 'Generate the Sign in with ChatGPT authorization URL',
+          siwcGenerateAuthUrl: 'Generate SIWC Auth URL',
+          siwcReauthHint:
+            'Reauthorizing an existing SIWC account reuses its saved issued client_id and device_id.',
+          siwcOpenUrlDesc:
+            'Open the authorization URL in a new tab, sign in with ChatGPT, and approve direct API access.',
+          siwcCallbackNotice:
+            'Important: After approving, copy the ENTIRE redirect URL (http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...) so the issued client_id is captured.',
+          siwcStep3EnterCallback: 'Paste the full SIWC Callback URL',
+          siwcCallbackLabel: 'SIWC Callback URL',
+          siwcCallbackPlaceholder:
+            'Paste the complete callback URL:\nhttp://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...',
+          siwcCallbackHint:
+            'The system automatically extracts code, state, and the issued client_id from the callback URL.',
+          siwcClientIdLabel: 'Issued Client ID (auto-extracted from callback URL)',
+          siwcClientIdPlaceholder: 'app_... (extracted automatically when pasting the full callback URL)',
+          siwcFailedToGenerateUrl: 'Failed to generate Sign in with ChatGPT auth URL',
+          siwcFailedToExchangeCode: 'Failed to exchange Sign in with ChatGPT authorization code',
           // Refresh Token auth
           refreshTokenAuth: 'Manual RT Input',
           refreshTokenDesc: 'Enter your existing OpenAI Refresh Token(s). Supports batch input (one per line). The system will automatically validate and create accounts.',

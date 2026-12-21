@@ -496,6 +496,9 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 			return "", "", "", false, err
 		}
 	}
+	if account.IsOpenAISIWC() {
+		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_UNSUPPORTED_AUTH_MODE", "Sign in with ChatGPT (SIWC) accounts do not support ChatGPT /wham/usage quota queries")
+	}
 
 	chatGPTAccountID = strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
 	if chatGPTAccountID == "" {

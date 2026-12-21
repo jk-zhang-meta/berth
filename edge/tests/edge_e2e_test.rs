@@ -1224,3 +1224,490 @@ async fn e2e_browser_probe_ping_cors_and_multihop_reverse_tunnel_gstatic_204() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn e2e_oauth_error_phase_retry_after_ordered_headers_and_zero_double_post() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let landing_sk = SigningKey::from_bytes(&[81u8; 32]);
+
+    // 1. Raw HTTP/1.1 mock provider #1: returns 429 + Retry-After: 45 and captures exact wire bytes!
+    let ok_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_addr = ok_ln.local_addr().unwrap();
+    let captured_wire: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let captured_wire_c = Arc::clone(&captured_wire);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = ok_ln.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *captured_wire_c.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"error":"rate_limited"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 45\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // 2. Raw HTTP/1.1 mock provider #2: accepts POST, increments hit counter, immediately drops socket!
+    let drop_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_ln.local_addr().unwrap();
+    let drop_hits = Arc::new(AtomicUsize::new(0));
+    let drop_hits_c = Arc::clone(&drop_hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = drop_ln.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            drop_hits_c.fetch_add(1, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+
+    // 3. Closed loopback port for PreSend dial failure.
+    let closed_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_ln.local_addr().unwrap();
+    drop(closed_ln);
+
+    // 4. Mock Central serving 4 OAuth tasks and recording every completion JSON payload.
+    let completions: Arc<Mutex<HashMap<String, serde_json::Value>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let completions_c = Arc::clone(&completions);
+    let dispatched = Arc::new(AtomicBool::new(false));
+    let dispatched_c = Arc::clone(&dispatched);
+
+    let central_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let central_addr = central_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = central_ln.accept().await {
+            let completions_c = Arc::clone(&completions_c);
+            let dispatched_c = Arc::clone(&dispatched_c);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let completions_c = Arc::clone(&completions_c);
+                    let dispatched_c = Arc::clone(&dispatched_c);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        if path == "/api/v1/internal/edge/oauth-tasks" {
+                            let tasks = if !dispatched_c.swap(true, Ordering::SeqCst) {
+                                serde_json::json!([
+                                    {
+                                        "task_id": "t-429-ordered",
+                                        "claim_id": "c-1",
+                                        "node_id": 25,
+                                        "account_id": 26,
+                                        "cage_epoch": 1,
+                                        "accept_language": "en-US,en;q=0.9",
+                                        "kind": "oauth_exchange",
+                                        "target_url": format!("http://{ok_addr}/v1/oauth/token"),
+                                        "method": "POST",
+                                        "tls_profile": "claude_oauth_h1_no_alpn",
+                                        "header_order": [
+                                            "Host",
+                                            "Accept",
+                                            "Content-Type",
+                                            "User-Agent",
+                                            "Accept-Language",
+                                            "Content-Length",
+                                            "Accept-Encoding",
+                                            "Connection"
+                                        ],
+                                        "headers": {
+                                            "User-Agent": "axios/1.15.2",
+                                            "Content-Type": "application/json",
+                                            "Accept": "application/json",
+                                            "Accept-Encoding": "gzip, deflate",
+                                            "Connection": "close"
+                                        },
+                                        "body_base64": "eyJjb2RlIjoiYWJjIn0="
+                                    },
+                                    {
+                                        "task_id": "t-ssrf-presend",
+                                        "claim_id": "c-2",
+                                        "node_id": 25,
+                                        "kind": "oauth_exchange",
+                                        "target_url": "https://169.254.169.254/latest/meta-data",
+                                        "method": "GET"
+                                    },
+                                    {
+                                        "task_id": "t-drop-postsend",
+                                        "claim_id": "c-3",
+                                        "node_id": 25,
+                                        "kind": "oauth_exchange",
+                                        "target_url": format!("http://{drop_addr}/v1/oauth/token"),
+                                        "method": "POST",
+                                        "body_base64": "eyJvbmVfdGltZSI6dHJ1ZX0="
+                                    },
+                                    {
+                                        "task_id": "t-refused-presend",
+                                        "claim_id": "c-4",
+                                        "node_id": 25,
+                                        "kind": "oauth_exchange",
+                                        "target_url": format!("http://{closed_addr}/v1/oauth/token"),
+                                        "method": "POST",
+                                        "body_base64": "e30="
+                                    }
+                                ])
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                serde_json::json!([])
+                            };
+                            let raw = serde_json::json!({"data": {"tasks": tasks}}).to_string();
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(raw)))
+                                    .unwrap(),
+                            );
+                        }
+                        if let Some(rest) = path.strip_prefix("/api/v1/internal/edge/oauth-tasks/")
+                            && let Some(tid) = rest.strip_suffix("/complete")
+                        {
+                            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            completions_c.lock().unwrap().insert(tid.to_string(), v);
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"data":{"status":"ok"}}"#)))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(404)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut cfg = Config {
+        node_id: 25,
+        node_name: "land-oauth-hardened".into(),
+        roles: vec![ROLE_LANDING.into()],
+        central_url: format!("http://{central_addr}"),
+        test_allow_loopback_hosts: vec![
+            ok_addr.to_string(),
+            drop_addr.to_string(),
+            closed_addr.to_string(),
+        ],
+        ..Config::default()
+    };
+    cfg.apply_defaults();
+    let central_client = Arc::new(CentralClient::new(&cfg.central_url, 25, landing_sk).unwrap());
+    let ssrf = Arc::new(CompatSsrfGuard::new(&[], &cfg.test_allow_loopback_hosts));
+    let gate = AdmissionGate::new(None, None, None, 0, 0);
+    let srv = EdgeServer::new(
+        cfg,
+        Some(central_client),
+        gate,
+        None,
+        None,
+        LandingCageExecutor::new(Arc::clone(&ssrf)),
+        ssrf,
+    );
+    {
+        let s = Arc::clone(&srv);
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move { s.run_oauth_task_loop(rx).await });
+    }
+
+    for _ in 0..80 {
+        if completions.lock().unwrap().len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let map = completions.lock().unwrap().clone();
+    assert_eq!(map.len(), 4, "all 4 OAuth tasks must report completion");
+
+    // Verify Task 1: 429 + Retry-After preserved, error_phase omitted, ordered H1 wire bytes, Accept-Language unmangled!
+    let c1 = &map["t-429-ordered"];
+    assert_eq!(c1["status_code"], 429);
+    assert!(c1.get("error_phase").is_none(), "success/HTTP-reply must omit error_phase");
+    assert_eq!(c1["resp_headers"]["retry-after"], serde_json::json!(["45"]));
+    let wire = captured_wire.lock().unwrap().clone();
+    let head = wire.split("\r\n\r\n").next().unwrap();
+    let hdr_names: Vec<&str> = head
+        .lines()
+        .skip(1)
+        .map(|l| l.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        hdr_names,
+        vec![
+            "Host",
+            "Accept",
+            "Content-Type",
+            "User-Agent",
+            "Accept-Language",
+            "Content-Length",
+            "Accept-Encoding",
+            "Connection",
+        ]
+    );
+    assert!(head.contains("Accept-Language: en-US,en;q=0.9"));
+    assert!(head.contains("Accept-Encoding: gzip, deflate"));
+
+    // Verify Task 2: SSRF block -> pre_send
+    assert_eq!(map["t-ssrf-presend"]["error_phase"], "pre_send");
+
+    // Verify Task 3: Post-submission drop -> post_send + exactly 1 hit (zero double-POST)
+    assert_eq!(map["t-drop-postsend"]["error_phase"], "post_send");
+    assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+
+    // Verify Task 4: Dial refused -> pre_send
+    assert_eq!(map["t-refused-presend"]["error_phase"], "pre_send");
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn e2e_siwc_landing_http_zstd_request_and_response_usage() {
+    let tmp = TempDir::new().unwrap();
+    let central_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let central_vk = central_sk.verifying_key();
+    let landing_sk = SigningKey::from_bytes(&[92u8; 32]);
+
+    // 1. Mock OpenAI SIWC upstream verifying clean `/v1/responses`, no Codex headers, decoded JSON with
+    //    store:false + stream:true, and returning a zstd-compressed SSE response with token usage!
+    let seen_req: Arc<Mutex<Option<(String, HashMap<String, String>, serde_json::Value)>>> =
+        Arc::new(Mutex::new(None));
+    let seen_req_c = Arc::clone(&seen_req);
+    let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = up_ln.accept().await {
+            let seen_req_c = Arc::clone(&seen_req_c);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen_req_c = Arc::clone(&seen_req_c);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let mut hdrs = HashMap::new();
+                        for (k, v) in req.headers() {
+                            if let Ok(vs) = v.to_str() {
+                                hdrs.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+                            }
+                        }
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let json_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        *seen_req_c.lock().unwrap() = Some((path, hdrs, json_val));
+
+                        let sse = b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":120},\"output_tokens\":45}}}\n\n";
+                        let zst = zstd::stream::encode_all(std::io::Cursor::new(sse), 3).unwrap();
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("Content-Type", "text/event-stream")
+                                .header("Content-Encoding", "zstd")
+                                .body(Full::new(Bytes::from(zst)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Mock Central returning an OpenAI OAuth credential with `auth_mode: "siwc"`.
+    let central_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let central_addr = central_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = central_ln.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    let _ = req.into_body().collect().await;
+                    if path == "/api/v1/internal/edge/account-credential" {
+                        let raw = serde_json::json!({
+                            "data": {
+                                "account_id": 88,
+                                "platform": "openai",
+                                "account_type": "oauth",
+                                "auth_mode": "siwc",
+                                "headers": {"Authorization": "Bearer siwc-e2e-tok"},
+                                "base_url": format!("http://{up_addr}"),
+                                "expires_at_unix": now_unix() + 300,
+                                "account_concurrency": 2,
+                                "policy_version": 1,
+                                "cage_identity": {
+                                    "accept_language": "en-US,en;q=0.9"
+                                }
+                            }
+                        })
+                        .to_string();
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(raw)))
+                                .unwrap(),
+                        );
+                    }
+                    if path == "/api/v1/internal/edge/account-permit/acquire" {
+                        return Ok(Response::builder()
+                            .status(200)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from(
+                                r#"{"data":{"acquired":true,"account_id":88,"max_concurrency":2,"current_concurrency":1,"ttl_seconds":60,"policy_version":1}}"#,
+                            )))
+                            .unwrap());
+                    }
+                    if path == "/api/v1/internal/edge/account-permit/release" {
+                        return Ok(Response::builder()
+                            .status(200)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from(r#"{"data":{"released":true}}"#)))
+                            .unwrap());
+                    }
+                    Ok(Response::builder()
+                        .status(404)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap())
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 3. Start Single-Hop Direct Landing Edge node (id=30).
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut snap = RevocationSnapshot {
+        seq: 1,
+        issued_at: now_unix() - 5,
+        valid_until: now_unix() + 120,
+        revoked_lease_ids: vec![],
+        revoked_grant_ids: vec![],
+        revoked_api_key_ids: vec![],
+        cage_min_epochs: BTreeMap::new(),
+        kid: String::new(),
+        sig: String::new(),
+    };
+    sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+
+    let grant_wal = Arc::new(GrantWal::open(tmp.path().join("grant_siwc.jsonl")).unwrap());
+    grant_wal.add_slice("s-siwc", 70, 1024 * 1024, now_unix() + 3600).unwrap();
+    let outbox_wal = Arc::new(OutboxWal::open(tmp.path().join("outbox_siwc.jsonl")).unwrap());
+    let gate = AdmissionGate::new(Some(central_vk), Some(grant_wal), None, 0, 0);
+    gate.update_snapshot(snap).unwrap();
+
+    let mut cfg = Config {
+        node_id: 30,
+        node_name: "land-siwc".into(),
+        roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()],
+        central_url: format!("http://{central_addr}"),
+        test_allow_loopback_hosts: vec![up_addr.to_string()],
+        ..Config::default()
+    };
+    cfg.apply_defaults();
+    let central_client = Arc::new(CentralClient::new(&cfg.central_url, 30, landing_sk).unwrap());
+    let ssrf = Arc::new(CompatSsrfGuard::new(&[], &[up_addr.to_string()]));
+    let srv = EdgeServer::new(
+        cfg,
+        Some(central_client),
+        gate,
+        Some(Arc::clone(&outbox_wal)),
+        None,
+        LandingCageExecutor::new(Arc::clone(&ssrf)),
+        ssrf,
+    );
+    let edge_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_ln.local_addr().unwrap();
+    drop(edge_ln);
+    {
+        let s = Arc::clone(&srv);
+        let rx = shutdown_rx.clone();
+        let addr_s = edge_addr.to_string();
+        tokio::spawn(async move { let _ = s.listen_and_serve(&addr_s, rx).await; });
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let lease_claims = SessionLeaseClaims {
+        lease_id: "lease-siwc-1".into(),
+        jti: "jti-siwc-1".into(),
+        user_id: 1,
+        api_key_id: 28,
+        work_session_id: 1,
+        platform: "openai".into(),
+        account_id: 88,
+        cage_id: 1,
+        cage_epoch: 1,
+        grant_id: 70,
+        ingress_node_id: 30,
+        landing_node_id: 30,
+        route_chain: vec![RouteHop {
+            node_id: 30,
+            node_name: "land-siwc".into(),
+            role: "landing".into(),
+            addr: edge_addr.to_string(),
+            link_class: "direct".into(),
+        }],
+        cohort_timezone: "America/Chicago".into(),
+        cohort_country_code: "US".into(),
+        cohort_locale: "en_US.UTF-8".into(),
+        rev_seq: 1,
+        lease_epoch: 1,
+        iat: now_unix() - 5,
+        exp: now_unix() + 300,
+    };
+    let lease_tok = sign_lease(&central_sk, "k1", &lease_claims).unwrap();
+
+    let zstd_req = zstd::stream::encode_all(
+        std::io::Cursor::new(br#"{"model":"gpt-5.4","store":true,"input":"hello e2e siwc"}"#),
+        3,
+    )
+    .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{edge_addr}/v1/responses"))
+        .header("X-Berth-Lease", &lease_tok)
+        .header("X-Berth-Upstream-URL", format!("http://{up_addr}/v1/responses"))
+        .header("Content-Type", "application/json")
+        .header("Content-Encoding", "zstd")
+        .header("originator", "codex_cli_rs")
+        .header("chatgpt-account-id", "spoof-acct")
+        .header("x-openai-fedramp", "true")
+        .header("version", "0.177.3")
+        .body(zstd_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (up_path, up_hdrs, up_json) = seen_req.lock().unwrap().clone().expect("upstream hit");
+    assert_eq!(up_path, "/v1/responses");
+    assert_eq!(up_hdrs.get("authorization").map(String::as_str), Some("Bearer siwc-e2e-tok"));
+    assert!(!up_hdrs.contains_key("originator"));
+    assert!(!up_hdrs.contains_key("chatgpt-account-id"));
+    assert!(!up_hdrs.contains_key("x-openai-fedramp"));
+    assert!(!up_hdrs.contains_key("version"));
+    assert!(!up_hdrs.contains_key("content-encoding"));
+    assert_eq!(up_json["store"], false);
+    assert_eq!(up_json["stream"], true);
+    assert!(up_json.get("instructions").is_none());
+
+    // OutboxWAL recorded exact zstd SSE usage!
+    let batch = outbox_wal.pending();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].model, "gpt-5.4");
+    assert_eq!(batch[0].input_tokens, 380);
+    assert_eq!(batch[0].cache_read_tokens, 120);
+    assert_eq!(batch[0].output_tokens, 45);
+
+    let _ = shutdown_tx.send(true);
+}

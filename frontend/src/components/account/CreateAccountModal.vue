@@ -4069,6 +4069,13 @@
         :show-proxy-warning="form.platform !== 'openai' && form.platform !== 'grok' && !!form.proxy_id"
         :allow-multiple="form.platform === 'anthropic'"
         :show-cookie-option="form.platform === 'anthropic'"
+        :show-device-code-option="form.platform === 'openai'"
+        :show-siwc-option="form.platform === 'openai'"
+        :device-verification-url="openaiOAuth.deviceVerificationUrl.value"
+        :device-user-code="openaiOAuth.deviceUserCode.value"
+        :device-status="openaiOAuth.deviceStatus.value"
+        :device-polling="openaiOAuth.devicePolling.value"
+        :siwc-is-reauth="openaiOAuth.siwcIsReauth.value"
         :show-refresh-token-option="form.platform === 'openai' || form.platform === 'antigravity' || form.platform === 'grok'"
         :show-mobile-refresh-token-option="form.platform === 'openai'"
         :show-session-token-option="false"
@@ -4083,6 +4090,10 @@
         :platform="form.platform"
         :show-project-id="geminiOAuthType === 'code_assist'"
         @generate-url="handleGenerateUrl"
+        @generate-siwc-url="handleOpenAIGenerateSIWCUrl"
+        @start-device-auth="handleOpenAIStartDeviceAuth"
+        @stop-device-auth="openaiOAuth.stopDeviceAuthPolling"
+        @update:input-method="handleOAuthInputMethodChange"
         @cookie-auth="handleCookieAuth"
         @validate-refresh-token="handleValidateRefreshToken"
         @validate-mobile-refresh-token="handleOpenAIValidateMobileRT"
@@ -4533,6 +4544,7 @@ import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
 interface OAuthFlowExposed {
   authCode: string
   oauthState: string
+  oauthClientId: string
   projectId: string
   sessionKey: string
   refreshToken: string
@@ -5496,7 +5508,8 @@ const isOAuthFlow = computed(() => {
 const isGrokSSOInputMethod = computed(() => form.platform === 'grok' && oauthFlowRef.value?.inputMethod === 'sso_cookie')
 
 const isManualInputMethod = computed(() => {
-  return oauthFlowRef.value?.inputMethod === 'manual'
+  const method = oauthFlowRef.value?.inputMethod
+  return method === 'manual' || method === 'siwc'
 })
 
 const expiresAtInput = computed({
@@ -6778,6 +6791,24 @@ const handleGenerateUrl = async () => {
   }
 }
 
+const handleOAuthInputMethodChange = () => {
+  if (form.platform === 'openai') {
+    openaiOAuth.resetState()
+  }
+}
+
+const handleOpenAIGenerateSIWCUrl = async () => {
+  if (form.platform !== 'openai') return
+  await openaiOAuth.generateSIWCAuthUrl({ proxyId: form.proxy_id })
+}
+
+const handleOpenAIStartDeviceAuth = async () => {
+  if (form.platform !== 'openai') return
+  await openaiOAuth.startDeviceAuth(form.proxy_id, (tokenInfo) => {
+    void createOpenAIOAuthAccountFromTokenInfo(tokenInfo)
+  })
+}
+
 const handleValidateRefreshToken = (rt: string) => {
   if (form.platform === 'openai') {
     handleOpenAIValidateRT(rt)
@@ -7154,30 +7185,12 @@ const handleGrokAuthorizePassword = async (emailPasswordInput: string) => {
   }
 }
 
-// OpenAI OAuth 授权码兑换
-const handleOpenAIExchange = async (authCode: string) => {
+const createOpenAIOAuthAccountFromTokenInfo = async (tokenInfo: import('@/composables/useOpenAIOAuth').OpenAITokenInfo) => {
   const oauthClient = openaiOAuth
-  if (!authCode.trim() || !oauthClient.sessionId.value) return
-
   oauthClient.loading.value = true
   oauthClient.error.value = ''
 
   try {
-    const stateToUse = (oauthFlowRef.value?.oauthState || oauthClient.oauthState.value || '').trim()
-    if (!stateToUse) {
-      oauthClient.error.value = t('admin.accounts.oauth.authFailed')
-      appStore.showError(oauthClient.error.value)
-      return
-    }
-
-    const tokenInfo = await oauthClient.exchangeAuthCode(
-      authCode.trim(),
-      oauthClient.sessionId.value,
-      stateToUse,
-      form.proxy_id
-    )
-    if (!tokenInfo) return
-
     const credentials = oauthClient.buildCredentials(tokenInfo)
     const oauthExtra = oauthClient.buildExtraInfo(tokenInfo) as Record<string, unknown> | undefined
     const extra = buildOpenAIExtra(oauthExtra)
@@ -7230,6 +7243,38 @@ const handleOpenAIExchange = async (authCode: string) => {
   } finally {
     oauthClient.loading.value = false
   }
+}
+
+// OpenAI OAuth / SIWC 授权码兑换
+const handleOpenAIExchange = async (authCode: string) => {
+  const oauthClient = openaiOAuth
+  if (!authCode.trim() || !oauthClient.sessionId.value) return
+
+  const stateToUse = (oauthFlowRef.value?.oauthState || oauthClient.oauthState.value || '').trim()
+  if (!stateToUse) {
+    oauthClient.error.value = t('admin.accounts.oauth.authFailed')
+    appStore.showError(oauthClient.error.value)
+    return
+  }
+
+  const isSiwc = oauthFlowRef.value?.inputMethod === 'siwc'
+  const tokenInfo = isSiwc
+    ? await oauthClient.exchangeSIWCCode({
+        code: authCode.trim(),
+        sessionId: oauthClient.sessionId.value,
+        state: stateToUse,
+        clientId: (oauthFlowRef.value?.oauthClientId || '').trim(),
+        proxyId: form.proxy_id
+      })
+    : await oauthClient.exchangeAuthCode(
+        authCode.trim(),
+        oauthClient.sessionId.value,
+        stateToUse,
+        form.proxy_id
+      )
+  if (!tokenInfo) return
+
+  await createOpenAIOAuthAccountFromTokenInfo(tokenInfo)
 }
 
 // OpenAI 手动 RT 批量验证和创建

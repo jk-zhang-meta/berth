@@ -1478,7 +1478,7 @@ func isOfficialOpenAICodexAccount(account *Account) bool {
 		return false
 	}
 	if account.IsOpenAIOAuth() {
-		return true
+		return !account.IsOpenAISIWC()
 	}
 	return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(account.GetOpenAIBaseURL())
 }
@@ -1888,6 +1888,8 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	useAPIKeyUpstream := false
 	appendModelsPath := false
 	switch {
+	case credAccount.IsOpenAISIWC():
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_MODELS_ACCOUNT_TYPE_UNSUPPORTED", "Sign in with ChatGPT (SIWC) accounts do not support ChatGPT Codex manifest discovery")
 	case credAccount.IsOpenAIOAuth():
 		authToken = strings.TrimSpace(credAccount.GetOpenAIAccessToken())
 		if authToken == "" && !credAccount.IsOpenAIAgentIdentity() {
@@ -2023,7 +2025,7 @@ func (s *OpenAIGatewayService) handleCodexModelsManifestAccountAuthError(ctx con
 	if s == nil || account == nil || err == nil {
 		return
 	}
-	if credAccount == nil || !credAccount.IsOpenAIOAuth() || credAccount.IsOpenAIAgentIdentity() {
+	if credAccount == nil || !credAccount.IsOpenAIOAuth() || credAccount.IsOpenAIAgentIdentity() || credAccount.IsOpenAISIWC() {
 		return
 	}
 	var upstreamErr *codexModelsManifestUpstreamError

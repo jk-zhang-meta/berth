@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,31 +11,112 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jk-zhang-meta/berth/internal/pkg/httpwire"
 	"github.com/jk-zhang-meta/berth/internal/pkg/logger"
 	"github.com/jk-zhang-meta/berth/internal/pkg/oauth"
 	"github.com/jk-zhang-meta/berth/internal/pkg/proxyurl"
 	"github.com/jk-zhang-meta/berth/internal/service"
 	"github.com/jk-zhang-meta/berth/internal/util/logredact"
+	utls "github.com/refraction-networking/utls"
 
 	"github.com/imroc/req/v3"
 )
 
 func NewClaudeOAuthClient() service.ClaudeOAuthClient {
 	return &claudeOAuthService{
-		baseURL:       "https://claude.ai",
-		tokenURL:      oauth.TokenURL,
-		clientFactory: createReqClient,
+		baseURL:          "https://claude.ai",
+		tokenURL:         oauth.TokenURL,
+		companionBaseURL: claudeOAuthAPIBaseURL,
 	}
 }
 
 type claudeOAuthService struct {
-	baseURL       string
-	tokenURL      string
-	clientFactory func(proxyURL string) (*req.Client, error)
+	baseURL               string
+	tokenURL              string
+	companionBaseURL      string
+	clientFactory         func(proxyURL string) (*req.Client, error)
+	oauthTransportFactory func(opts claudeOAuthTransportOptions) (http.RoundTripper, error)
+}
+
+// claudeOAuthExchangeRequest reproduces the exact JSON wire key order observed in
+// native Claude Code / CPA v8.1.33 authorization-code exchanges to platform.claude.com.
+type claudeOAuthExchangeRequest struct {
+	GrantType    string `json:"grant_type"`
+	Code         string `json:"code"`
+	RedirectURI  string `json:"redirect_uri"`
+	ClientID     string `json:"client_id"`
+	CodeVerifier string `json:"code_verifier"`
+	State        string `json:"state,omitempty"`
+}
+
+// claudeOAuthRefreshRequest reproduces the deterministic JSON body with explicit scope
+// (matching CPA v8.1.33 ClaudeOAuthScope == oauth.ScopeAPI) for token refresh.
+type claudeOAuthRefreshRequest struct {
+	GrantType    string `json:"grant_type"`
+	RefreshToken string `json:"refresh_token"`
+	ClientID     string `json:"client_id"`
+	Scope        string `json:"scope"`
+}
+
+type claudeOAuthCompanionProfile struct {
+	Account struct {
+		UUID  string `json:"uuid"`
+		Email string `json:"email"`
+	} `json:"account"`
+	Organization struct {
+		UUID string `json:"uuid"`
+	} `json:"organization"`
+}
+
+func (s *claudeOAuthService) getLegacyReqClient(proxyURL string) (*req.Client, error) {
+	if s.clientFactory != nil {
+		return s.clientFactory(proxyURL)
+	}
+	return createReqClient(proxyURL)
+}
+
+func (s *claudeOAuthService) buildOAuthHTTPClient(
+	proxyURL string,
+	headerOrder []string,
+	timeout time.Duration,
+	sessionCache utls.ClientSessionCache,
+) (*http.Client, error) {
+	var (
+		rt  http.RoundTripper
+		err error
+	)
+	switch {
+	case s.oauthTransportFactory != nil:
+		rt, err = s.oauthTransportFactory(claudeOAuthTransportOptions{
+			ProxyURL:     proxyURL,
+			HeaderOrder:  headerOrder,
+			SessionCache: sessionCache,
+		})
+	case s.clientFactory != nil:
+		rc, cErr := s.clientFactory(proxyURL)
+		if cErr != nil {
+			return nil, cErr
+		}
+		rt = rc.GetClient().Transport
+	default:
+		rt, err = newClaudeOAuthRoundTripper(claudeOAuthTransportOptions{
+			ProxyURL:     proxyURL,
+			HeaderOrder:  headerOrder,
+			SessionCache: sessionCache,
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport:     rt,
+		Timeout:       timeout,
+		CheckRedirect: claudeOAuthNoRedirect,
+	}, nil
 }
 
 func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey, proxyURL string) (string, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.getLegacyReqClient(proxyURL)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -93,7 +175,7 @@ func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey
 }
 
 func (s *claudeOAuthService) GetAuthorizationCode(ctx context.Context, sessionKey, orgUUID, scope, codeChallenge, state, proxyURL string) (string, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.getLegacyReqClient(proxyURL)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -173,7 +255,12 @@ func (s *claudeOAuthService) GetAuthorizationCode(ctx context.Context, sessionKe
 }
 
 func (s *claudeOAuthService) ExchangeCodeForToken(ctx context.Context, code, codeVerifier, state, proxyURL string, isSetupToken bool) (*oauth.TokenResponse, error) {
-	client, err := s.clientFactory(proxyURL)
+	httpClient, err := s.buildOAuthHTTPClient(
+		proxyURL,
+		httpwire.PresetHeaderOrder(httpwire.PresetClaudeOAuthAxios115Bun),
+		claudeOAuthRequestTimeout,
+		nil,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -186,42 +273,74 @@ func (s *claudeOAuthService) ExchangeCodeForToken(ctx context.Context, code, cod
 		codeState = code[idx+1:]
 	}
 
-	reqBody := map[string]any{
-		"code":          authCode,
-		"grant_type":    "authorization_code",
-		"client_id":     oauth.ClientID,
-		"redirect_uri":  oauth.RedirectURI,
-		"code_verifier": codeVerifier,
+	effectiveState := strings.TrimSpace(state)
+	if strings.TrimSpace(codeState) != "" {
+		effectiveState = strings.TrimSpace(codeState)
 	}
 
-	if codeState != "" {
-		reqBody["state"] = codeState
+	reqBody := claudeOAuthExchangeRequest{
+		GrantType:    "authorization_code",
+		Code:         authCode,
+		RedirectURI:  oauth.RedirectURI,
+		ClientID:     oauth.ClientID,
+		CodeVerifier: codeVerifier,
+		State:        effectiveState,
+	}
+
+	jsonBody, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("marshal token exchange request: %w", err)
 	}
 
 	logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3: Exchanging code for token at %s", s.tokenURL)
-	reqBodyJSON, _ := json.Marshal(logredact.RedactMap(reqBody))
-	logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 Request Body: %s", string(reqBodyJSON))
+	logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 Request Body: %s", logredact.RedactJSON(jsonBody))
 
-	var tokenResp oauth.TokenResponse
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, bytes.NewReader(jsonBody))
+	if err != nil {
+		return nil, fmt.Errorf("create token exchange request: %w", err)
+	}
+	req.ContentLength = int64(len(jsonBody))
+	applyClaudeOAuthAxiosHeaders(req)
 
-	resp, err := client.R().
-		SetContext(ctx).
-		SetHeader("Accept", "application/json, text/plain, */*").
-		SetHeader("Content-Type", "application/json").
-		SetHeader("User-Agent", "axios/1.13.6").
-		SetBody(reqBody).
-		SetSuccessResult(&tokenResp).
-		Post(s.tokenURL)
-
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 FAILED - Request error: %v", err)
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
+	defer func() { _ = resp.Body.Close() }()
 
-	logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 Response - Status: %d, Body: %s", resp.StatusCode, logredact.RedactJSON(resp.Bytes()))
+	body, err := readClaudeOAuthResponseBody(resp, claudeOAuthMaxResponseBytes)
+	if err != nil {
+		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 FAILED - Read error: %v", err)
+		return nil, fmt.Errorf("read token exchange response: %w", err)
+	}
 
-	if !resp.IsSuccessState() {
-		return nil, fmt.Errorf("token exchange failed: status %d, body: %s", resp.StatusCode, resp.String())
+	logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 Response - Status: %d, Body: %s", resp.StatusCode, logredact.RedactJSON(body))
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		baseErr := fmt.Errorf("token exchange failed: status %d, body: %s", resp.StatusCode, string(body))
+		if cooldownErr := service.ParseRetryAfterCooldown(resp.StatusCode, resp.Header, baseErr); cooldownErr != nil {
+			return nil, cooldownErr
+		}
+		return nil, baseErr
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("token exchange failed: status %d, body: %s", resp.StatusCode, string(body))
+	}
+
+	var tokenResp oauth.TokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, fmt.Errorf("parse token exchange response: %w", err)
+	}
+	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, fmt.Errorf("token exchange returned empty access_token")
+	}
+
+	// Replay native Claude Code post-login companion GETs (/api/oauth/profile and
+	// /api/oauth/claude_cli/roles) on regular OAuth login when not using legacy mock
+	// req.Client injection. Strictly best-effort: failures never fail login.
+	if !isSetupToken && s.clientFactory == nil && strings.TrimSpace(s.companionBaseURL) != "" {
+		s.probePostLoginCompanions(ctx, proxyURL, &tokenResp)
 	}
 
 	logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Step 3 SUCCESS - Got access token")
@@ -229,37 +348,148 @@ func (s *claudeOAuthService) ExchangeCodeForToken(ctx context.Context, code, cod
 }
 
 func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*oauth.TokenResponse, error) {
-	client, err := s.clientFactory(proxyURL)
+	httpClient, err := s.buildOAuthHTTPClient(
+		proxyURL,
+		httpwire.PresetHeaderOrder(httpwire.PresetClaudeOAuthAxios115Bun),
+		claudeOAuthRequestTimeout,
+		nil,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
 
-	reqBody := map[string]any{
-		"grant_type":    "refresh_token",
-		"refresh_token": refreshToken,
-		"client_id":     oauth.ClientID,
+	reqBody := claudeOAuthRefreshRequest{
+		GrantType:    "refresh_token",
+		RefreshToken: refreshToken,
+		ClientID:     oauth.ClientID,
+		Scope:        oauth.ScopeAPI,
 	}
 
-	var tokenResp oauth.TokenResponse
+	jsonBody, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("marshal token refresh request: %w", err)
+	}
 
-	resp, err := client.R().
-		SetContext(ctx).
-		SetHeader("Accept", "application/json, text/plain, */*").
-		SetHeader("Content-Type", "application/json").
-		SetHeader("User-Agent", "axios/1.13.6").
-		SetBody(reqBody).
-		SetSuccessResult(&tokenResp).
-		Post(s.tokenURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, bytes.NewReader(jsonBody))
+	if err != nil {
+		return nil, fmt.Errorf("create token refresh request: %w", err)
+	}
+	req.ContentLength = int64(len(jsonBody))
+	applyClaudeOAuthAxiosHeaders(req)
 
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
+	defer func() { _ = resp.Body.Close() }()
 
-	if !resp.IsSuccessState() {
-		return nil, fmt.Errorf("token refresh failed: status %d, body: %s", resp.StatusCode, resp.String())
+	body, err := readClaudeOAuthResponseBody(resp, claudeOAuthMaxResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read token refresh response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		baseErr := fmt.Errorf("token refresh failed: status %d, body: %s", resp.StatusCode, string(body))
+		if cooldownErr := service.ParseRetryAfterCooldown(resp.StatusCode, resp.Header, baseErr); cooldownErr != nil {
+			return nil, cooldownErr
+		}
+		return nil, baseErr
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("token refresh failed: status %d, body: %s", resp.StatusCode, string(body))
+	}
+
+	var tokenResp oauth.TokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, fmt.Errorf("parse token refresh response: %w", err)
+	}
+	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, fmt.Errorf("token refresh returned empty access_token")
 	}
 
 	return &tokenResp, nil
+}
+
+// probePostLoginCompanions executes the advisory GET /api/oauth/profile and
+// GET /api/oauth/claude_cli/roles lookups that native Claude Code performs immediately
+// after a successful OAuth login. Failures are logged and never fail login.
+func (s *claudeOAuthService) probePostLoginCompanions(ctx context.Context, proxyURL string, tokenResp *oauth.TokenResponse) {
+	if tokenResp == nil || strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, claudeOAuthCompanionTimeout)
+	defer cancel()
+
+	// Scoped strictly to this single login's two companion GETs (no cross-account reuse).
+	loginSessionCache := utls.NewLRUClientSessionCache(4)
+	httpClient, err := s.buildOAuthHTTPClient(
+		proxyURL,
+		httpwire.PresetHeaderOrder(httpwire.PresetClaudeOAuthProfileGet),
+		claudeOAuthCompanionTimeout,
+		loginSessionCache,
+	)
+	if err != nil {
+		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Companion probe skipped (client init): %v", err)
+		return
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(s.companionBaseURL), "/")
+	if profileBody, err := doClaudeOAuthCompanionGET(probeCtx, httpClient, base+"/api/oauth/profile", tokenResp.AccessToken); err != nil {
+		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Companion /api/oauth/profile advisory probe failed: %v", err)
+	} else {
+		var profile claudeOAuthCompanionProfile
+		if uErr := json.Unmarshal(profileBody, &profile); uErr == nil {
+			if orgUUID := strings.TrimSpace(profile.Organization.UUID); orgUUID != "" {
+				if tokenResp.Organization == nil {
+					tokenResp.Organization = &oauth.OrgInfo{UUID: orgUUID}
+				} else if strings.TrimSpace(tokenResp.Organization.UUID) == "" {
+					tokenResp.Organization.UUID = orgUUID
+				}
+			}
+			accUUID := strings.TrimSpace(profile.Account.UUID)
+			accEmail := strings.TrimSpace(profile.Account.Email)
+			if accUUID != "" || accEmail != "" {
+				if tokenResp.Account == nil {
+					tokenResp.Account = &oauth.AccountInfo{}
+				}
+				if strings.TrimSpace(tokenResp.Account.UUID) == "" && accUUID != "" {
+					tokenResp.Account.UUID = accUUID
+				}
+				if strings.TrimSpace(tokenResp.Account.EmailAddress) == "" && accEmail != "" {
+					tokenResp.Account.EmailAddress = accEmail
+				}
+			}
+		}
+	}
+
+	if _, err := doClaudeOAuthCompanionGET(probeCtx, httpClient, base+"/api/oauth/claude_cli/roles", tokenResp.AccessToken); err != nil {
+		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Companion /api/oauth/claude_cli/roles advisory probe failed: %v", err)
+	}
+}
+
+func doClaudeOAuthCompanionGET(ctx context.Context, httpClient *http.Client, endpoint, accessToken string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	applyClaudeOAuthAxiosHeaders(req)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readClaudeOAuthResponseBody(resp, claudeOAuthMaxResponseBytes)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return body, nil
 }
 
 func createReqClient(proxyURL string) (*req.Client, error) {

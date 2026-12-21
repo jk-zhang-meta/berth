@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 )
 
 // OAuthRefreshExecutor 各平台实现的 OAuth 刷新执行器
@@ -188,6 +190,62 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	executor OAuthRefreshExecutor,
 	refreshWindow time.Duration,
 ) (*OAuthRefreshResult, error) {
+	return api.refreshInternal(ctx, account, executor, refreshWindow, false)
+}
+
+// ForceRefresh 在与 RefreshIfNeeded 相同的进程内锁、Redis 分布式锁、DB 重读、
+// Edge OAuth 账号上下文、WAL 事务提交与缓存失效保护下强制执行一次刷新，
+// 仅跳过 NeedsRefresh 提前返回守卫（用于管理员手动刷新入口）。
+func (api *OAuthRefreshAPI) ForceRefresh(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+) (*OAuthRefreshResult, error) {
+	return api.refreshInternal(ctx, account, executor, 0, true)
+}
+
+func oauthRefreshTokenForWAL(account *Account) string {
+	if account == nil {
+		return ""
+	}
+	if account.IsGrokOAuth() {
+		if rt := strings.TrimSpace(account.GetGrokRefreshToken()); rt != "" {
+			return rt
+		}
+	}
+	return strings.TrimSpace(account.GetCredential("refresh_token"))
+}
+
+// oauthAccountJWTNeedsRefresh reports whether the stored access_token JWT exp
+// claim is already expired or within refreshWindow, even when stored expires_at
+// still claims a later timestamp.
+func oauthAccountJWTNeedsRefresh(account *Account, refreshWindow time.Duration) bool {
+	if account == nil || account.IsOpenAIPersonalAccessToken() {
+		return false
+	}
+	if oauthRefreshTokenForWAL(account) == "" {
+		return false
+	}
+	jwtExp, ok := parseOAuthJWTExpiry(account.GetCredential("access_token"))
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if account.IsOpenAISIWC() && jwtExp.After(now) {
+		if earliest := account.GetCredentialAsTime("earliest_refresh_at"); earliest != nil && now.Before(*earliest) {
+			return false
+		}
+	}
+	return jwtExp.Sub(now) <= refreshWindow
+}
+
+func (api *OAuthRefreshAPI) refreshInternal(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+	refreshWindow time.Duration,
+	force bool,
+) (*OAuthRefreshResult, error) {
 	if api == nil || api.accountRepo == nil {
 		return nil, errors.New("oauth refresh account repository is not configured")
 	}
@@ -239,12 +297,18 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	// 2. 从 DB 重读最新 account（锁保护下，确保使用最新的 refresh_token）
 	freshAccount, err := api.accountRepo.GetByID(ctx, account.ID)
 	if err != nil {
+		if force {
+			return nil, err
+		}
 		if requestPath {
 			return nil, fmt.Errorf("%w: %v", errOAuthRefreshAccountRereadFailed, err)
 		}
 		return nil, &oauthRefreshStateUnavailableError{err: err}
 	}
 	if freshAccount == nil {
+		if force {
+			return nil, infraerrors.NotFound("ACCOUNT_NOT_FOUND", "account not found")
+		}
 		if requestPath {
 			return nil, fmt.Errorf("%w: account not found", errOAuthRefreshAccountStateChanged)
 		}
@@ -254,10 +318,20 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		return nil, fmt.Errorf("%w: account identity mismatch", errOAuthRefreshAccountRereadFailed)
 	}
 	if !freshAccount.IsActive() {
-		if requestPath {
-			return nil, fmt.Errorf("%w: account is not active", errOAuthRefreshAccountStateChanged)
+		if force {
+			// Manual ForceRefresh is permitted to recover accounts in StatusError
+			// (e.g. Antigravity missing_project_id or transient auth errors), while
+			// disabled/other non-active statuses fail explicitly instead of silently
+			// returning Refreshed: false with nil error.
+			if freshAccount.Status != StatusError {
+				return nil, infraerrors.BadRequest("OAUTH_REFRESH_ACCOUNT_INACTIVE", fmt.Sprintf("account %d cannot be refreshed in status %q", freshAccount.ID, freshAccount.Status))
+			}
+		} else {
+			if requestPath {
+				return nil, fmt.Errorf("%w: account is not active", errOAuthRefreshAccountStateChanged)
+			}
+			return &OAuthRefreshResult{Account: freshAccount}, nil
 		}
-		return &OAuthRefreshResult{Account: freshAccount}, nil
 	}
 	if requestPath && freshAccount.Platform == PlatformGrok {
 		if eligibilityErr := grokOAuthRequestAccountEligibilityError(freshAccount); eligibilityErr != nil {
@@ -268,14 +342,17 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		if requestPath && freshAccount.IsGrokOAuth() && strings.TrimSpace(freshAccount.GetGrokRefreshToken()) == "" {
 			return nil, withGrokCredentialFailureSnapshot(errGrokOAuthRefreshTokenMissing, freshAccount)
 		}
+		if force {
+			return nil, infraerrors.BadRequest("OAUTH_REFRESH_NOT_REFRESHABLE", fmt.Sprintf("account %d is not refreshable", freshAccount.ID))
+		}
 		if requestPath {
 			return nil, fmt.Errorf("%w: account is no longer refreshable", errOAuthRefreshAccountStateChanged)
 		}
 		return &OAuthRefreshResult{Account: freshAccount}, nil
 	}
 
-	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新）
-	if !executor.NeedsRefresh(freshAccount, refreshWindow) {
+	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新；ForceRefresh 跳过此守卫）
+	if !force && !executor.NeedsRefresh(freshAccount, refreshWindow) && !oauthAccountJWTNeedsRefresh(freshAccount, refreshWindow) {
 		return &OAuthRefreshResult{
 			Account: freshAccount,
 		}, nil
@@ -283,14 +360,16 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 
 	// 4. 执行平台特定刷新逻辑（若已挂载 WAL 协调器则优先经 WAL 执行并原子提交）
 	attemptedAccount := snapshotOAuthRefreshAccount(freshAccount)
-	if api.refreshWAL != nil && strings.TrimSpace(freshAccount.GetCredential("refresh_token")) != "" {
-		walRes, walErr := api.refreshWAL.ExecuteRefresh(ctx, WALRefreshRequest{
+	refreshCtx := WithEdgeOAuthAccountID(ctx, freshAccount.ID)
+	walRefreshToken := oauthRefreshTokenForWAL(freshAccount)
+	if api.refreshWAL != nil && walRefreshToken != "" {
+		walRes, walErr := api.refreshWAL.ExecuteRefresh(refreshCtx, WALRefreshRequest{
 			AccountID:    freshAccount.ID,
 			Platform:     freshAccount.Platform,
 			ClientID:     freshAccount.GetCredential("client_id"),
-			RefreshToken: freshAccount.GetCredential("refresh_token"),
+			RefreshToken: walRefreshToken,
 		}, func(tracedCtx context.Context, _ *RefreshTraceTracker) (map[string]any, error) {
-			return executor.Refresh(tracedCtx, freshAccount)
+			return executor.Refresh(WithEdgeOAuthAccountID(tracedCtx, freshAccount.ID), freshAccount)
 		})
 		if walErr == nil && walRes != nil {
 			persistBase := context.Background()
@@ -319,7 +398,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		}
 	}
 
-	newCredentials, refreshErr := executor.Refresh(ctx, freshAccount)
+	newCredentials, refreshErr := executor.Refresh(refreshCtx, freshAccount)
 	if refreshErr == nil && hasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {
 		// The upstream rotation is irreversible. Cancellation of optional
 		// enrichment must not discard its result or cause an old-token retry.
@@ -451,6 +530,16 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 				"error", updateErr,
 			)
 			return nil, fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, updateErr)
+		} else if api.tokenCache != nil {
+			cleanupCtx, cleanupCancel := context.WithTimeout(persistBase, defaultRefreshPostPersistCleanupTimeout)
+			defer cleanupCancel()
+			if err := api.tokenCache.DeleteAccessToken(cleanupCtx, cacheKey); err != nil {
+				slog.Warn("oauth_refresh_post_persist_cache_delete_failed",
+					"account_id", freshAccount.ID,
+					"cache_key", cacheKey,
+					"error", err,
+				)
+			}
 		}
 	}
 
@@ -563,9 +652,13 @@ func (api *OAuthRefreshAPI) loadGrokDurableAccountAfterPersist(parent context.Co
 	return api.accountRepo.GetByID(ctx, accountID)
 }
 
-// isInvalidGrantError 检查错误是否为 invalid_grant
+// isInvalidGrantError 检查错误是否为 invalid_grant（含非终态通用 grant 拒绝以支持竞争恢复）
 func isInvalidGrantError(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "invalid_grant")
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "invalid_grant") || strings.Contains(lower, "oauth_grant_rejected_non_terminal")
 }
 
 // tryRecoverFromRefreshRace 在 invalid_grant 错误后尝试竞争恢复
@@ -578,8 +671,8 @@ func (api *OAuthRefreshAPI) tryRecoverFromRefreshRace(ctx context.Context, usedA
 	if err != nil || reReadAccount == nil {
 		return nil, false
 	}
-	usedRT := usedAccount.GetCredential("refresh_token")
-	currentRT := reReadAccount.GetCredential("refresh_token")
+	usedRT := oauthRefreshTokenForWAL(usedAccount)
+	currentRT := oauthRefreshTokenForWAL(reReadAccount)
 	if usedRT == "" || currentRT == "" {
 		return nil, false
 	}

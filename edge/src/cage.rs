@@ -1,13 +1,16 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, IoSlice, Write};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use boring::ssl::{
-    CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod, SslVerifyMode,
-    SslVersion,
+    CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod, SslOptions,
+    SslVerifyMode, SslVersion,
 };
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
@@ -28,6 +31,7 @@ use crate::proto::{SessionLeaseClaims, compute_websocket_accept};
 use crate::ssrf::{CompatSsrfGuard, SsrfError};
 
 pub const MAX_OAUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ORDERED_H1_HEAD_BYTES: usize = 64 * 1024;
 
 // Modern Chrome / Bun BoringSSL cipher list (TLS 1.3 + TLS 1.2 AEAD suites).
 const BORING_CIPHER_LIST: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
@@ -37,6 +41,97 @@ const BORING_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkc
 
 const ALPN_H2_HTTP1: &[u8] = b"\x02h2\x08http/1.1";
 const ALPN_HTTP1_ONLY: &[u8] = b"\x08http/1.1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TlsProfile {
+    /// Existing Chrome/Bun H2+H1 post-quantum profile for pooled inference cages.
+    DefaultH2Pq,
+    /// Isolated single-use HTTP/1.1 Claude OAuth profile: PQ curves, NO ALPN, NO_TICKET, cache 0.
+    ClaudeOAuthH1NoAlpn,
+    /// Classic fallback for Claude OAuth when PQ handshake fails before HTTP submission.
+    ClaudeOAuthH1NoAlpnClassic,
+    /// Isolated single-use HTTP/1.1 OpenAI OAuth profile: ALPN http/1.1 only, NO_TICKET, cache 0.
+    OpenAiOAuthH1,
+    /// Isolated single-use HTTP/1.1 Antigravity OAuth profile: NO ALPN, NO_TICKET, cache 0.
+    AntigravityOAuthH1,
+    /// Fallback classic curves H2+H1 profile.
+    ClassicH2,
+}
+
+impl TlsProfile {
+    /// Parses a wire `tls_profile` string.
+    pub fn from_wire_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude_oauth_h1_no_alpn" => Self::ClaudeOAuthH1NoAlpn,
+            "claude_oauth_h1_no_alpn_classic" => Self::ClaudeOAuthH1NoAlpnClassic,
+            "openai_oauth_h1" => Self::OpenAiOAuthH1,
+            "antigravity_oauth_h1" => Self::AntigravityOAuthH1,
+            "classic_h2" => Self::ClassicH2,
+            _ => Self::DefaultH2Pq,
+        }
+    }
+
+    /// Parses a wire `tls_profile` string for `do_oauth_http`, ALWAYS resolving to an isolated
+    /// non-pooled HTTP/1.1 profile (defaulting unknown/empty/H2 names to `OpenAiOAuthH1`).
+    pub fn for_oauth(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude_oauth_h1_no_alpn" => Self::ClaudeOAuthH1NoAlpn,
+            "claude_oauth_h1_no_alpn_classic" => Self::ClaudeOAuthH1NoAlpnClassic,
+            "openai_oauth_h1" => Self::OpenAiOAuthH1,
+            "antigravity_oauth_h1" => Self::AntigravityOAuthH1,
+            _ => Self::OpenAiOAuthH1,
+        }
+    }
+
+    pub fn alpn_protos(self) -> Option<&'static [u8]> {
+        match self {
+            Self::DefaultH2Pq | Self::ClassicH2 => Some(ALPN_H2_HTTP1),
+            Self::OpenAiOAuthH1 => Some(ALPN_HTTP1_ONLY),
+            Self::ClaudeOAuthH1NoAlpn
+            | Self::ClaudeOAuthH1NoAlpnClassic
+            | Self::AntigravityOAuthH1 => None,
+        }
+    }
+
+    pub fn uses_pq_curves(self) -> bool {
+        matches!(
+            self,
+            Self::DefaultH2Pq
+                | Self::ClaudeOAuthH1NoAlpn
+                | Self::OpenAiOAuthH1
+                | Self::AntigravityOAuthH1
+        )
+    }
+
+    pub fn is_isolated_oauth(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeOAuthH1NoAlpn
+                | Self::ClaudeOAuthH1NoAlpnClassic
+                | Self::OpenAiOAuthH1
+                | Self::AntigravityOAuthH1
+        )
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum OAuthHttpError {
+    /// Failure occurred strictly before any HTTP request submission started (safe to retry).
+    #[error("{0}")]
+    PreSend(String),
+    /// Failure occurred at or after HTTP request submission started (MUST NOT auto-retry!).
+    #[error("{0}")]
+    PostSend(String),
+}
+
+impl OAuthHttpError {
+    pub fn phase(&self) -> &'static str {
+        match self {
+            Self::PreSend(_) => "pre_send",
+            Self::PostSend(_) => "post_send",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OAuthHttpResult {
@@ -121,9 +216,12 @@ fn has_secret_headers(headers: &HeaderMap) -> bool {
     })
 }
 
-fn build_boring_connector(
-    alpn: &[u8],
+fn build_boring_connector_with_extra_roots(
+    alpn: Option<&[u8]>,
+    use_pq_curves: bool,
+    no_ticket: bool,
     session_cache_capacity: usize,
+    extra_roots_der: &[&[u8]],
 ) -> Result<Arc<BoringConnector<OwnedTarget>>, UpstreamError> {
     let mut builder = SslConnector::builder(SslMethod::tls())
         .map_err(|e| UpstreamError::Http(format!("boring ssl builder: {e}")))?;
@@ -138,17 +236,27 @@ fn build_boring_connector(
 
     // Authentic Chrome / Bun BoringSSL ClientHello fingerprint features:
     // GREASE, TLS extension permutation, Brotli cert compression, OCSP stapling, SCT,
-    // modern AEAD cipher list, PQ hybrid curves (fallback to classic), and ALPN.
+    // modern AEAD cipher list, PQ hybrid curves (or classic), and optional ALPN.
     builder.set_grease_enabled(true);
     builder.set_permute_extensions(true);
     builder.enable_ocsp_stapling();
     builder.enable_signed_cert_timestamps();
     let _ = builder.add_certificate_compression_algorithm(BrotliCertDecompressor);
 
+    if no_ticket {
+        builder.set_options(SslOptions::NO_TICKET);
+    }
+
     builder
         .set_cipher_list(BORING_CIPHER_LIST)
         .map_err(|e| UpstreamError::Http(format!("boring ciphers: {e}")))?;
-    if builder.set_curves_list(BORING_CURVES_PQ).is_err() {
+    if use_pq_curves {
+        if builder.set_curves_list(BORING_CURVES_PQ).is_err() {
+            builder
+                .set_curves_list(BORING_CURVES_CLASSIC)
+                .map_err(|e| UpstreamError::Http(format!("boring curves: {e}")))?;
+        }
+    } else {
         builder
             .set_curves_list(BORING_CURVES_CLASSIC)
             .map_err(|e| UpstreamError::Http(format!("boring curves: {e}")))?;
@@ -156,9 +264,11 @@ fn build_boring_connector(
     builder
         .set_sigalgs_list(BORING_SIGALGS)
         .map_err(|e| UpstreamError::Http(format!("boring sigalgs: {e}")))?;
-    builder
-        .set_alpn_protos(alpn)
-        .map_err(|e| UpstreamError::Http(format!("boring alpn: {e}")))?;
+    if let Some(alpn_bytes) = alpn {
+        builder
+            .set_alpn_protos(alpn_bytes)
+            .map_err(|e| UpstreamError::Http(format!("boring alpn: {e}")))?;
+    }
 
     // Load bundled Mozilla roots (webpki-root-certs) so verification never depends on host CA paths.
     let mut store = X509StoreBuilder::new()
@@ -168,11 +278,42 @@ fn build_boring_connector(
             let _ = store.add_cert(cert);
         }
     }
+    for der in extra_roots_der {
+        if let Ok(cert) = X509::from_der(der) {
+            let _ = store.add_cert(cert);
+        }
+    }
     builder.set_cert_store(store.build());
 
-    let connector = BoringConnector::with_session_cache_capacity(builder, session_cache_capacity)
+    let effective_cache = if no_ticket { 0 } else { session_cache_capacity };
+    let connector = BoringConnector::with_session_cache_capacity(builder, effective_cache)
         .map_err(|e| UpstreamError::Http(format!("boring connector: {e}")))?;
     Ok(Arc::new(connector))
+}
+
+pub(crate) fn build_boring_connector_for_profile(
+    profile: TlsProfile,
+    session_cache_capacity: usize,
+) -> Result<Arc<BoringConnector<OwnedTarget>>, UpstreamError> {
+    let cache = if profile.is_isolated_oauth() {
+        0
+    } else {
+        session_cache_capacity
+    };
+    build_boring_connector_with_extra_roots(
+        profile.alpn_protos(),
+        profile.uses_pq_curves(),
+        profile.is_isolated_oauth(),
+        cache,
+        &[],
+    )
+}
+
+fn build_boring_connector(
+    alpn: &[u8],
+    session_cache_capacity: usize,
+) -> Result<Arc<BoringConnector<OwnedTarget>>, UpstreamError> {
+    build_boring_connector_with_extra_roots(Some(alpn), true, false, session_cache_capacity, &[])
 }
 
 #[derive(Debug, Error)]
@@ -243,22 +384,10 @@ impl LandingCageExecutor {
         st.h2_senders.retain(|k, _| k.account_id != account_id);
     }
 
-    fn connectors_for(
-        &self,
-        account_id: i64,
-        cage_epoch: i64,
-    ) -> Result<Arc<CageTlsPair>, UpstreamError> {
-        // Never share TLS session tickets across unassociated / OAuth signup calls.
+    fn enforce_cage_epoch(&self, account_id: i64, cage_epoch: i64) -> Result<(), UpstreamError> {
         if account_id <= 0 || cage_epoch <= 0 {
-            return Ok(Arc::new(CageTlsPair {
-                http: build_boring_connector(ALPN_H2_HTTP1, 0)?,
-                ws: build_boring_connector(ALPN_HTTP1_ONLY, 0)?,
-            }));
+            return Ok(());
         }
-        let key = AccountCageKey {
-            account_id,
-            cage_epoch,
-        };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&prev) = st.account_epoch.get(&account_id) {
             if cage_epoch < prev {
@@ -275,6 +404,27 @@ impl LandingCageExecutor {
         if cage_epoch > *cur {
             *cur = cage_epoch;
         }
+        Ok(())
+    }
+
+    fn connectors_for(
+        &self,
+        account_id: i64,
+        cage_epoch: i64,
+    ) -> Result<Arc<CageTlsPair>, UpstreamError> {
+        // Never share TLS session tickets across unassociated / OAuth signup calls.
+        if account_id <= 0 || cage_epoch <= 0 {
+            return Ok(Arc::new(CageTlsPair {
+                http: build_boring_connector(ALPN_H2_HTTP1, 0)?,
+                ws: build_boring_connector(ALPN_HTTP1_ONLY, 0)?,
+            }));
+        }
+        self.enforce_cage_epoch(account_id, cage_epoch)?;
+        let key = AccountCageKey {
+            account_id,
+            cage_epoch,
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pair) = st.tls_connectors.get(&key) {
             return Ok(Arc::clone(pair));
         }
@@ -618,9 +768,48 @@ impl LandingCageExecutor {
         Err(UpstreamError::Http("too many upstream redirects".into()))
     }
 
-    /// Executes an SSRF-guarded OAuth/refresh/quota HTTP request over the account's exact
-    /// BoringSSL + HTTP/2 Cage session pool (or no-resumption pool when `account_id <= 0`),
-    /// preserving exact raw bytes and multi-valued response headers.
+    async fn dial_oauth_tls_with_roots(
+        &self,
+        host: &str,
+        port: u16,
+        profile: TlsProfile,
+        extra_roots_der: &[&[u8]],
+    ) -> Result<SslStream<FabricLeasedStream>, UpstreamError> {
+        let build_conn = |p: TlsProfile| -> Result<Arc<BoringConnector<OwnedTarget>>, UpstreamError> {
+            if extra_roots_der.is_empty() {
+                build_boring_connector_for_profile(p, 0)
+            } else {
+                build_boring_connector_with_extra_roots(
+                    p.alpn_protos(),
+                    p.uses_pq_curves(),
+                    true,
+                    0,
+                    extra_roots_der,
+                )
+            }
+        };
+        let connector = build_conn(profile)?;
+        match self.dial_validated_boring_tls(host, port, &connector).await {
+            Ok(tls) => Ok(tls),
+            Err(UpstreamError::Ssrf(se)) => Err(UpstreamError::Ssrf(se)),
+            Err(first_err) if profile == TlsProfile::ClaudeOAuthH1NoAlpn => {
+                let fallback = build_conn(TlsProfile::ClaudeOAuthH1NoAlpnClassic)?;
+                self.dial_validated_boring_tls(host, port, &fallback)
+                    .await
+                    .map_err(|fallback_err| {
+                        UpstreamError::Http(format!(
+                            "PQ TLS handshake failed ({first_err}); classic fallback failed ({fallback_err})"
+                        ))
+                    })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Executes an SSRF-guarded OAuth/refresh/quota HTTP request on a **fresh, isolated,
+    /// non-pooled HTTP/1.1 connection** (NEVER sharing `h2_senders`, NEVER retrying after
+    /// HTTP submission starts), returning strict `PreSend` vs `PostSend` error classification
+    /// and preserving exact raw response bytes and multi-valued headers.
     #[allow(clippy::too_many_arguments)]
     pub async fn do_oauth_http(
         &self,
@@ -632,54 +821,189 @@ impl LandingCageExecutor {
         cage_epoch: i64,
         locale: &str,
         follow_redirects: bool,
-    ) -> Result<OAuthHttpResult, UpstreamError> {
+        tls_profile: TlsProfile,
+        header_order: &[String],
+    ) -> Result<OAuthHttpResult, OAuthHttpError> {
+        self.do_oauth_http_inner(
+            method,
+            raw_url,
+            headers,
+            body,
+            account_id,
+            cage_epoch,
+            locale,
+            follow_redirects,
+            tls_profile,
+            header_order,
+            Duration::from_secs(30),
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn do_oauth_http_inner(
+        &self,
+        method: Method,
+        raw_url: &str,
+        headers: HeaderMap,
+        body: Bytes,
+        account_id: i64,
+        cage_epoch: i64,
+        locale: &str,
+        follow_redirects: bool,
+        tls_profile: TlsProfile,
+        header_order: &[String],
+        timeout: Duration,
+        extra_roots_der: &[&[u8]],
+    ) -> Result<OAuthHttpResult, OAuthHttpError> {
+        let effective_profile = if tls_profile.is_isolated_oauth() {
+            tls_profile
+        } else {
+            TlsProfile::OpenAiOAuthH1
+        };
+        let submitted = AtomicBool::new(false);
+
         let fut = async {
-            let resp = self
-                .do_http_inner(
-                    method,
-                    raw_url,
-                    headers,
-                    body,
-                    account_id,
-                    cage_epoch,
-                    locale,
-                    follow_redirects,
-                )
-                .await?;
-            let status = resp.status().as_u16();
-            let mut resp_headers: HashMap<String, Vec<String>> = HashMap::new();
-            for (k, v) in resp.headers() {
-                if let Ok(vs) = v.to_str() {
-                    resp_headers
-                        .entry(k.as_str().to_string())
-                        .or_default()
-                        .push(vs.to_string());
+            let map_err = |msg: String| {
+                if submitted.load(Ordering::SeqCst) {
+                    OAuthHttpError::PostSend(msg)
+                } else {
+                    OAuthHttpError::PreSend(msg)
                 }
-            }
-            let mut body_stream = resp.into_body();
-            let mut out = Vec::new();
-            while let Some(frame_res) = body_stream.frame().await {
-                let frame = frame_res
-                    .map_err(|e| UpstreamError::Http(format!("read OAuth response frame: {e}")))?;
-                if let Some(data) = frame.data_ref() {
-                    if out.len().saturating_add(data.len()) > MAX_OAUTH_RESPONSE_BYTES {
-                        return Err(UpstreamError::Http(format!(
-                            "upstream OAuth response body exceeds {} bytes",
-                            MAX_OAUTH_RESPONSE_BYTES
+            };
+
+            let mut cur_url = raw_url.to_string();
+            let mut cur_method = method;
+            let mut cur_body = body;
+            let carries_secrets = has_secret_headers(&headers);
+            let mut initial_origin: Option<(String, String, u16)> = None;
+            let max_hops = if follow_redirects { 5 } else { 0 };
+
+            for redirects in 0..=max_hops {
+                let (host, port, _is_test) = self
+                    .guard
+                    .validate_http_url(&cur_url)
+                    .map_err(|e| map_err(e.to_string()))?;
+                let parsed = Url::parse(&cur_url)
+                    .map_err(|e| map_err(format!("invalid url: {e}")))?;
+                let scheme_lc = parsed.scheme().to_ascii_lowercase();
+                let is_https = scheme_lc == "https";
+                let cur_origin = (scheme_lc, host.clone(), port);
+                if let Some(ref orig) = initial_origin {
+                    if carries_secrets && orig != &cur_origin {
+                        return Err(map_err(format!(
+                            "blocked cross-origin redirect for credential-bearing request: {}:{} -> {}:{}",
+                            orig.1, orig.2, cur_origin.1, cur_origin.2
                         )));
                     }
-                    out.extend_from_slice(data);
+                } else {
+                    initial_origin = Some(cur_origin);
+                }
+
+                // Enforce cage_epoch monotonicity in PreSend before any dial/submission!
+                self.enforce_cage_epoch(account_id, cage_epoch)
+                    .map_err(|e| map_err(e.to_string()))?;
+
+                let path_and_query = match parsed.query() {
+                    Some(q) => format!("{}?{q}", parsed.path()),
+                    None => parsed.path().to_string(),
+                };
+                let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                };
+                let h1_uri: Uri = path_and_query
+                    .parse()
+                    .map_err(|e| map_err(format!("invalid path `{path_and_query}`: {e}")))?;
+                let req_h1 = build_oauth_hyper_request(
+                    cur_method.clone(),
+                    h1_uri,
+                    &host_header,
+                    &headers,
+                    cur_body.clone(),
+                    account_id,
+                    locale,
+                    effective_profile,
+                    header_order,
+                )
+                .map_err(|e| map_err(e.to_string()))?;
+
+                let result = if is_https {
+                    let tls_stream = self
+                        .dial_oauth_tls_with_roots(&host, port, effective_profile, extra_roots_der)
+                        .await
+                        .map_err(|e| map_err(e.to_string()))?;
+                    send_oauth_http1_owned(tls_stream, req_h1, header_order, &submitted).await?
+                } else {
+                    let tcp = self
+                        .guard
+                        .dial_validated_tcp_tracked(&host, port)
+                        .await
+                        .map_err(|e| map_err(e.to_string()))?
+                        .into_leased_stream();
+                    send_oauth_http1_owned(tcp, req_h1, header_order, &submitted).await?
+                };
+
+                if follow_redirects && (300..400).contains(&result.status) {
+                    if let Some(loc_str) = result
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                        .and_then(|(_, vals)| vals.first())
+                    {
+                        if redirects == max_hops {
+                            return Err(OAuthHttpError::PostSend(
+                                "too many upstream redirects".into(),
+                            ));
+                        }
+                        let next_url = parsed
+                            .join(loc_str)
+                            .map_err(|e| OAuthHttpError::PostSend(format!("bad redirect url: {e}")))?;
+                        let (next_host, next_port, _) = self
+                            .guard
+                            .validate_http_url(next_url.as_str())
+                            .map_err(|e| OAuthHttpError::PostSend(e.to_string()))?;
+                        let next_origin =
+                            (next_url.scheme().to_ascii_lowercase(), next_host, next_port);
+                        if carries_secrets && initial_origin.as_ref() != Some(&next_origin) {
+                            return Err(OAuthHttpError::PostSend(format!(
+                                "blocked cross-origin redirect for credential-bearing request to {}:{}",
+                                next_origin.1, next_origin.2
+                            )));
+                        }
+                        cur_url = next_url.to_string();
+                        if matches!(result.status, 301 | 302 | 303)
+                            && cur_method != Method::GET
+                            && cur_method != Method::HEAD
+                        {
+                            cur_method = Method::GET;
+                            cur_body = Bytes::new();
+                        }
+                        continue;
+                    }
+                }
+                return Ok(result);
+            }
+            Err(map_err("too many upstream redirects".into()))
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                // Timeout has synchronously dropped `fut` and the owned Hyper H1 `conn` driver!
+                if submitted.load(Ordering::SeqCst) {
+                    Err(OAuthHttpError::PostSend(
+                        "upstream OAuth request timed out".into(),
+                    ))
+                } else {
+                    Err(OAuthHttpError::PreSend(
+                        "upstream OAuth dial/handshake timed out".into(),
+                    ))
                 }
             }
-            Ok(OAuthHttpResult {
-                status,
-                headers: resp_headers,
-                body: out,
-            })
-        };
-        tokio::time::timeout(Duration::from_secs(30), fut)
-            .await
-            .map_err(|_| UpstreamError::Http("upstream OAuth request timed out".into()))?
+        }
     }
 
     /// Dials an RFC 6455 WebSocket connection over an SSRF-guarded IPv4 TCP + BoringSSL stream
@@ -847,6 +1171,64 @@ fn build_hyper_request(
     locale: &str,
     is_h2: bool,
 ) -> Result<Request<Full<Bytes>>, UpstreamError> {
+    build_hyper_request_inner(
+        method,
+        uri,
+        host_header,
+        headers,
+        body,
+        account_id,
+        locale,
+        is_h2,
+        None,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_oauth_hyper_request(
+    method: Method,
+    uri: Uri,
+    host_header: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    account_id: i64,
+    locale: &str,
+    tls_profile: TlsProfile,
+    header_order: &[String],
+) -> Result<Request<Full<Bytes>>, UpstreamError> {
+    let effective_profile = if tls_profile.is_isolated_oauth() {
+        tls_profile
+    } else {
+        TlsProfile::OpenAiOAuthH1
+    };
+    build_hyper_request_inner(
+        method,
+        uri,
+        Some(host_header),
+        headers,
+        body,
+        account_id,
+        locale,
+        false,
+        Some(effective_profile),
+        header_order,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hyper_request_inner(
+    method: Method,
+    uri: Uri,
+    host_header: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+    account_id: i64,
+    locale: &str,
+    is_h2: bool,
+    oauth_profile: Option<TlsProfile>,
+    header_order: &[String],
+) -> Result<Request<Full<Bytes>>, UpstreamError> {
     let mut req_builder = Request::builder().method(method).uri(uri);
     if is_h2 {
         req_builder = req_builder.version(http::Version::HTTP_2);
@@ -855,15 +1237,39 @@ fn build_hyper_request(
     }
 
     let has_accept_lang = headers.contains_key(http::header::ACCEPT_LANGUAGE);
-    let enforce_accept_lang = !has_accept_lang && (account_id > 0 || !locale.is_empty()) && !locale.is_empty();
+    let trimmed_locale = locale.trim();
+    let enforce_accept_lang =
+        !has_accept_lang && (account_id > 0 || !trimmed_locale.is_empty()) && !trimmed_locale.is_empty();
     if enforce_accept_lang {
-        if let Ok(val) = HeaderValue::from_str(&accept_language_for_locale(locale)) {
+        let formatted = if trimmed_locale.contains(',')
+            || trimmed_locale.to_ascii_lowercase().contains(";q=")
+        {
+            trimmed_locale.to_string()
+        } else {
+            accept_language_for_locale(trimmed_locale)
+        };
+        if let Ok(val) = HeaderValue::from_str(&formatted) {
             req_builder = req_builder.header(http::header::ACCEPT_LANGUAGE, val);
         }
     }
+    let is_oauth_h1 = oauth_profile.is_some_and(TlsProfile::is_isolated_oauth);
+    let mut has_oauth_connection = false;
     for (k, v) in headers {
         let lk = k.as_str().to_ascii_lowercase();
+        if is_oauth_h1 && lk == "connection" {
+            // Preserve explicit standard HTTP/1.1 Connection values (`close` / `keep-alive`)
+            // on OAuth tasks so ordered H1 wire profiles match client framing cleanly.
+            if let Ok(vs) = v.to_str() {
+                let tv = vs.trim();
+                if tv.eq_ignore_ascii_case("close") || tv.eq_ignore_ascii_case("keep-alive") {
+                    req_builder = req_builder.header(k.clone(), v.clone());
+                    has_oauth_connection = true;
+                }
+            }
+            continue;
+        }
         // RFC 9113 §8.2.2 forbids connection-specific headers on HTTP/2; also strip hop-by-hop on H1.
+        // Note: `accept-encoding` is deliberately preserved when explicitly passed by the caller.
         if matches!(
             lk.as_str(),
             "host"
@@ -879,9 +1285,607 @@ fn build_hyper_request(
         }
         req_builder = req_builder.header(k.clone(), v.clone());
     }
+    // Central strips hop-by-hop `Connection` before enqueueing OAuth tasks; synthesize
+    // `Connection: close` for isolated Claude H1 OAuth profiles or when `header_order`
+    // explicitly schedules `Connection` so `OrderedH1RequestIo` emits it in its exact slot.
+    if is_oauth_h1
+        && !has_oauth_connection
+        && (matches!(
+            oauth_profile,
+            Some(TlsProfile::ClaudeOAuthH1NoAlpn | TlsProfile::ClaudeOAuthH1NoAlpnClassic)
+        ) || header_order
+            .iter()
+            .any(|h| h.trim().eq_ignore_ascii_case("connection")))
+    {
+        req_builder = req_builder.header(
+            http::header::CONNECTION,
+            HeaderValue::from_static("close"),
+        );
+    }
     req_builder
         .body(Full::new(body))
         .map_err(|e| UpstreamError::Http(format!("build upstream req: {e}")))
+}
+
+/// Bounded HTTP/1.1 request-head adapter (max 64 KiB head buffer, Rust analogue of Go
+/// `pkg/httpwire/ordered_conn.go`). Buffers ONLY up to `\r\n\r\n`, reorders outbound
+/// HTTP/1.1 headers to match `header_order` with exact configured wire casing, validates
+/// strict HTTP/1.1 framing, writes the reordered head once, and switches to zero-copy
+/// passthrough for body streaming.
+pub struct OrderedH1RequestIo<IO> {
+    inner: IO,
+    order_index: HashMap<String, usize>,
+    canonical_wire: HashMap<String, String>,
+    max_head_bytes: usize,
+    state: OrderedH1WriteState,
+}
+
+enum OrderedH1WriteState {
+    BufferingHead { buf: Vec<u8> },
+    FlushingHead { out: Vec<u8>, written: usize },
+    Passthrough,
+}
+
+impl<IO> OrderedH1RequestIo<IO> {
+    pub fn new(inner: IO, header_order: &[String]) -> Self {
+        let mut order_index = HashMap::with_capacity(header_order.len());
+        let mut canonical_wire = HashMap::with_capacity(header_order.len());
+        let mut next_slot = 0usize;
+        for raw in header_order {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if order_index.contains_key(&lower) {
+                continue;
+            }
+            order_index.insert(lower.clone(), next_slot);
+            canonical_wire.insert(lower, trimmed.to_string());
+            next_slot += 1;
+        }
+        Self {
+            inner,
+            order_index,
+            canonical_wire,
+            max_head_bytes: MAX_ORDERED_H1_HEAD_BYTES,
+            state: OrderedH1WriteState::BufferingHead {
+                buf: Vec::with_capacity(1024),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn with_max_head_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_head_bytes = max_bytes;
+        self
+    }
+
+    fn rewrite_head(&self, raw_head: &[u8]) -> io::Result<Vec<u8>> {
+        let head_body = raw_head.strip_suffix(b"\r\n\r\n").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: malformed request head terminator",
+            )
+        })?;
+        let head_str = std::str::from_utf8(head_body).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: non-utf8 request head",
+            )
+        })?;
+        let mut lines = head_str.split("\r\n");
+        let req_line = lines.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: missing request line",
+            )
+        })?;
+        if req_line.is_empty() || req_line.contains('\r') || req_line.contains('\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: malformed request line",
+            ));
+        }
+        let mut req_parts = req_line.split(' ');
+        let m = req_parts.next().unwrap_or("");
+        let target = req_parts.next().unwrap_or("");
+        let proto = req_parts.next().unwrap_or("");
+        if m.is_empty()
+            || target.is_empty()
+            || !proto.starts_with("HTTP/1.")
+            || req_parts.next().is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: invalid HTTP/1.x request line",
+            ));
+        }
+
+        struct RawHdr {
+            wire_name: String,
+            lower: String,
+            value: String,
+        }
+
+        let mut parsed_hdrs = Vec::new();
+        let mut cl_count = 0usize;
+        let mut has_te = false;
+        let mut te_chunked_count = 0usize;
+        let mut te_final_chunked = false;
+
+        for line in lines {
+            if line.is_empty() || line.contains('\r') || line.contains('\n') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ordered h1: malformed header line",
+                ));
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ordered h1: obs-fold header rejected",
+                ));
+            }
+            let Some((raw_name, raw_val)) = line.split_once(':') else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ordered h1: header missing colon",
+                ));
+            };
+            if !is_valid_h1_header_name(raw_name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ordered h1: invalid header name",
+                ));
+            }
+            let value = raw_val.trim().to_string();
+            let lower = raw_name.to_ascii_lowercase();
+            match lower.as_str() {
+                "content-length" => {
+                    cl_count += 1;
+                    if cl_count > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ordered h1: duplicate Content-Length",
+                        ));
+                    }
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ordered h1: invalid Content-Length value",
+                        ));
+                    }
+                    if value.parse::<u64>().is_err() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ordered h1: Content-Length overflow",
+                        ));
+                    }
+                }
+                "transfer-encoding" => {
+                    has_te = true;
+                    let tokens: Vec<&str> = value.split(',').collect();
+                    if tokens.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ordered h1: empty Transfer-Encoding",
+                        ));
+                    }
+                    for (idx, raw_tok) in tokens.iter().enumerate() {
+                        let tok = raw_tok.trim().to_ascii_lowercase();
+                        if tok.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "ordered h1: empty Transfer-Encoding token",
+                            ));
+                        }
+                        if tok == "chunked" {
+                            te_chunked_count += 1;
+                            if te_chunked_count > 1 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "ordered h1: duplicate chunked Transfer-Encoding",
+                                ));
+                            }
+                            te_final_chunked = idx == tokens.len() - 1;
+                        } else {
+                            te_final_chunked = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let wire_name = self
+                .canonical_wire
+                .get(&lower)
+                .cloned()
+                .unwrap_or_else(|| raw_name.to_string());
+            parsed_hdrs.push(RawHdr {
+                wire_name,
+                lower,
+                value,
+            });
+        }
+
+        if has_te && cl_count > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: ambiguous Transfer-Encoding + Content-Length",
+            ));
+        }
+        if has_te && !te_final_chunked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ordered h1: Transfer-Encoding must terminate with chunked",
+            ));
+        }
+
+        let ordered = if self.order_index.is_empty() || parsed_hdrs.len() <= 1 {
+            parsed_hdrs
+        } else {
+            let mut buckets: Vec<Vec<RawHdr>> =
+                (0..self.order_index.len()).map(|_| Vec::new()).collect();
+            let mut extras = Vec::new();
+            for h in parsed_hdrs {
+                if let Some(&slot) = self.order_index.get(&h.lower) {
+                    buckets[slot].push(h);
+                } else {
+                    extras.push(h);
+                }
+            }
+            let mut merged = Vec::with_capacity(buckets.len() + extras.len());
+            for mut b in buckets {
+                merged.append(&mut b);
+            }
+            merged.append(&mut extras);
+            merged
+        };
+
+        let mut out = Vec::with_capacity(raw_head.len() + 32);
+        out.extend_from_slice(req_line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        for h in ordered {
+            out.extend_from_slice(h.wire_name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(h.value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        Ok(out)
+    }
+
+    fn poll_drain_flushing(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        IO: AsyncWrite + Unpin,
+    {
+        loop {
+            match &mut self.state {
+                OrderedH1WriteState::FlushingHead { out, written } => {
+                    while *written < out.len() {
+                        match Pin::new(&mut self.inner).poll_write(cx, &out[*written..]) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Ok(0)) => {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "ordered h1: write zero flushing request head",
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => *written += n,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        }
+                    }
+                    self.state = OrderedH1WriteState::Passthrough;
+                    return Poll::Ready(Ok(()));
+                }
+                OrderedH1WriteState::Passthrough | OrderedH1WriteState::BufferingHead { .. } => {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+}
+
+fn is_valid_h1_header_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    for b in name.bytes() {
+        if b <= 0x20 || b >= 0x7f {
+            return false;
+        }
+        if matches!(
+            b,
+            b'(' | b')'
+                | b'<'
+                | b'>'
+                | b'@'
+                | b','
+                | b';'
+                | b':'
+                | b'\\'
+                | b'"'
+                | b'/'
+                | b'['
+                | b']'
+                | b'?'
+                | b'='
+                | b'{'
+                | b'}'
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for OrderedH1RequestIo<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for OrderedH1RequestIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.as_mut().get_mut();
+
+        match this.state {
+            OrderedH1WriteState::Passthrough => {
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            OrderedH1WriteState::FlushingHead { .. } => {
+                match this.poll_drain_flushing(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        return Pin::new(&mut this.inner).poll_write(cx, buf);
+                    }
+                }
+            }
+            OrderedH1WriteState::BufferingHead { .. } => {}
+        }
+
+        // State is BufferingHead.
+        let (consumed, maybe_raw_head) = match &mut this.state {
+            OrderedH1WriteState::BufferingHead { buf: head_buf } => {
+                let prev_len = head_buf.len();
+                let max_add = (this.max_head_bytes + 4).saturating_sub(prev_len);
+                if max_add == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ordered h1: request head exceeds maximum size",
+                    )));
+                }
+                let take_len = buf.len().min(max_add);
+                head_buf.extend_from_slice(&buf[..take_len]);
+                let search_start = prev_len.saturating_sub(3);
+                if let Some(rel_idx) = head_buf[search_start..]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                {
+                    let head_end = search_start + rel_idx + 4;
+                    let consumed_from_buf = head_end - prev_len;
+                    head_buf.truncate(head_end);
+                    let raw = std::mem::take(head_buf);
+                    (consumed_from_buf, Some(raw))
+                } else if head_buf.len() > this.max_head_bytes {
+                    head_buf.clear();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ordered h1: request head exceeds maximum size",
+                    )));
+                } else {
+                    (take_len, None)
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        if let Some(raw_head) = maybe_raw_head {
+            let reordered = match this.rewrite_head(&raw_head) {
+                Ok(r) => r,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            this.state = OrderedH1WriteState::FlushingHead {
+                out: reordered,
+                written: 0,
+            };
+            // Best-effort flush immediately; if inner returns Poll::Pending, we have ALREADY
+            // consumed `consumed` bytes of `buf` into FlushingHead so we return Ready(Ok(consumed))
+            // and finish flushing on the next poll_write/poll_flush/poll_shutdown.
+            match this.poll_drain_flushing(cx) {
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) | Poll::Pending => {}
+            }
+        }
+
+        Poll::Ready(Ok(consumed))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match this.poll_drain_flushing(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match this.poll_drain_flushing(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        matches!(self.state, OrderedH1WriteState::Passthrough) && self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if matches!(self.state, OrderedH1WriteState::Passthrough) {
+            return Pin::new(&mut self.as_mut().get_mut().inner).poll_write_vectored(cx, bufs);
+        }
+        let Some(first) = bufs.iter().find(|s| !s.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        self.poll_write(cx, first)
+    }
+}
+
+async fn send_oauth_http1_owned<IO>(
+    io: IO,
+    req: Request<Full<Bytes>>,
+    header_order: &[String],
+    submitted: &AtomicBool,
+) -> Result<OAuthHttpResult, OAuthHttpError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if header_order.is_empty() {
+        drive_oauth_http1_connection(io, req, submitted).await
+    } else {
+        let ordered_io = OrderedH1RequestIo::new(io, header_order);
+        drive_oauth_http1_connection(ordered_io, req, submitted).await
+    }
+}
+
+async fn drive_oauth_http1_connection<IO>(
+    io: IO,
+    req: Request<Full<Bytes>>,
+    submitted: &AtomicBool,
+) -> Result<OAuthHttpResult, OAuthHttpError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // PreSend phase: Hyper HTTP/1.1 client state setup (zero HTTP request bytes written yet).
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| {
+            if submitted.load(Ordering::SeqCst) {
+                OAuthHttpError::PostSend(format!("http1 oauth handshake: {e}"))
+            } else {
+                OAuthHttpError::PreSend(format!("http1 oauth handshake: {e}"))
+            }
+        })?;
+
+    // === POINT OF NO RETURN: flip to PostSend BEFORE sender.send_request begins writing! ===
+    submitted.store(true, Ordering::SeqCst);
+
+    // Own `conn` inline (NEVER detach with tokio::spawn!) so timeout or error drops it synchronously.
+    let mut conn = Box::pin(conn);
+    let mut conn_done = false;
+    let mut conn_err: Option<hyper::Error> = None;
+
+    let resp = {
+        let send_fut = sender.send_request(req);
+        tokio::pin!(send_fut);
+        let resp = loop {
+            if conn_done {
+                break send_fut.await.map_err(|e| match conn_err.take() {
+                    Some(ce) => {
+                        OAuthHttpError::PostSend(format!("http1 oauth request: {e} ({ce})"))
+                    }
+                    None => OAuthHttpError::PostSend(format!("http1 oauth request: {e}")),
+                })?;
+            }
+            tokio::select! {
+                res = &mut send_fut => {
+                    break res.map_err(|e| OAuthHttpError::PostSend(format!("http1 oauth request: {e}")))?;
+                }
+                conn_res = &mut conn => {
+                    conn_done = true;
+                    if let Err(e) = conn_res {
+                        // Do not abort before checking `send_fut`: if the peer sent a complete
+                        // `Connection: close` response and closed TCP before TLS `close_notify`,
+                        // Hyper's `poll_shutdown` returns a shutdown error AFTER delivering the
+                        // complete response to `send_fut` + `body_stream`.
+                        conn_err = Some(e);
+                    }
+                }
+            }
+        };
+        // Drop sender immediately so `conn` terminates cleanly once this single response finishes.
+        drop(sender);
+        resp
+    };
+
+    let status = resp.status().as_u16();
+    let mut resp_headers: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(vs) = v.to_str() {
+            resp_headers
+                .entry(k.as_str().to_string())
+                .or_default()
+                .push(vs.to_string());
+        }
+    }
+
+    let mut body_stream = resp.into_body();
+    let mut out = Vec::new();
+    loop {
+        let frame_opt = if conn_done {
+            body_stream.frame().await
+        } else {
+            tokio::select! {
+                frame = body_stream.frame() => frame,
+                conn_res = &mut conn => {
+                    conn_done = true;
+                    if let Err(e) = conn_res {
+                        conn_err = Some(e);
+                    }
+                    continue;
+                }
+            }
+        };
+        match frame_opt {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    if out.len().saturating_add(data.len()) > MAX_OAUTH_RESPONSE_BYTES {
+                        return Err(OAuthHttpError::PostSend(format!(
+                            "upstream OAuth response body exceeds {} bytes",
+                            MAX_OAUTH_RESPONSE_BYTES
+                        )));
+                    }
+                    out.extend_from_slice(data);
+                }
+            }
+            Some(Err(e)) => {
+                return Err(match conn_err.take() {
+                    Some(ce) => {
+                        OAuthHttpError::PostSend(format!("read OAuth response frame: {e} ({ce})"))
+                    }
+                    None => OAuthHttpError::PostSend(format!("read OAuth response frame: {e}")),
+                });
+            }
+            None => break,
+        }
+    }
+
+    Ok(OAuthHttpResult {
+        status,
+        headers: resp_headers,
+        body: out,
+    })
 }
 
 async fn handshake_http2_over_io<IO>(
@@ -930,7 +1934,15 @@ where
 }
 
 pub fn accept_language_for_locale(locale: &str) -> String {
-    let mut l = locale.trim().to_string();
+    let trimmed = locale.trim();
+    if trimmed.is_empty() {
+        return "en-US,en;q=0.9".to_string();
+    }
+    // Preserve already-formatted HTTP Accept-Language values verbatim (e.g. "en-US,en;q=0.9").
+    if trimmed.contains(',') || trimmed.to_ascii_lowercase().contains(";q=") {
+        return trimmed.to_string();
+    }
+    let mut l = trimmed.to_string();
     if let Some(idx) = l.find(['.', '@']) {
         l.truncate(idx);
     }
@@ -990,7 +2002,7 @@ pub fn apply_credential_headers(dst: &mut HeaderMap, headers: &HashMap<String, S
 }
 
 pub fn rewrite_url_for_credential_base(raw_up_url: &str, raw_base_url: &str) -> String {
-    rewrite_url_for_credential_base_strict(raw_up_url, raw_base_url)
+    rewrite_url_for_credential_base_with_mode(raw_up_url, raw_base_url, "")
         .unwrap_or_else(|_| raw_up_url.to_string())
 }
 
@@ -1001,6 +2013,18 @@ pub fn rewrite_url_for_credential_base_strict(
     raw_up_url: &str,
     raw_base_url: &str,
 ) -> Result<String, UpstreamError> {
+    rewrite_url_for_credential_base_with_mode(raw_up_url, raw_base_url, "")
+}
+
+/// Fail-closed URL rewrite against Central's authoritative credential base_url with
+/// `auth_mode` awareness (SIWC guard: when `auth_mode == "siwc"`, `/v1/responses` is
+/// NEVER rewritten to Codex `/backend-api/codex/responses`).
+pub fn rewrite_url_for_credential_base_with_mode(
+    raw_up_url: &str,
+    raw_base_url: &str,
+    auth_mode: &str,
+) -> Result<String, UpstreamError> {
+    let is_siwc = auth_mode.trim().eq_ignore_ascii_case("siwc");
     let raw_base = raw_base_url.trim();
     if raw_base.is_empty() {
         return Ok(raw_up_url.to_string());
@@ -1035,10 +2059,31 @@ pub fn rewrite_url_for_credential_base_strict(
     } else {
         orig.path()
     };
+
+    // SIWC guard: Sign in with ChatGPT accounts target OpenAI API (`/v1/responses`), NEVER
+    // Codex `/backend-api/codex/responses`. If a stale Codex base_url is passed under SIWC,
+    // fail safely onto authoritative `api.openai.com` preserving `/v1/responses` (never leaking
+    // tokens to an untrusted caller host).
+    if is_siwc && base_path.starts_with("/backend-api/codex") {
+        let siwc_scheme = match orig.scheme().to_ascii_lowercase().as_str() {
+            "wss" | "ws" => "wss",
+            _ => "https",
+        };
+        let siwc_path = if orig_path == "/responses" {
+            "/v1/responses"
+        } else {
+            orig_path
+        };
+        return Ok(match orig.query() {
+            Some(q) => format!("{siwc_scheme}://api.openai.com{siwc_path}?{q}"),
+            None => format!("{siwc_scheme}://api.openai.com{siwc_path}"),
+        });
+    }
+
     let final_path = if !base_path.is_empty() {
         if orig_path == base_path || orig_path.starts_with(&format!("{base_path}/")) {
             orig_path.to_string()
-        } else if base_path.starts_with("/backend-api/codex") {
+        } else if !is_siwc && base_path.starts_with("/backend-api/codex") {
             let trimmed = orig_path.strip_prefix("/v1").unwrap_or(orig_path);
             let trimmed = if trimmed.is_empty() || !trimmed.starts_with('/') {
                 format!("/{}", trimmed.trim_start_matches('/'))
@@ -1106,5 +2151,918 @@ mod tests {
         assert!(exec.connectors_for(23, 4).is_ok());
         // No-resumption connector builds cleanly for unassociated OAuth signup.
         assert!(exec.connectors_for(0, 0).is_ok());
+    }
+
+    #[test]
+    fn accept_language_non_mangling_and_accept_encoding_preserved() {
+        assert_eq!(
+            accept_language_for_locale("en-US,en;q=0.9"),
+            "en-US,en;q=0.9"
+        );
+        assert_eq!(
+            accept_language_for_locale("zh-CN,zh;q=0.9,en;q=0.8"),
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        );
+        assert_eq!(accept_language_for_locale("ja;q=0.9"), "ja;q=0.9");
+        assert_eq!(accept_language_for_locale("en_SG.UTF-8"), "en-SG,en;q=0.9");
+        assert_eq!(
+            accept_language_for_locale("ja_JP.UTF-8"),
+            "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
+        );
+        assert_eq!(accept_language_for_locale("C"), "en-US,en;q=0.9");
+        assert_eq!(accept_language_for_locale(""), "en-US,en;q=0.9");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        hdrs.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("close"),
+        );
+        let req = build_oauth_hyper_request(
+            Method::POST,
+            "/v1/oauth/token".parse().unwrap(),
+            "platform.claude.com",
+            &hdrs,
+            Bytes::from_static(b"{}"),
+            26,
+            "en-US,en;q=0.9",
+            TlsProfile::ClaudeOAuthH1NoAlpn,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            req.headers().get(http::header::ACCEPT_LANGUAGE).unwrap(),
+            "en-US,en;q=0.9"
+        );
+        assert_eq!(
+            req.headers().get(http::header::ACCEPT_ENCODING).unwrap(),
+            "gzip, deflate, br"
+        );
+        assert_eq!(
+            req.headers().get(http::header::CONNECTION).unwrap(),
+            "close"
+        );
+    }
+
+    #[test]
+    fn siwc_url_guard_never_rewrites_v1_responses_to_codex() {
+        // Codex (non-SIWC) continues rewriting /v1/responses -> /backend-api/codex/responses.
+        assert_eq!(
+            rewrite_url_for_credential_base_with_mode(
+                "https://api.openai.com/v1/responses",
+                "https://chatgpt.com/backend-api/codex",
+                "",
+            )
+            .unwrap(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+
+        // SIWC keeps /v1/responses on api.openai.com for api.openai.com base_url (with or without /v1).
+        assert_eq!(
+            rewrite_url_for_credential_base_with_mode(
+                "https://api.openai.com/v1/responses",
+                "https://api.openai.com",
+                "siwc",
+            )
+            .unwrap(),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            rewrite_url_for_credential_base_with_mode(
+                "https://api.openai.com/v1/responses?foo=1",
+                "https://api.openai.com/v1",
+                "SIWC",
+            )
+            .unwrap(),
+            "https://api.openai.com/v1/responses?foo=1"
+        );
+
+        // SIWC guard: even if a stale Codex base_url is supplied, NEVER rewrite to /backend-api/codex!
+        assert_eq!(
+            rewrite_url_for_credential_base_with_mode(
+                "https://api.openai.com/v1/responses",
+                "https://chatgpt.com/backend-api/codex",
+                "siwc",
+            )
+            .unwrap(),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            rewrite_url_for_credential_base_with_mode(
+                "wss://api.openai.com/v1/responses",
+                "https://chatgpt.com/backend-api/codex",
+                "siwc",
+            )
+            .unwrap(),
+            "wss://api.openai.com/v1/responses"
+        );
+        // S-5 defense: untrusted caller host with stale Codex base_url still routes strictly to api.openai.com.
+        assert_eq!(
+            rewrite_url_for_credential_base_with_mode(
+                "https://evil.example/v1/responses",
+                "https://chatgpt.com/backend-api/codex",
+                "siwc",
+            )
+            .unwrap(),
+            "https://api.openai.com/v1/responses"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_h1_request_io_emits_exact_wire_bytes_including_fragmented_writes() {
+        use tokio::io::AsyncReadExt;
+
+        let order: Vec<String> = vec![
+            "Host",
+            "Accept",
+            "Content-Type",
+            "User-Agent",
+            "Accept-Language",
+            "Content-Length",
+            "Accept-Encoding",
+            "Connection",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let raw_in = concat!(
+            "POST /v1/oauth/token HTTP/1.1\r\n",
+            "x-extra-tail: keep-me\r\n",
+            "connection: close\r\n",
+            "accept-encoding: gzip, deflate, br\r\n",
+            "content-length: 13\r\n",
+            "user-agent: axios/1.15.2\r\n",
+            "content-type: application/json\r\n",
+            "accept-language: en-US,en;q=0.9\r\n",
+            "accept: application/json\r\n",
+            "host: platform.claude.com\r\n",
+            "\r\n",
+            "{\"ok\":\"body\"}"
+        );
+        let expected_out = concat!(
+            "POST /v1/oauth/token HTTP/1.1\r\n",
+            "Host: platform.claude.com\r\n",
+            "Accept: application/json\r\n",
+            "Content-Type: application/json\r\n",
+            "User-Agent: axios/1.15.2\r\n",
+            "Accept-Language: en-US,en;q=0.9\r\n",
+            "Content-Length: 13\r\n",
+            "Accept-Encoding: gzip, deflate, br\r\n",
+            "Connection: close\r\n",
+            "x-extra-tail: keep-me\r\n",
+            "\r\n",
+            "{\"ok\":\"body\"}"
+        );
+
+        // 1) 1-byte fragmented writes across every byte (including \r\n\r\n boundary and body)
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut ordered = OrderedH1RequestIo::new(client, &order);
+        for b in raw_in.as_bytes() {
+            ordered.write_all(&[*b]).await.unwrap();
+        }
+        ordered.flush().await.unwrap();
+        ordered.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(String::from_utf8(got).unwrap(), expected_out);
+
+        // 2) Single combined head+body write
+        let (client2, mut server2) = tokio::io::duplex(4096);
+        let mut ordered2 = OrderedH1RequestIo::new(client2, &order);
+        ordered2.write_all(raw_in.as_bytes()).await.unwrap();
+        ordered2.flush().await.unwrap();
+        ordered2.shutdown().await.unwrap();
+        let mut got2 = Vec::new();
+        server2.read_to_end(&mut got2).await.unwrap();
+        assert_eq!(String::from_utf8(got2).unwrap(), expected_out);
+
+        // 3) Split right inside \r\n\r + \nBODY
+        let split_at = raw_in.find("\r\n\r\n").unwrap() + 3;
+        let (client3, mut server3) = tokio::io::duplex(4096);
+        let mut ordered3 = OrderedH1RequestIo::new(client3, &order);
+        ordered3.write_all(&raw_in.as_bytes()[..split_at]).await.unwrap();
+        ordered3.write_all(&raw_in.as_bytes()[split_at..]).await.unwrap();
+        ordered3.flush().await.unwrap();
+        ordered3.shutdown().await.unwrap();
+        let mut got3 = Vec::new();
+        server3.read_to_end(&mut got3).await.unwrap();
+        assert_eq!(String::from_utf8(got3).unwrap(), expected_out);
+
+        // 4) Framing rejections: TE+CL smuggling, duplicate CL, obs-fold, oversized head
+        for bad_head in [
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: a\r\n folded: bad\r\n\r\n",
+        ] {
+            let (c, _s) = tokio::io::duplex(1024);
+            let mut o = OrderedH1RequestIo::new(c, &order);
+            assert!(
+                o.write_all(bad_head.as_bytes()).await.is_err(),
+                "must reject malformed/ambiguous head: {bad_head:?}"
+            );
+        }
+
+        let (c_big, _s_big) = tokio::io::duplex(1024);
+        let mut o_big = OrderedH1RequestIo::new(c_big, &order).with_max_head_bytes(32);
+        assert!(
+            o_big
+                .write_all(b"GET /very-long-path-exceeding-32-bytes HTTP/1.1\r\nHost: a\r\n\r\n")
+                .await
+                .is_err()
+        );
+    }
+
+    /// Parses TLS ClientHello extensions from a raw TLS record (RFC 5246 / RFC 8446).
+    /// Returns `(alpn_protocols, has_session_ticket_ext, supported_groups)`.
+    fn parse_tls_client_hello_extensions(record: &[u8]) -> (Option<Vec<String>>, bool, Vec<u16>) {
+        assert!(record.len() >= 9 && record[0] == 0x16, "expected TLS handshake record");
+        let hs = &record[5..];
+        assert_eq!(hs[0], 0x01, "expected ClientHello");
+        let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+        let body = &hs[4..4 + hs_len];
+        let mut p = 2 + 32; // version + random
+        let sid_len = body[p] as usize;
+        p += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([body[p], body[p + 1]]) as usize;
+        p += 2 + cs_len;
+        let comp_len = body[p] as usize;
+        p += 1 + comp_len;
+        let ext_total = u16::from_be_bytes([body[p], body[p + 1]]) as usize;
+        p += 2;
+        let ext_end = p + ext_total;
+
+        let mut alpn = None;
+        let mut has_ticket = false;
+        let mut groups = Vec::new();
+        while p + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([body[p], body[p + 1]]);
+            let ext_len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+            p += 4;
+            let data = &body[p..p + ext_len];
+            p += ext_len;
+            match ext_type {
+                0x0010 => {
+                    // ALPN extension
+                    let mut list = Vec::new();
+                    let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                    let mut q = 2;
+                    while q < 2 + list_len {
+                        let plen = data[q] as usize;
+                        q += 1;
+                        list.push(String::from_utf8_lossy(&data[q..q + plen]).into_owned());
+                        q += plen;
+                    }
+                    alpn = Some(list);
+                }
+                0x0023 => has_ticket = true,
+                0x000a => {
+                    let glist_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                    let mut q = 2;
+                    while q + 2 <= 2 + glist_len {
+                        groups.push(u16::from_be_bytes([data[q], data[q + 1]]));
+                        q += 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (alpn, has_ticket, groups)
+    }
+
+    async fn capture_client_hello_for_profile(
+        profile: TlsProfile,
+    ) -> (Option<Vec<String>>, bool, Vec<u16>) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            buf.truncate(n);
+            buf
+        });
+        let connector = build_boring_connector_for_profile(profile, 0).unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let target = OwnedTarget {
+            host: "platform.claude.com".into(),
+            port: 443,
+        };
+        let _ = connector.connect(&target, tcp).await;
+        let raw = srv.await.unwrap();
+        parse_tls_client_hello_extensions(&raw)
+    }
+
+    #[tokio::test]
+    async fn tls_profile_client_hello_no_alpn_no_ticket_and_pq_vs_classic() {
+        const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+        const GROUP_X25519: u16 = 0x001d;
+
+        let (alpn_claude, ticket_claude, groups_claude) =
+            capture_client_hello_for_profile(TlsProfile::ClaudeOAuthH1NoAlpn).await;
+        assert!(alpn_claude.is_none(), "ClaudeOAuthH1NoAlpn MUST omit ALPN");
+        assert!(!ticket_claude, "ClaudeOAuthH1NoAlpn MUST disable session_ticket");
+        assert!(groups_claude.contains(&GROUP_X25519));
+        assert!(
+            groups_claude.contains(&GROUP_X25519_MLKEM768),
+            "ClaudeOAuthH1NoAlpn should offer PQ X25519MLKEM768 group: {groups_claude:x?}"
+        );
+
+        let (alpn_classic, ticket_classic, groups_classic) =
+            capture_client_hello_for_profile(TlsProfile::ClaudeOAuthH1NoAlpnClassic).await;
+        assert!(alpn_classic.is_none(), "ClaudeOAuthH1NoAlpnClassic MUST omit ALPN");
+        assert!(!ticket_classic, "ClaudeOAuthH1NoAlpnClassic MUST disable session_ticket");
+        assert!(groups_classic.contains(&GROUP_X25519));
+        assert!(
+            !groups_classic.contains(&GROUP_X25519_MLKEM768),
+            "ClaudeOAuthH1NoAlpnClassic MUST NOT offer PQ group"
+        );
+
+        let (alpn_oai, ticket_oai, _) =
+            capture_client_hello_for_profile(TlsProfile::OpenAiOAuthH1).await;
+        assert_eq!(
+            alpn_oai,
+            Some(vec!["http/1.1".to_string()]),
+            "OpenAiOAuthH1 MUST offer http/1.1 ALPN only"
+        );
+        assert!(!ticket_oai, "OpenAiOAuthH1 MUST disable session_ticket");
+
+        let (alpn_agy, ticket_agy, _) =
+            capture_client_hello_for_profile(TlsProfile::AntigravityOAuthH1).await;
+        assert!(alpn_agy.is_none(), "AntigravityOAuthH1 MUST omit ALPN");
+        assert!(!ticket_agy, "AntigravityOAuthH1 MUST disable session_ticket");
+
+        let (alpn_h2, _, _) =
+            capture_client_hello_for_profile(TlsProfile::DefaultH2Pq).await;
+        assert_eq!(
+            alpn_h2,
+            Some(vec!["h2".to_string(), "http/1.1".to_string()])
+        );
+    }
+
+    fn generate_self_signed_loopback_cert() -> (boring::pkey::PKey<boring::pkey::Private>, X509, Vec<u8>) {
+        use boring::asn1::Asn1Time;
+        use boring::bn::BigNum;
+        use boring::ec::{EcGroup, EcKey};
+        use boring::hash::MessageDigest;
+        use boring::nid::Nid;
+        use boring::pkey::PKey;
+        use boring::x509::X509NameBuilder;
+        use boring::x509::extension::{BasicConstraints, SubjectAlternativeName};
+
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = EcKey::generate(&group).unwrap();
+        let pkey = PKey::from_ec_key(ec).unwrap();
+
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "127.0.0.1").unwrap();
+        let name = name.build();
+
+        let mut b = X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        b.set_serial_number(&serial).unwrap();
+        b.set_subject_name(&name).unwrap();
+        b.set_issuer_name(&name).unwrap();
+        b.set_pubkey(&pkey).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        b.append_extension(&BasicConstraints::new().ca().build().unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .ip("127.0.0.1")
+            .dns("localhost")
+            .build(&b.x509v3_context(None, None))
+            .unwrap();
+        b.append_extension(&san).unwrap();
+        b.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = b.build();
+        let der = cert.to_der().unwrap();
+        (pkey, cert, der)
+    }
+
+    #[tokio::test]
+    async fn claude_oauth_h1_no_alpn_falls_back_from_pq_to_classic_before_http_send() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let (pkey, cert, cert_der) = generate_self_signed_loopback_cert();
+        let mut acc_b = boring::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acc_b.set_private_key(&pkey).unwrap();
+        acc_b.set_certificate(&cert).unwrap();
+        acc_b.set_curves_list(BORING_CURVES_CLASSIC).unwrap();
+        let acceptor = Arc::new(acc_b.build());
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let http_count = Arc::new(AtomicUsize::new(0));
+        let captured_wire = Arc::new(Mutex::new(String::new()));
+
+        let cc = Arc::clone(&conn_count);
+        let hc = Arc::clone(&http_count);
+        let cw = Arc::clone(&captured_wire);
+        let acc = Arc::clone(&acceptor);
+        let srv = tokio::spawn(async move {
+            // Connection 1: PQ ClientHello arrives -> reject with TLS handshake_failure alert!
+            let (mut s1, _) = ln.accept().await.unwrap();
+            cc.fetch_add(1, Ordering::SeqCst);
+            let mut ch1 = vec![0u8; 4096];
+            let n1 = s1.read(&mut ch1).await.unwrap();
+            let (alpn1, ticket1, groups1) = parse_tls_client_hello_extensions(&ch1[..n1]);
+            assert!(alpn1.is_none());
+            assert!(!ticket1);
+            assert!(groups1.contains(&0x11ec), "first attempt must offer PQ group");
+            // TLS fatal handshake_failure alert (level=2, desc=40)
+            let _ = s1.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).await;
+            drop(s1);
+
+            // Connection 2: Classic fallback ClientHello arrives -> peek raw bytes, verify no PQ & no ALPN, then complete TLS!
+            let (s2, _) = ln.accept().await.unwrap();
+            cc.fetch_add(1, Ordering::SeqCst);
+            let mut peek_buf = vec![0u8; 4096];
+            let mut peeked = 0;
+            while peeked < 9 {
+                peeked = s2.peek(&mut peek_buf).await.unwrap();
+            }
+            let (alpn2, ticket2, groups2) = parse_tls_client_hello_extensions(&peek_buf[..peeked]);
+            assert!(alpn2.is_none(), "classic fallback must still omit ALPN");
+            assert!(!ticket2, "classic fallback must still disable session_ticket");
+            assert!(!groups2.contains(&0x11ec), "classic fallback MUST NOT offer PQ group");
+
+            let mut tls_s2 = tokio_boring::accept(&acc, s2).await.unwrap();
+            assert!(tls_s2.ssl().selected_alpn_protocol().is_none());
+            let mut req_buf = vec![0u8; 4096];
+            let rn = tls_s2.read(&mut req_buf).await.unwrap();
+            hc.fetch_add(1, Ordering::SeqCst);
+            *cw.lock().unwrap() = String::from_utf8_lossy(&req_buf[..rn]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRetry-After: 7\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"fallback\":true}";
+            tls_s2.write_all(resp.as_bytes()).await.unwrap();
+            tls_s2.flush().await.unwrap();
+        });
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[addr.to_string()]));
+        let exec = LandingCageExecutor::new(guard);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(http::header::ACCEPT, HeaderValue::from_static("application/json"));
+        hdrs.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        hdrs.insert(http::header::USER_AGENT, HeaderValue::from_static("axios/1.15.2"));
+        hdrs.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+        hdrs.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+        let order: Vec<String> = vec![
+            "Host",
+            "Accept",
+            "Content-Type",
+            "User-Agent",
+            "Accept-Language",
+            "Content-Length",
+            "Accept-Encoding",
+            "Connection",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let res = exec
+            .do_oauth_http_inner(
+                Method::POST,
+                &format!("https://{addr}/v1/oauth/token"),
+                hdrs,
+                Bytes::from_static(b"{\"grant_type\":\"refresh_token\"}"),
+                26,
+                1,
+                "en-US,en;q=0.9",
+                false,
+                TlsProfile::ClaudeOAuthH1NoAlpn,
+                &order,
+                Duration::from_secs(10),
+                &[cert_der.as_slice()],
+            )
+            .await
+            .expect("classic TLS fallback must succeed");
+
+        srv.await.unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, b"{\"fallback\":true}");
+        assert_eq!(res.headers.get("retry-after").unwrap(), &vec!["7".to_string()]);
+        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+        assert_eq!(http_count.load(Ordering::SeqCst), 1);
+
+        let wire = captured_wire.lock().unwrap().clone();
+        let head = wire.split("\r\n\r\n").next().unwrap();
+        let names: Vec<&str> = head
+            .lines()
+            .skip(1)
+            .map(|l| l.split(':').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Host",
+                "Accept",
+                "Content-Type",
+                "User-Agent",
+                "Accept-Language",
+                "Content-Length",
+                "Accept-Encoding",
+                "Connection",
+            ]
+        );
+        assert!(head.contains("Accept-Language: en-US,en;q=0.9"));
+    }
+
+    #[tokio::test]
+    async fn oauth_http_zero_double_post_presend_vs_postsend_and_timeout_drops_conn() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // 1) PreSend: SSRF block
+        let exec_ssrf = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(&[], &[])));
+        let err = exec_ssrf
+            .do_oauth_http(
+                Method::POST,
+                "https://169.254.169.254/latest/meta-data",
+                HeaderMap::new(),
+                Bytes::new(),
+                0,
+                0,
+                "",
+                false,
+                TlsProfile::OpenAiOAuthH1,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.phase(), "pre_send");
+
+        // 2) PreSend: stale cage_epoch
+        assert!(exec_ssrf.enforce_cage_epoch(77, 5).is_ok());
+        let ln_unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_addr = ln_unused.local_addr().unwrap();
+        drop(ln_unused);
+        let exec_epoch = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[unused_addr.to_string()],
+        )));
+        assert!(exec_epoch.enforce_cage_epoch(77, 5).is_ok());
+        let err_epoch = exec_epoch
+            .do_oauth_http(
+                Method::POST,
+                &format!("http://{unused_addr}/token"),
+                HeaderMap::new(),
+                Bytes::new(),
+                77,
+                4,
+                "",
+                false,
+                TlsProfile::OpenAiOAuthH1,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_epoch.phase(), "pre_send");
+
+        // 3) PreSend: connection refused (nothing ever sent)
+        let err_refused = exec_epoch
+            .do_oauth_http(
+                Method::POST,
+                &format!("http://{unused_addr}/token"),
+                HeaderMap::new(),
+                Bytes::new(),
+                0,
+                0,
+                "",
+                false,
+                TlsProfile::OpenAiOAuthH1,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_refused.phase(), "pre_send");
+
+        // 4) PostSend + Zero Double-POST: server reads POST then abruptly closes without response
+        let drop_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_ln.local_addr().unwrap();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_c = Arc::clone(&post_hits);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = drop_ln.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                post_hits_c.fetch_add(1, Ordering::SeqCst);
+                drop(s);
+            }
+        });
+        let exec_drop = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[drop_addr.to_string()],
+        )));
+        let err_drop = exec_drop
+            .do_oauth_http(
+                Method::POST,
+                &format!("http://{drop_addr}/v1/oauth/token"),
+                HeaderMap::new(),
+                Bytes::from_static(b"{\"code\":\"one-time\"}"),
+                26,
+                1,
+                "en-US,en;q=0.9",
+                false,
+                TlsProfile::OpenAiOAuthH1,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_drop.phase(), "post_send");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "OAuth POST MUST NEVER be retried after submission starts"
+        );
+
+        // 5) PostSend + Timeout immediately drops owned Hyper H1 conn (server observes EOF promptly)
+        let hang_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_ln.local_addr().unwrap();
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut s, _) = hang_ln.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            // Wait for client to close socket upon timeout drop of Hyper H1 `conn`!
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+        let exec_hang = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[hang_addr.to_string()],
+        )));
+        let err_to = exec_hang
+            .do_oauth_http_inner(
+                Method::POST,
+                &format!("http://{hang_addr}/v1/oauth/token"),
+                HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                0,
+                0,
+                "",
+                false,
+                TlsProfile::OpenAiOAuthH1,
+                &[],
+                Duration::from_millis(120),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_to.phase(), "post_send");
+        tokio::time::timeout(Duration::from_secs(2), eof_rx)
+            .await
+            .expect("owned Hyper H1 conn MUST drop and close socket immediately on timeout")
+            .unwrap();
+
+        // 6) PostSend: >4 MiB response body cap
+        let big_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = big_ln.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let len = MAX_OAUTH_RESPONSE_BYTES + 1024;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let chunk = vec![b'x'; 65536];
+            let mut rem = len;
+            while rem > 0 {
+                let n = rem.min(chunk.len());
+                if s.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                rem -= n;
+            }
+        });
+        let exec_big = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[big_addr.to_string()],
+        )));
+        let err_big = exec_big
+            .do_oauth_http(
+                Method::GET,
+                &format!("http://{big_addr}/big"),
+                HeaderMap::new(),
+                Bytes::new(),
+                0,
+                0,
+                "",
+                false,
+                TlsProfile::OpenAiOAuthH1,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_big.phase(), "post_send");
+    }
+
+    #[tokio::test]
+    async fn claude_oauth_h1_synthesizes_connection_close_in_exact_ordered_slot_when_omitted() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // 1) Unit checks on `build_oauth_hyper_request` when Central stripped `Connection`.
+        let empty_hdrs = HeaderMap::new();
+        for profile in [
+            TlsProfile::ClaudeOAuthH1NoAlpn,
+            TlsProfile::ClaudeOAuthH1NoAlpnClassic,
+        ] {
+            let req = build_oauth_hyper_request(
+                Method::POST,
+                "/v1/oauth/token".parse().unwrap(),
+                "platform.claude.com",
+                &empty_hdrs,
+                Bytes::from_static(b"{}"),
+                26,
+                "en-US,en;q=0.9",
+                profile,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                req.headers().get(http::header::CONNECTION).unwrap(),
+                "close",
+                "{profile:?} must synthesize Connection: close when absent"
+            );
+        }
+
+        // OpenAiOAuthH1 with `Connection` in header_order synthesizes `Connection: close`;
+        // without `Connection` in header_order it does not.
+        let order_with_conn = vec!["Host".to_string(), "connection".to_string()];
+        let req_oai_ordered = build_oauth_hyper_request(
+            Method::POST,
+            "/oauth/token".parse().unwrap(),
+            "auth.openai.com",
+            &empty_hdrs,
+            Bytes::from_static(b"{}"),
+            12,
+            "en-US,en;q=0.9",
+            TlsProfile::OpenAiOAuthH1,
+            &order_with_conn,
+        )
+        .unwrap();
+        assert_eq!(
+            req_oai_ordered.headers().get(http::header::CONNECTION).unwrap(),
+            "close"
+        );
+
+        let req_oai_plain = build_oauth_hyper_request(
+            Method::POST,
+            "/oauth/token".parse().unwrap(),
+            "auth.openai.com",
+            &empty_hdrs,
+            Bytes::from_static(b"{}"),
+            12,
+            "en-US,en;q=0.9",
+            TlsProfile::OpenAiOAuthH1,
+            &["Host".to_string(), "Accept".to_string()],
+        )
+        .unwrap();
+        assert!(req_oai_plain.headers().get(http::header::CONNECTION).is_none());
+
+        // Explicit `Connection: keep-alive` is preserved without adding a duplicate `close`.
+        let mut ka_hdrs = HeaderMap::new();
+        ka_hdrs.insert(http::header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        let req_ka = build_oauth_hyper_request(
+            Method::POST,
+            "/v1/oauth/token".parse().unwrap(),
+            "platform.claude.com",
+            &ka_hdrs,
+            Bytes::from_static(b"{}"),
+            26,
+            "en-US,en;q=0.9",
+            TlsProfile::ClaudeOAuthH1NoAlpn,
+            &order_with_conn,
+        )
+        .unwrap();
+        let conn_vals: Vec<&str> = req_ka
+            .headers()
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(conn_vals, vec!["keep-alive"]);
+
+        // Disallowed `Connection: upgrade` is stripped and replaced by synthesized `close`.
+        let mut bad_conn_hdrs = HeaderMap::new();
+        bad_conn_hdrs.insert(http::header::CONNECTION, HeaderValue::from_static("upgrade"));
+        let req_bad_conn = build_oauth_hyper_request(
+            Method::POST,
+            "/v1/oauth/token".parse().unwrap(),
+            "platform.claude.com",
+            &bad_conn_hdrs,
+            Bytes::from_static(b"{}"),
+            26,
+            "en-US,en;q=0.9",
+            TlsProfile::ClaudeOAuthH1NoAlpn,
+            &order_with_conn,
+        )
+        .unwrap();
+        assert_eq!(
+            req_bad_conn.headers().get(http::header::CONNECTION).unwrap(),
+            "close"
+        );
+
+        // 2) Full wire serialization check via `do_oauth_http_inner` + `OrderedH1RequestIo`
+        // WITHOUT any caller-supplied `Connection` header (exact Central-enqueued OAuth task!).
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let captured_wire = Arc::new(Mutex::new(String::new()));
+        let cw = Arc::clone(&captured_wire);
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ln.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            *cw.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[addr.to_string()]));
+        let exec = LandingCageExecutor::new(guard);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(http::header::ACCEPT, HeaderValue::from_static("application/json"));
+        hdrs.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        hdrs.insert(http::header::USER_AGENT, HeaderValue::from_static("axios/1.15.2"));
+        hdrs.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+        // Deliberately NO `Connection` header in `hdrs`!
+        let order: Vec<String> = vec![
+            "Host",
+            "Accept",
+            "Content-Type",
+            "User-Agent",
+            "Accept-Language",
+            "Content-Length",
+            "Accept-Encoding",
+            "Connection",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let res = exec
+            .do_oauth_http_inner(
+                Method::POST,
+                &format!("http://{addr}/v1/oauth/token"),
+                hdrs,
+                Bytes::from_static(b"{\"grant_type\":\"refresh_token\"}"),
+                26,
+                1,
+                "en-US,en;q=0.9",
+                false,
+                TlsProfile::ClaudeOAuthH1NoAlpn,
+                &order,
+                Duration::from_secs(5),
+                &[],
+            )
+            .await
+            .expect("ordered Claude H1 OAuth request must succeed");
+        srv.await.unwrap();
+        assert_eq!(res.status, 200);
+
+        let wire = captured_wire.lock().unwrap().clone();
+        let head = wire.split("\r\n\r\n").next().unwrap();
+        let lines: Vec<&str> = head.lines().skip(1).collect();
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split(':').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Host",
+                "Accept",
+                "Content-Type",
+                "User-Agent",
+                "Accept-Language",
+                "Content-Length",
+                "Accept-Encoding",
+                "Connection",
+            ]
+        );
+        assert_eq!(*lines.last().unwrap(), "Connection: close");
     }
 }

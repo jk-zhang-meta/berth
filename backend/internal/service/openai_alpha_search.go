@@ -32,6 +32,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if s == nil || c == nil || account == nil {
 		return nil, fmt.Errorf("service, context, and account are required")
 	}
+	if account.IsOpenAISIWC() {
+		return nil, fmt.Errorf("openai alpha search is not supported for SIWC accounts")
+	}
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
@@ -724,6 +727,9 @@ func collectOpenAIAlphaSearchURLCitations(value any, results *[]any, seen map[st
 func (s *OpenAIGatewayService) openAIAlphaSearchURL(account *Account) (string, error) {
 	if account == nil {
 		return "", fmt.Errorf("account is required")
+	}
+	if account.IsOpenAISIWC() {
+		return "", fmt.Errorf("openai alpha search is not supported for SIWC accounts")
 	}
 	switch account.Type {
 	case AccountTypeOAuth, AccountTypeSetupToken:

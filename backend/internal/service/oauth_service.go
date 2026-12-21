@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"log"
 	"strings"
@@ -125,6 +126,7 @@ func (s *OAuthService) generateAuthURLWithScope(ctx context.Context, scope strin
 type ExchangeCodeInput struct {
 	SessionID string
 	Code      string
+	State     string
 	ProxyID   *int64
 }
 
@@ -141,21 +143,55 @@ type TokenInfo struct {
 	EmailAddress string `json:"email_address,omitempty"`
 }
 
+func oauthStateConstantTimeEqual(a, b string) bool {
+	return len(a) > 0 && len(a) == len(b) && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
 // ExchangeCode exchanges authorization code for tokens
 func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInput) (*TokenInfo, error) {
-	// Get session
-	session, ok := s.sessionStore.Get(input.SessionID)
-	if !ok {
+	if input == nil {
 		return nil, fmt.Errorf("session not found or expired")
 	}
 
-	// Validate embedded "#state" (if present) before contacting Anthropic so a stale
-	// or mismatched authorization code fails fast with an actionable message.
-	if idx := strings.Index(input.Code, "#"); idx != -1 {
-		codeState := strings.TrimSpace(input.Code[idx+1:])
-		if codeState != "" && session.State != "" && codeState != session.State {
-			return nil, fmt.Errorf("OAuth state mismatch: the authorization code does not belong to the current authorization URL; please open the latest generated link and paste its code")
+	rawCode := strings.TrimSpace(input.Code)
+	if rawCode == "" {
+		return nil, fmt.Errorf("authorization code is required")
+	}
+
+	hasFragment := strings.Contains(rawCode, "#")
+	fragmentState := ""
+	if hasFragment {
+		authCode, rawFragmentState, _ := strings.Cut(rawCode, "#")
+		if strings.TrimSpace(authCode) == "" {
+			return nil, fmt.Errorf("authorization code is required")
 		}
+		fragmentState = strings.TrimSpace(rawFragmentState)
+	}
+	explicitState := strings.TrimSpace(input.State)
+
+	// Atomically validate state (constant-time) and consume the session under the
+	// session store lock so concurrent ExchangeCode replay is impossible.
+	// Note: manual copy-paste callers that omit both "#state" and input.State rely
+	// on server-side session.State + PKCE code_verifier bound to sessionID and
+	// forwarded to Anthropic; any supplied "#fragment" (including empty trailing "#")
+	// or explicit input.State MUST match session.State in constant time.
+	session, ok, validationErr := s.sessionStore.TryConsumeIf(input.SessionID, func(sess *oauth.OAuthSession) error {
+		if sess.State == "" {
+			return nil
+		}
+		if hasFragment && !oauthStateConstantTimeEqual(fragmentState, sess.State) {
+			return fmt.Errorf("OAuth state mismatch: the authorization code does not belong to the current authorization URL; please open the latest generated link and paste its code")
+		}
+		if explicitState != "" && !oauthStateConstantTimeEqual(explicitState, sess.State) {
+			return fmt.Errorf("OAuth state mismatch: the authorization code does not belong to the current authorization URL; please open the latest generated link and paste its code")
+		}
+		return nil
+	})
+	if !ok {
+		return nil, fmt.Errorf("session not found or expired")
+	}
+	if validationErr != nil {
+		return nil, validationErr
 	}
 
 	// Get proxy URL (fail-closed when input.ProxyID > 0)
@@ -163,6 +199,9 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 	if input.ProxyID != nil && *input.ProxyID > 0 {
 		resolved, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, input.ProxyID, nil)
 		if proxyErr != nil {
+			if time.Since(session.CreatedAt) <= oauth.SessionTTL {
+				s.sessionStore.Set(input.SessionID, session)
+			}
 			return nil, fmt.Errorf("failed to resolve oauth proxy: %w", proxyErr)
 		}
 		proxyURL = resolved
@@ -171,14 +210,11 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 	// Determine if this is a setup token (scope is inference only)
 	isSetupToken := session.Scope == oauth.ScopeInference
 
-	// Exchange code for token
+	// Exchange code for token (session is already atomically consumed before upstream send).
 	tokenInfo, err := s.exchangeCodeForToken(ctx, input.Code, session.CodeVerifier, session.State, proxyURL, isSetupToken)
 	if err != nil {
 		return nil, err
 	}
-
-	// Delete session after successful exchange
-	s.sessionStore.Delete(input.SessionID)
 
 	return tokenInfo, nil
 }
@@ -316,9 +352,10 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 
 	proxyURL, err := resolveRequiredProxyURL(ctx, s.proxyRepo, account.ProxyID, account.Proxy)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve account oauth proxy: %w", err)
+		return nil, fmt.Errorf("%w: failed to resolve account oauth proxy: %w", ErrRefreshPreSend, err)
 	}
 
+	ctx = WithEdgeOAuthAccountID(ctx, account.ID)
 	return s.RefreshToken(ctx, refreshToken, proxyURL)
 }
 

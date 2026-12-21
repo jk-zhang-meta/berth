@@ -1214,10 +1214,39 @@ func (s *AccountTestService) buildAntigravityAPIKeyModelsRequest(ctx context.Con
 }
 
 func (s *AccountTestService) buildOpenAIUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	if account.IsOpenAISIWC() {
+		return s.buildOpenAISIWCUpstreamModelsRequest(ctx, account)
+	}
 	if account.IsOpenAIOAuth() {
 		return s.buildOpenAIOAuthUpstreamModelsRequest(ctx, account)
 	}
 	return buildOpenAIAPIKeyModelsRequest(ctx, account, s.validateUpstreamBaseURL)
+}
+
+func (s *AccountTestService) buildOpenAISIWCUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Failed to resolve OpenAI SIWC account credentials", err)
+	}
+	accessToken := strings.TrimSpace(credentialAccount.GetOpenAIAccessToken())
+	if accessToken == "" {
+		return nil, newUpstreamModelSyncConfigError("No OpenAI SIWC access token is available", nil)
+	}
+	baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+	if baseURL == "" {
+		baseURL = "https://api.openai.com"
+	}
+	normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI base URL", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIModelsURL(normalizedBaseURL), nil)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI model list URL", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	return req, nil
 }
 
 // buildOpenAIAPIKeyModelsRequest is shared by admin discovery and public model
@@ -1270,6 +1299,9 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		return nil, newUpstreamModelSyncUnsupportedError(
 			fmt.Sprintf("Unsupported OpenAI account type for upstream model sync: %s", credentialAccount.Type), nil,
 		)
+	}
+	if credentialAccount.IsOpenAISIWC() {
+		return s.buildOpenAISIWCUpstreamModelsRequest(ctx, credentialAccount)
 	}
 
 	modelsURL, err := buildCodexModelsManifestURL(

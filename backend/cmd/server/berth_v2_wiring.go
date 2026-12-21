@@ -111,6 +111,17 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 	walStore := service.NewPostgresOAuthRefreshWALStore(deps.db)
 	refreshWAL := service.NewBerthOAuthRefreshWAL(walStore, cageService)
 	deps.oAuthRefreshAPI.SetRefreshWAL(refreshWAL)
+	if deps.handlers.Admin != nil {
+		if deps.handlers.Admin.Account != nil {
+			deps.handlers.Admin.Account.SetOAuthRefreshAPI(deps.oAuthRefreshAPI)
+		}
+		if deps.handlers.Admin.OpenAIOAuth != nil {
+			deps.handlers.Admin.OpenAIOAuth.SetOAuthRefreshAPI(deps.oAuthRefreshAPI)
+		}
+		if deps.handlers.Admin.GrokOAuth != nil {
+			deps.handlers.Admin.GrokOAuth.SetOAuthRefreshAPI(deps.oAuthRefreshAPI)
+		}
+	}
 
 	// Track B: Adaptive Concurrency Advisor + CNProvider Steward RBAC + universal child+parent cap validator.
 	deps.concurrencyService.SetAccountCapValidator(func(ctx context.Context, accountID int64) (service.AccountCapSnapshot, error) {

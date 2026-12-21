@@ -224,7 +224,7 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
 	// Codex discovery lists Responses drivers, not image_generation tool models.
 	// Add locally supported image choices only for OAuth accounts; keep the
 	// shared upstream catalog and API-key discovery authoritative.
-	if account != nil && account.IsOpenAIOAuthLike() {
+	if account != nil && account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() {
 		seen := make(map[string]struct{}, len(payload.Data))
 		for _, model := range payload.Data {
 			seen[model.ID] = struct{}{}
@@ -902,7 +902,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if imagePrompt == "" {
 			imagePrompt = defaultOpenAIImageTestPrompt
 		}
-		if account.Type == "apikey" {
+		if account.Type == "apikey" || account.IsOpenAISIWC() {
 			return s.testOpenAIImageAPIKey(c, ctx, account, testModelID, imagePrompt)
 		}
 		return s.testOpenAIImageOAuth(c, ctx, account, testModelID, imagePrompt)
@@ -921,8 +921,24 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	var authToken string
 	var apiURL string
 	var isOAuth bool
+	var isSIWC bool
 
-	if credentialAccount.IsOAuth() {
+	if credentialAccount.IsOpenAISIWC() {
+		isSIWC = true
+		authToken = strings.TrimSpace(credentialAccount.GetOpenAIAccessToken())
+		if authToken == "" {
+			return s.sendErrorAndEnd(c, "No access token available")
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = "https://api.openai.com"
+		}
+		normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+		if err != nil {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
+		}
+		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
+	} else if credentialAccount.IsOAuth() {
 		isOAuth = true
 		// Agent Identity signs each request and does not retain the OAuth token.
 		if !credentialAccount.IsOpenAIAgentIdentity() {
@@ -973,8 +989,8 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A standard Platform API connectivity test must not identify as Codex:
 	// an organization can have Responses access without Codex API-key access.
 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
-	if officialAPIKey {
+	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth || isSIWC)
+	if officialAPIKey || isSIWC {
 		delete(payload, "instructions")
 	}
 	payloadBytes, _ := json.Marshal(payload)
@@ -993,7 +1009,9 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// Set common headers
 	req.Header.Set("Content-Type", "application/json")
-	if !isOAuth && !officialAPIKey {
+	if isSIWC {
+		req.Header.Set("Accept", "text/event-stream")
+	} else if !isOAuth && !officialAPIKey {
 		applyOpenAICodexProbeHeaders(req.Header)
 	}
 	if credentialAccount.IsOpenAIAgentIdentity() {
@@ -2284,8 +2302,24 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	authToken := ""
 	apiURL := ""
 	isOAuth := false
+	isSIWC := false
 
 	switch {
+	case credentialAccount.IsOpenAISIWC():
+		isSIWC = true
+		authToken = strings.TrimSpace(credentialAccount.GetOpenAIAccessToken())
+		if authToken == "" {
+			return s.sendErrorAndEnd(c, "No access token available")
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = "https://api.openai.com"
+		}
+		normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+		if err != nil {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
+		}
+		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	case credentialAccount.IsOAuth():
 		isOAuth = true
 		if !credentialAccount.IsOpenAIAgentIdentity() {
@@ -2351,7 +2385,9 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	} else {
 		req.Header.Set("Authorization", "Bearer "+authToken)
 	}
-	applyOpenAICodexProbeHeaders(req.Header)
+	if !isSIWC {
+		applyOpenAICodexProbeHeaders(req.Header)
+	}
 	if isOAuth {
 		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 	}
@@ -3117,11 +3153,17 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 // testOpenAIImageAPIKey tests OpenAI image generation using an API Key account.
 func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
 	authToken := account.GetOpenAIApiKey()
+	if account.IsOpenAISIWC() {
+		authToken = strings.TrimSpace(account.GetOpenAIAccessToken())
+	}
 	if authToken == "" {
 		return s.sendErrorAndEnd(c, "No API key available")
 	}
 
 	baseURL := account.GetOpenAIBaseURL()
+	if account.IsOpenAISIWC() {
+		baseURL = strings.TrimSpace(account.GetCredential("base_url"))
+	}
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
 	}

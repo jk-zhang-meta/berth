@@ -1,6 +1,6 @@
 [package]
 name = "berth-edge"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2024"
 description = "Pure-Rust Berth Edge multi-role daemon (BoringSSL+H2 Cage, ingress_relay, transit, landing, compat, mgmt_entry)"
 
@@ -47,6 +47,7 @@ uuid = { version = "1", features = ["v4", "v5"] }
 webpki-root-certs = "1"
 webpki-roots = "0.26"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+zstd = { version = "0.13.6", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

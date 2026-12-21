@@ -259,6 +259,7 @@ async fn main() -> Result<()> {
                     agent_sha256: String::new(),
                     measured_links: None,
                     live_reverse_tunnels: None,
+                    meta: None,
                 };
                 let res = cc.heartbeat_full(&report).await?;
                 let limits = res.grant_limits.map(|raw_limits| {
@@ -346,6 +347,7 @@ async fn main() -> Result<()> {
                             agent_sha256: sha_c.clone(),
                             measured_links: Some(links),
                             live_reverse_tunnels: Some(live_rev),
+                            meta: Some(HeartbeatReport::default_capabilities_meta()),
                         };
                         match cc.heartbeat_full(&report).await {
                             Ok(res) => {

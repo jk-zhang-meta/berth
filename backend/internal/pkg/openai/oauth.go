@@ -90,6 +90,45 @@ func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
 	return session, true
 }
 
+// TryConsume atomically retrieves and removes an unexpired session under a single
+// write lock so concurrent callers can never reuse the same OAuth PKCE session.
+func (s *SessionStore) TryConsume(sessionID string) (*OAuthSession, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[sessionID]
+	if !ok {
+		return nil, false
+	}
+	delete(s.sessions, sessionID)
+	if time.Since(session.CreatedAt) > SessionTTL {
+		return nil, false
+	}
+	return session, true
+}
+
+// TryConsumeIf atomically validates an unexpired session with check and removes it
+// only if check returns nil. Returns (nil, false, nil) if the session is missing
+// or expired; returns (nil, true, err) if the session exists but check failed.
+func (s *SessionStore) TryConsumeIf(sessionID string, check func(*OAuthSession) error) (*OAuthSession, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[sessionID]
+	if !ok {
+		return nil, false, nil
+	}
+	if time.Since(session.CreatedAt) > SessionTTL {
+		delete(s.sessions, sessionID)
+		return nil, false, nil
+	}
+	if check != nil {
+		if err := check(session); err != nil {
+			return nil, true, err
+		}
+	}
+	delete(s.sessions, sessionID)
+	return session, true, nil
+}
+
 // Delete removes a session
 func (s *SessionStore) Delete(sessionID string) {
 	s.mu.Lock()

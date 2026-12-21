@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"strconv"
@@ -28,6 +30,7 @@ const (
 
 	refreshWALPersistTimeout      = 10 * time.Second
 	refreshWALMinCooldown         = 5 * time.Second
+	refreshWALDefaultCooldown     = 60 * time.Second
 	refreshWALMaxCooldown         = 5 * time.Minute
 	refreshWALStalePendingTimeout = 90 * time.Second
 )
@@ -47,11 +50,55 @@ var (
 	ErrRefreshCredentialVersionConflict = errors.New("oauth refresh credential_version CAS conflict")
 )
 
-// RefreshCooldownError wraps a clean upstream non-rotating rate-limit/503 response
+// RefreshCooldownError wraps a clean upstream non-rotating HTTP 429 rate-limit response
 // carrying an optional Retry-After duration (clamped to [5s, 5m]).
 type RefreshCooldownError struct {
 	RetryAfter time.Duration
 	Err        error
+}
+
+// ParseRetryAfterCooldown parses an RFC 9110 Retry-After / Retry-After-Ms cooldown strictly
+// for HTTP 429 (Too Many Requests) responses. Non-429 statuses (including HTTP 503) ALWAYS
+// return nil because their upstream token rotation state cannot be assumed non-rotating.
+func ParseRetryAfterCooldown(statusCode int, headers http.Header, cause error) *RefreshCooldownError {
+	if statusCode != http.StatusTooManyRequests {
+		return nil
+	}
+	delay := refreshWALDefaultCooldown
+	parsed := false
+	if headers != nil {
+		if rawMs := strings.TrimSpace(headers.Get("Retry-After-Ms")); rawMs != "" {
+			if ms, err := strconv.ParseInt(rawMs, 10, 64); err == nil && ms >= 0 {
+				maxMs := int64(refreshWALMaxCooldown / time.Millisecond)
+				if ms > maxMs {
+					delay = refreshWALMaxCooldown
+				} else {
+					delay = time.Duration(ms) * time.Millisecond
+				}
+				parsed = true
+			}
+		}
+		if !parsed {
+			if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
+				if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs >= 0 {
+					maxSecs := int64(refreshWALMaxCooldown / time.Second)
+					if secs > maxSecs {
+						delay = refreshWALMaxCooldown
+					} else {
+						delay = time.Duration(secs) * time.Second
+					}
+					parsed = true
+				} else if ts, err := http.ParseTime(raw); err == nil {
+					delay = time.Until(ts)
+					parsed = true
+				}
+			}
+		}
+	}
+	return &RefreshCooldownError{
+		RetryAfter: clampRefreshCooldown(delay),
+		Err:        cause,
+	}
 }
 
 func (e *RefreshCooldownError) Error() string {
@@ -90,6 +137,7 @@ func ComputeRefreshTokenFingerprint(clientID, refreshToken string) string {
 type RefreshTraceTracker struct {
 	connectAttempted atomic.Bool
 	connected        atomic.Bool
+	wroteHeaders     atomic.Bool
 	wroteRequest     atomic.Bool
 	gotFirstByte     atomic.Bool
 }
@@ -115,13 +163,16 @@ func NewRefreshTraceTracker(ctx context.Context) (context.Context, *RefreshTrace
 		},
 		WroteHeaders: func() {
 			tracker.connected.Store(true)
+			tracker.wroteHeaders.Store(true)
 		},
 		WroteRequest: func(_ httptrace.WroteRequestInfo) {
 			tracker.connected.Store(true)
+			tracker.wroteHeaders.Store(true)
 			tracker.wroteRequest.Store(true)
 		},
 		GotFirstResponseByte: func() {
 			tracker.connected.Store(true)
+			tracker.wroteHeaders.Store(true)
 			tracker.gotFirstByte.Store(true)
 		},
 	}
@@ -131,6 +182,11 @@ func NewRefreshTraceTracker(ctx context.Context) (context.Context, *RefreshTrace
 // Connected reports whether any TCP connection succeeded (or a pooled socket was acquired).
 func (t *RefreshTraceTracker) Connected() bool {
 	return t != nil && t.connected.Load()
+}
+
+// WroteHeaders reports whether httptrace observed WroteHeaders (or a later request/response phase).
+func (t *RefreshTraceTracker) WroteHeaders() bool {
+	return t != nil && t.wroteHeaders.Load()
 }
 
 // WroteRequest reports whether httptrace observed WroteRequest.
@@ -145,19 +201,24 @@ func (t *RefreshTraceTracker) MarkConnected() {
 	}
 }
 
-// IsProvenPreConnectError returns true ONLY when the tracker confirms no TCP connect
-// succeeded AND the error itself is a transport-proven pre-connect dial/proxy error
-// (or explicitly wrapped with ErrRefreshPreSend).
+// IsProvenPreConnectError returns true ONLY when no HTTP request headers/body were written AND
+// either the error is explicitly marked ErrRefreshPreSend (covering pre-HTTP TLS handshake errors,
+// Edge error_phase=="pre_send", and unclaimed Edge task cancellation) OR the tracker confirms
+// no TCP connect succeeded on a dial/DNS error.
 func IsProvenPreConnectError(tracker *RefreshTraceTracker, err error) bool {
 	if err == nil {
 		return false
 	}
-	// If TCP connect succeeded (or a pooled conn was acquired), it is NEVER pre-connect.
-	if tracker != nil && tracker.Connected() {
+	// Once HTTP headers or request body have been written, the error is NEVER pre-send.
+	if tracker != nil && (tracker.WroteHeaders() || tracker.WroteRequest()) {
 		return false
 	}
 	if errors.Is(err, ErrRefreshPreSend) {
 		return true
+	}
+	// For untagged transport errors, if TCP connect succeeded (or a pooled conn was acquired), it is NEVER pre-connect.
+	if tracker != nil && tracker.Connected() {
+		return false
 	}
 	// If httptrace observed ConnectStart without ConnectDone(nil), verify the error is a net dial/DNS error.
 	if tracker != nil && tracker.connectAttempted.Load() && !tracker.Connected() {
@@ -204,12 +265,30 @@ type OAuthRefreshJournalEntry struct {
 // CommitRefreshTxInput contains all data persisted atomically in a single transaction
 // under context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second).
 type CommitRefreshTxInput struct {
-	JournalID             int64
-	AccountID             int64
-	CageID                int64
-	BaseCredentialVersion int64
-	NewCredentials        map[string]any
-	NewTokenFingerprint   string
+	JournalID                int64
+	AccountID                int64
+	CageID                   int64
+	BaseCredentialVersion    int64
+	ExpectedClientID         string
+	ExpectedTokenFingerprint string
+	NewCredentials           map[string]any
+	NewTokenFingerprint      string
+}
+
+type oauthRefreshWALPreDialTokenVerifier interface {
+	LoadActiveCageAndRefreshTokenForAccount(ctx context.Context, accountID int64) (cageID int64, credentialVersion int64, refreshToken string, clientID string, err error)
+}
+
+func refreshTokenFingerprintMatches(expectedClientID, expectedFP, storedClientID, storedRT string) bool {
+	rt := strings.TrimSpace(storedRT)
+	if rt == "" || strings.TrimSpace(expectedFP) == "" {
+		return false
+	}
+	effectiveClientID := strings.TrimSpace(storedClientID)
+	if effectiveClientID == "" {
+		effectiveClientID = strings.TrimSpace(expectedClientID)
+	}
+	return ComputeRefreshTokenFingerprint(effectiveClientID, rt) == expectedFP
 }
 
 // OAuthRefreshWALStore is the durable persistence contract backing BerthOAuthRefreshWAL.
@@ -246,6 +325,31 @@ func (s *PostgresOAuthRefreshWALStore) LoadActiveCageForAccount(ctx context.Cont
 		return 0, 0, err
 	}
 	return cageID, credVer, nil
+}
+
+// LoadActiveCageAndRefreshTokenForAccount atomically reads the active cage version
+// together with the account's currently stored refresh_token/client_id so a concurrent
+// reauthorization between reading accounts.credentials and entering the WAL cannot
+// proceed using a stale refresh_token paired with the post-reauth credential_version.
+func (s *PostgresOAuthRefreshWALStore) LoadActiveCageAndRefreshTokenForAccount(ctx context.Context, accountID int64) (int64, int64, string, string, error) {
+	var cageID, credVer int64
+	var storedRT, storedClientID string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT c.id,
+		       c.credential_version,
+		       COALESCE(NULLIF(BTRIM(a.credentials->>'refresh_token'), ''), NULLIF(BTRIM(a.credentials->>'grok_refresh_token'), ''), ''),
+		       COALESCE(BTRIM(a.credentials->>'client_id'), '')
+		  FROM account_cages c
+		  JOIN accounts a ON a.id = c.account_id
+		 WHERE c.account_id = $1 AND c.deleted_at IS NULL
+	`, accountID).Scan(&cageID, &credVer, &storedRT, &storedClientID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, "", "", ErrCageNotFound
+	}
+	if err != nil {
+		return 0, 0, "", "", err
+	}
+	return cageID, credVer, storedRT, storedClientID, nil
 }
 
 func (s *PostgresOAuthRefreshWALStore) FindLatestByTokenFingerprint(ctx context.Context, platform, tokenFingerprint string) (*OAuthRefreshJournalEntry, error) {
@@ -307,7 +411,7 @@ func (s *PostgresOAuthRefreshWALStore) InsertPending(ctx context.Context, entry 
 }
 
 func (s *PostgresOAuthRefreshWALStore) MarkPreSendAborted(ctx context.Context, journalID int64, errClass, errDetail string, retryAfter *time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE oauth_refresh_journal
 		   SET stage = 'pre_send_aborted',
 		       error_class = $2,
@@ -316,7 +420,17 @@ func (s *PostgresOAuthRefreshWALStore) MarkPreSendAborted(ctx context.Context, j
 		       updated_at = NOW()
 		 WHERE id = $1 AND stage = 'pending'
 	`, journalID, errClass, errDetail, retryAfter)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark oauth_refresh_journal pre_send_aborted rows affected: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("oauth_refresh_journal %d not pending for pre_send_aborted (rows_affected=%d)", journalID, n)
+	}
+	return nil
 }
 
 func (s *PostgresOAuthRefreshWALStore) MarkUnknownQuarantined(ctx context.Context, journalID, cageID int64, errClass, errDetail string) error {
@@ -326,15 +440,23 @@ func (s *PostgresOAuthRefreshWALStore) MarkUnknownQuarantined(ctx context.Contex
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE oauth_refresh_journal
 		   SET stage = 'unknown_quarantined',
 		       error_class = $2,
 		       error_detail = $3,
 		       updated_at = NOW()
 		 WHERE id = $1 AND stage = 'pending'
-	`, journalID, errClass, errDetail); err != nil {
+	`, journalID, errClass, errDetail)
+	if err != nil {
 		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark oauth_refresh_journal unknown_quarantined rows affected: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("oauth_refresh_journal %d not pending for unknown_quarantined (rows_affected=%d)", journalID, n)
 	}
 
 	if cageID > 0 {
@@ -361,6 +483,26 @@ func (s *PostgresOAuthRefreshWALStore) CommitRefreshTx(ctx context.Context, in C
 		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if strings.TrimSpace(in.ExpectedTokenFingerprint) != "" {
+		var storedRT, storedClientID string
+		err = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(NULLIF(BTRIM(credentials->>'refresh_token'), ''), NULLIF(BTRIM(credentials->>'grok_refresh_token'), ''), ''),
+			       COALESCE(BTRIM(credentials->>'client_id'), '')
+			  FROM accounts
+			 WHERE id = $1
+			 FOR UPDATE
+		`, in.AccountID).Scan(&storedRT, &storedClientID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("verify account refresh_token in wal tx: %w", err)
+		}
+		if !refreshTokenFingerprintMatches(in.ExpectedClientID, in.ExpectedTokenFingerprint, storedClientID, storedRT) {
+			return 0, false, nil
+		}
+	}
 
 	var newVersion int64
 	err = tx.QueryRowContext(ctx, `
@@ -390,15 +532,23 @@ func (s *PostgresOAuthRefreshWALStore) CommitRefreshTx(ctx context.Context, in C
 		return 0, false, fmt.Errorf("update account credentials in wal tx: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE oauth_refresh_journal
 		   SET stage = 'committed',
 		       new_credential_version = $2,
 		       new_token_fingerprint = $3,
 		       updated_at = NOW()
 		 WHERE id = $1 AND stage = 'pending'
-	`, in.JournalID, newVersion, nullableHex64(in.NewTokenFingerprint)); err != nil {
+	`, in.JournalID, newVersion, nullableHex64(in.NewTokenFingerprint))
+	if err != nil {
 		return 0, false, fmt.Errorf("commit oauth_refresh_journal: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, false, fmt.Errorf("commit oauth_refresh_journal rows affected: %w", err)
+	}
+	if n != 1 {
+		return 0, false, fmt.Errorf("oauth_refresh_journal %d not pending for commit (rows_affected=%d)", in.JournalID, n)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -486,45 +636,154 @@ func (w *BerthOAuthRefreshWAL) ExecuteRefresh(
 	return rawRes.(*WALRefreshResult), nil
 }
 
+func isRetainedSameRefreshToken(entry *OAuthRefreshJournalEntry, tokenFP string, baseCredVer int64) bool {
+	if entry == nil {
+		return false
+	}
+	return entry.NewTokenFingerprint != "" &&
+		entry.NewTokenFingerprint == tokenFP &&
+		(entry.NewCredentialVersion == nil || *entry.NewCredentialVersion == baseCredVer)
+}
+
+func committedWALResult(entry *OAuthRefreshJournalEntry) *WALRefreshResult {
+	res := &WALRefreshResult{
+		AlreadyCommitted: true,
+		JournalID:        entry.ID,
+	}
+	if entry.NewCredentialVersion != nil {
+		res.NewCredentialVersion = *entry.NewCredentialVersion
+	}
+	return res
+}
+
+func (w *BerthOAuthRefreshWAL) abortPendingPreSend(
+	persistCtx context.Context,
+	req WALRefreshRequest,
+	tokenFP string,
+	journalID, cageID int64,
+	errClass, errDetail string,
+	retryAfter *time.Time,
+	cause error,
+) (*WALRefreshResult, error) {
+	markErr := w.store.MarkPreSendAborted(persistCtx, journalID, errClass, errDetail, retryAfter)
+	if markErr == nil {
+		return nil, cause
+	}
+	slog.Warn("oauth_refresh_wal.mark_pre_send_aborted_failed",
+		"journal_id", journalID,
+		"account_id", req.AccountID,
+		"platform", req.Platform,
+		"error_class", errClass,
+		"error", markErr,
+	)
+	reconciled, findErr := w.store.FindLatestByTokenFingerprint(persistCtx, req.Platform, tokenFP)
+	if findErr == nil && reconciled != nil && reconciled.ID == journalID {
+		switch reconciled.Stage {
+		case RefreshJournalStagePreSendAborted:
+			return nil, cause
+		case RefreshJournalStageCommitted:
+			return committedWALResult(reconciled), nil
+		case RefreshJournalStageUnknownQuarantined:
+			if w.cageService != nil && cageID > 0 {
+				w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_unknown_quarantined")
+			}
+			return nil, fmt.Errorf("%w: journal_id=%d transitioned to unknown_quarantined before pre-send abort: %v", ErrRefreshOutcomeUnknownQuarantined, journalID, cause)
+		}
+	}
+	return nil, fmt.Errorf("oauth refresh WAL mark pre_send_aborted failed for journal_id=%d (pending row may remain stranded): %w (cause: %w)", journalID, markErr, cause)
+}
+
+func (w *BerthOAuthRefreshWAL) quarantineUnknownOutcome(
+	persistCtx context.Context,
+	req WALRefreshRequest,
+	tokenFP string,
+	journalID, cageID int64,
+	errClass, errDetail, gateReason string,
+	cause error,
+) (*WALRefreshResult, error) {
+	qErr := w.store.MarkUnknownQuarantined(persistCtx, journalID, cageID, errClass, errDetail)
+	if qErr == nil {
+		if w.cageService != nil && cageID > 0 {
+			w.cageService.LiveGate(cageID).Quarantine(gateReason)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrRefreshOutcomeUnknownQuarantined, cause)
+	}
+	slog.Warn("oauth_refresh_wal.mark_unknown_quarantined_failed",
+		"journal_id", journalID,
+		"cage_id", cageID,
+		"account_id", req.AccountID,
+		"platform", req.Platform,
+		"error_class", errClass,
+		"error", qErr,
+	)
+	reconciled, findErr := w.store.FindLatestByTokenFingerprint(persistCtx, req.Platform, tokenFP)
+	if findErr == nil && reconciled != nil && reconciled.ID == journalID {
+		switch reconciled.Stage {
+		case RefreshJournalStageCommitted:
+			// Row was already committed by another goroutine/path; NEVER quarantine LiveGate.
+			return committedWALResult(reconciled), nil
+		case RefreshJournalStageUnknownQuarantined:
+			if w.cageService != nil && cageID > 0 {
+				w.cageService.LiveGate(cageID).Quarantine(gateReason)
+			}
+			return nil, fmt.Errorf("%w: %v", ErrRefreshOutcomeUnknownQuarantined, cause)
+		}
+	}
+	return nil, fmt.Errorf("oauth refresh WAL mark unknown_quarantined failed for journal_id=%d: %w (cause: %v)", journalID, qErr, cause)
+}
+
 func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 	ctx context.Context,
 	req WALRefreshRequest,
 	fn WALRefreshFunc,
 ) (*WALRefreshResult, error) {
-	cageID, baseCredVer, err := w.store.LoadActiveCageForAccount(ctx, req.AccountID)
+	tokenFP := ComputeRefreshTokenFingerprint(req.ClientID, req.RefreshToken)
+
+	var (
+		cageID         int64
+		baseCredVer    int64
+		storedRT       string
+		storedClientID string
+		hasPreDialTok  bool
+		err            error
+	)
+	if verifier, ok := w.store.(oauthRefreshWALPreDialTokenVerifier); ok {
+		cageID, baseCredVer, storedRT, storedClientID, err = verifier.LoadActiveCageAndRefreshTokenForAccount(ctx, req.AccountID)
+		hasPreDialTok = true
+	} else {
+		cageID, baseCredVer, err = w.store.LoadActiveCageForAccount(ctx, req.AccountID)
+	}
 	if err != nil {
 		return nil, err
 	}
-
-	tokenFP := ComputeRefreshTokenFingerprint(req.ClientID, req.RefreshToken)
 
 	// Step 1: Consult WAL journal BEFORE dialing.
 	latest, err := w.store.FindLatestByTokenFingerprint(ctx, req.Platform, tokenFP)
 	if err != nil {
 		return nil, fmt.Errorf("read oauth_refresh_journal: %w", err)
 	}
+	if latest != nil && latest.Stage == RefreshJournalStageCommitted {
+		// Distinguish retained non-rotating refresh tokens (e.g. Gemini/Google, where
+		// upstream keeps returning the same refresh_token) from already-rotated ones.
+		// When a single-use refresh token was already rotated away (NewTokenFingerprint != tokenFP),
+		// late callers presenting the old token MUST follow the committed receipt and NEVER
+		// re-dial upstream — even after credential_version has already advanced in the DB.
+		if !isRetainedSameRefreshToken(latest, tokenFP, baseCredVer) {
+			// Another worker already rotated this exact refresh_token; caller should reload DB.
+			return committedWALResult(latest), nil
+		}
+	}
+
+	// Guard against concurrent reauthorization between reading accounts.credentials and
+	// loading account_cages.credential_version: if DB already holds a different refresh_token
+	// (and this token was NOT committed by an earlier WAL rotation), abort immediately before
+	// touching the WAL or dialing upstream.
+	if hasPreDialTok && !refreshTokenFingerprintMatches(req.ClientID, tokenFP, storedClientID, storedRT) {
+		return nil, ErrRefreshCredentialVersionConflict
+	}
+
 	if latest != nil {
 		switch latest.Stage {
-		case RefreshJournalStageCommitted:
-			// Distinguish retained non-rotating refresh tokens (e.g. Gemini/Google, where
-			// upstream keeps returning the same refresh_token) from already-rotated ones.
-			// When a single-use refresh token was already rotated away (NewTokenFingerprint != tokenFP),
-			// late callers presenting the old token MUST follow the committed receipt and NEVER
-			// re-dial upstream — even after credential_version has already advanced in the DB.
-			retainedSameToken := latest.NewTokenFingerprint != "" &&
-				latest.NewTokenFingerprint == tokenFP &&
-				(latest.NewCredentialVersion == nil || *latest.NewCredentialVersion == baseCredVer)
-			if !retainedSameToken {
-				// Another worker already rotated this exact refresh_token; caller should reload DB.
-				res := &WALRefreshResult{
-					AlreadyCommitted: true,
-					JournalID:        latest.ID,
-				}
-				if latest.NewCredentialVersion != nil {
-					res.NewCredentialVersion = *latest.NewCredentialVersion
-				}
-				return res, nil
-			}
 		case RefreshJournalStageUnknownQuarantined:
 			if latest.BaseCredentialVersion == baseCredVer {
 				return nil, fmt.Errorf("%w: journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
@@ -538,7 +797,32 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 				// Abandoned pending WAL row (e.g. crashed worker process): transition safely
 				// to unknown_quarantined instead of leaving the account permanently stuck in_flight.
 				persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), refreshWALPersistTimeout)
-				_ = w.store.MarkUnknownQuarantined(persistCtx, latest.ID, cageID, "stale_pending_abandoned", "pending refresh timed out without completion")
+				qErr := w.store.MarkUnknownQuarantined(persistCtx, latest.ID, cageID, "stale_pending_abandoned", "pending refresh timed out without completion")
+				if qErr != nil {
+					slog.Warn("oauth_refresh_wal.stale_pending_quarantine_failed",
+						"journal_id", latest.ID,
+						"cage_id", cageID,
+						"account_id", req.AccountID,
+						"platform", req.Platform,
+						"error", qErr,
+					)
+					reconciled, findErr := w.store.FindLatestByTokenFingerprint(persistCtx, req.Platform, tokenFP)
+					persistCancel()
+					if findErr == nil && reconciled != nil && reconciled.ID == latest.ID {
+						switch reconciled.Stage {
+						case RefreshJournalStageCommitted:
+							if !isRetainedSameRefreshToken(reconciled, tokenFP, baseCredVer) {
+								return committedWALResult(reconciled), nil
+							}
+						case RefreshJournalStageUnknownQuarantined:
+							if w.cageService != nil && cageID > 0 {
+								w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_stale_pending")
+							}
+							return nil, fmt.Errorf("%w: abandoned pending journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
+						}
+					}
+					return nil, fmt.Errorf("stale pending recovery failed for journal_id=%d: %w", latest.ID, qErr)
+				}
 				persistCancel()
 				if w.cageService != nil && cageID > 0 {
 					w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_stale_pending")
@@ -570,6 +854,7 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 
 	// Step 3: Execute upstream refresh with httptrace pre-connect vs post-connect tracking.
 	tracedCtx, tracker := NewRefreshTraceTracker(ctx)
+	tracedCtx = WithEdgeOAuthAccountID(tracedCtx, req.AccountID)
 	newCreds, refreshErr := fn(tracedCtx, tracker)
 
 	// Detached bounded persistence context (10s) so caller cancellation NEVER drops a rotated token
@@ -583,37 +868,27 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 
 	// Step 4A: Failure path — classify strictly!
 	if refreshErr != nil {
-		// Case 1: Clean non-rotating rate limit cooldown (e.g. HTTP 429/503 with Retry-After).
+		// Case 1: Clean non-rotating rate limit cooldown (e.g. HTTP 429 with Retry-After).
 		var cooldownErr *RefreshCooldownError
 		if errors.As(refreshErr, &cooldownErr) {
 			wait := clampRefreshCooldown(cooldownErr.RetryAfter)
 			until := w.now().Add(wait)
-			_ = w.store.MarkPreSendAborted(persistCtx, journalID, "rate_limited", cooldownErr.Error(), &until)
-			return nil, refreshErr
+			return w.abortPendingPreSend(persistCtx, req, tokenFP, journalID, cageID, "rate_limited", cooldownErr.Error(), &until, refreshErr)
 		}
 
 		// Case 2: Transport-proven pre-connect dial error (TCP connect NEVER succeeded).
 		if IsProvenPreConnectError(tracker, refreshErr) {
-			_ = w.store.MarkPreSendAborted(persistCtx, journalID, "pre_send", refreshErr.Error(), nil)
-			return nil, refreshErr
+			return w.abortPendingPreSend(persistCtx, req, tokenFP, journalID, cageID, "pre_send", refreshErr.Error(), nil, refreshErr)
 		}
 
 		// Case 3: ALL post-connect or ambiguous errors -> unknown_quarantined (NEVER retry old RT!).
-		_ = w.store.MarkUnknownQuarantined(persistCtx, journalID, cageID, "outcome_unknown", refreshErr.Error())
-		if w.cageService != nil && cageID > 0 {
-			w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_unknown_quarantined")
-		}
-		return nil, fmt.Errorf("%w: %v", ErrRefreshOutcomeUnknownQuarantined, refreshErr)
+		return w.quarantineUnknownOutcome(persistCtx, req, tokenFP, journalID, cageID, "outcome_unknown", refreshErr.Error(), "oauth_refresh_unknown_quarantined", refreshErr)
 	}
 
 	// Step 4B: Success path — ALWAYS commit credentials + credential_version CAS + journal='committed'
 	// inside a single transaction under context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second).
 	if newCreds == nil {
-		_ = w.store.MarkUnknownQuarantined(persistCtx, journalID, cageID, "outcome_unknown", "refresh returned nil credentials")
-		if w.cageService != nil && cageID > 0 {
-			w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_nil_credentials")
-		}
-		return nil, fmt.Errorf("%w: empty credentials returned", ErrRefreshOutcomeUnknownQuarantined)
+		return w.quarantineUnknownOutcome(persistCtx, req, tokenFP, journalID, cageID, "outcome_unknown", "refresh returned nil credentials", "oauth_refresh_nil_credentials", errors.New("empty credentials returned"))
 	}
 
 	credsToCommit := shallowCopyMap(newCreds)
@@ -626,12 +901,14 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 	}
 
 	newVersion, applied, commitErr := w.store.CommitRefreshTx(persistCtx, CommitRefreshTxInput{
-		JournalID:             journalID,
-		AccountID:             req.AccountID,
-		CageID:                cageID,
-		BaseCredentialVersion: baseCredVer,
-		NewCredentials:        credsToCommit,
-		NewTokenFingerprint:   newFP,
+		JournalID:                journalID,
+		AccountID:                req.AccountID,
+		CageID:                   cageID,
+		BaseCredentialVersion:    baseCredVer,
+		ExpectedClientID:         req.ClientID,
+		ExpectedTokenFingerprint: tokenFP,
+		NewCredentials:           credsToCommit,
+		NewTokenFingerprint:      newFP,
 	})
 	if commitErr != nil {
 		return nil, fmt.Errorf("wal commit refresh tx: %w", commitErr)

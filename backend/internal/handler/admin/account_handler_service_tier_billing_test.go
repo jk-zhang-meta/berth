@@ -185,6 +185,10 @@ func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAIIgnoreDefaultServiceTi
 	handler := NewOpenAIOAuthHandler(nil, newStubAdminService(), nil, nil)
 	router := gin.New()
 	router.Use(gin.Recovery())
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyUserRole), service.RoleAdmin)
+		c.Next()
+	})
 	router.POST("/openai/create-from-codex-pat", handler.CreateAccountFromCodexPAT)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/openai/create-from-codex-pat", bytes.NewBufferString(

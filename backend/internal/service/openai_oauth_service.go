@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"crypto/subtle"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
@@ -15,6 +17,9 @@ import (
 // OpenAIOAuthService handles OpenAI OAuth authentication flows
 type OpenAIOAuthService struct {
 	sessionStore         *openai.SessionStore
+	deviceSessionStore   *openai.DeviceSessionStore
+	siwcSessionStore     *openai.SIWCSessionStore
+	storeInitMu          sync.Mutex
 	proxyRepo            ProxyRepository
 	oauthClient          OpenAIOAuthClient
 	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
@@ -23,9 +28,11 @@ type OpenAIOAuthService struct {
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
 func NewOpenAIOAuthService(proxyRepo ProxyRepository, oauthClient OpenAIOAuthClient) *OpenAIOAuthService {
 	return &OpenAIOAuthService{
-		sessionStore: openai.NewSessionStore(),
-		proxyRepo:    proxyRepo,
-		oauthClient:  oauthClient,
+		sessionStore:       openai.NewSessionStore(),
+		deviceSessionStore: openai.NewDeviceSessionStore(),
+		siwcSessionStore:   openai.NewSIWCSessionStore(),
+		proxyRepo:          proxyRepo,
+		oauthClient:        oauthClient,
 	}
 }
 
@@ -113,6 +120,9 @@ type OpenAITokenInfo struct {
 	ExpiresAt             int64  `json:"expires_at"`
 	ClientID              string `json:"client_id,omitempty"`
 	AuthMode              string `json:"auth_mode,omitempty"`
+	DeviceID              string `json:"device_id,omitempty"`
+	Scope                 string `json:"scope,omitempty"`
+	EarliestRefreshAt     string `json:"earliest_refresh_at,omitempty"`
 	Email                 string `json:"email,omitempty"`
 	ChatGPTAccountID      string `json:"chatgpt_account_id,omitempty"`
 	ChatGPTUserID         string `json:"chatgpt_user_id,omitempty"`
@@ -125,32 +135,54 @@ type OpenAITokenInfo struct {
 
 // ExchangeCode exchanges authorization code for tokens
 func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExchangeCodeInput) (*OpenAITokenInfo, error) {
-	// Get session
-	session, ok := s.sessionStore.Get(input.SessionID)
-	if !ok {
+	if input == nil {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_SESSION_NOT_FOUND", "session not found or expired")
 	}
-	if input.State == "" {
-		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_STATE_REQUIRED", "oauth state is required")
-	}
-	if subtle.ConstantTimeCompare([]byte(input.State), []byte(session.State)) != 1 {
-		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_STATE", "invalid oauth state")
-	}
 
-	// Get proxy URL: prefer input.ProxyID (fail-closed), fallback to session.ProxyURL
-	proxyURL := session.ProxyURL
+	// Resolve requested proxy BEFORE atomic session consumption so a local proxy
+	// lookup failure never destroys the user's one-time OAuth session.
+	var overrideProxyURL string
 	if input.ProxyID != nil && *input.ProxyID > 0 {
 		resolved, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, input.ProxyID, nil)
 		if proxyErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy unavailable: %v", proxyErr)
 		}
-		proxyURL = resolved
+		overrideProxyURL = resolved
 	}
 
-	// Use redirect URI from session or input
-	redirectURI := session.RedirectURI
-	if input.RedirectURI != "" {
-		redirectURI = input.RedirectURI
+	// Atomically validate state + redirect_uri and consume session under one lock so
+	// concurrent callbacks can never replay the same PKCE session.
+	session, found, checkErr := s.sessionStore.TryConsumeIf(input.SessionID, func(sess *openai.OAuthSession) error {
+		if input.State == "" {
+			return infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_STATE_REQUIRED", "oauth state is required")
+		}
+		if subtle.ConstantTimeCompare([]byte(input.State), []byte(sess.State)) != 1 {
+			return infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_STATE", "invalid oauth state")
+		}
+		reqRedirect := strings.TrimSpace(input.RedirectURI)
+		sessRedirect := strings.TrimSpace(sess.RedirectURI)
+		if reqRedirect != "" && sessRedirect != "" && reqRedirect != sessRedirect {
+			return infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_REDIRECT_URI", "invalid_redirect_uri: redirect_uri does not match oauth session")
+		}
+		return nil
+	})
+	if !found {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_SESSION_NOT_FOUND", "session not found or expired")
+	}
+	if checkErr != nil {
+		return nil, checkErr
+	}
+
+	// Get proxy URL: prefer input.ProxyID (fail-closed), fallback to session.ProxyURL
+	proxyURL := session.ProxyURL
+	if overrideProxyURL != "" {
+		proxyURL = overrideProxyURL
+	}
+
+	// Never allow overriding session.RedirectURI.
+	redirectURI := strings.TrimSpace(session.RedirectURI)
+	if redirectURI == "" {
+		redirectURI = openai.DefaultRedirectURI
 	}
 	clientID := strings.TrimSpace(session.ClientID)
 	if clientID == "" {
@@ -173,9 +205,6 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 			userInfo = claims.GetUserInfo()
 		}
 	}
-
-	// Delete session after successful exchange
-	s.sessionStore.Delete(input.SessionID)
 
 	tokenInfo := &OpenAITokenInfo{
 		AccessToken:  tokenResp.AccessToken,
@@ -338,7 +367,11 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 
 	proxyURL, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, account.ProxyID, account.Proxy)
 	if proxyErr != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_PROXY_UNAVAILABLE", "bound proxy unavailable: %v", proxyErr)
+		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_PROXY_UNAVAILABLE", "bound proxy unavailable: %v", proxyErr).WithCause(fmt.Errorf("%w: %w", ErrRefreshPreSend, proxyErr))
+	}
+
+	if account.ID > 0 {
+		ctx = WithEdgeOAuthAccountID(ctx, account.ID)
 	}
 
 	accessToken := account.GetCredential("access_token")
@@ -347,6 +380,9 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_REQUIRED", "access token is required")
 		}
 		return s.ValidateCodexPersonalAccessToken(ctx, accessToken, proxyURL)
+	}
+	if account.IsOpenAISIWC() {
+		return s.refreshSIWCAccountToken(ctx, account, proxyURL)
 	}
 
 	refreshToken := account.GetCredential("refresh_token")
@@ -420,6 +456,17 @@ func (s *OpenAIOAuthService) BuildAccountCredentials(tokenInfo *OpenAITokenInfo)
 		creds[openAIAuthModeLegacyCredentialKey] = "personal_access_token"
 		creds["token_type"] = "Bearer"
 		creds["chatgpt_account_is_fedramp"] = tokenInfo.ChatGPTAccountFedRAMP
+	} else if strings.EqualFold(strings.TrimSpace(tokenInfo.AuthMode), OpenAIAuthModeSIWC) {
+		creds[openAIAuthModeCredentialKey] = OpenAIAuthModeSIWC
+		if deviceID := strings.TrimSpace(tokenInfo.DeviceID); deviceID != "" {
+			creds["device_id"] = deviceID
+		}
+		if scope := strings.TrimSpace(tokenInfo.Scope); scope != "" {
+			creds["scope"] = scope
+		}
+		if earliest := strings.TrimSpace(tokenInfo.EarliestRefreshAt); earliest != "" {
+			creds["earliest_refresh_at"] = earliest
+		}
 	} else if tokenInfo.ChatGPTAccountFedRAMP {
 		creds["chatgpt_account_is_fedramp"] = true
 	}
@@ -427,9 +474,17 @@ func (s *OpenAIOAuthService) BuildAccountCredentials(tokenInfo *OpenAITokenInfo)
 	return NormalizeOpenAIPersonalAccessTokenCredentials(nil, tokenInfo, creds)
 }
 
-// Stop stops the session store cleanup goroutine
+// Stop stops the session store cleanup goroutines
 func (s *OpenAIOAuthService) Stop() {
-	s.sessionStore.Stop()
+	if s.sessionStore != nil {
+		s.sessionStore.Stop()
+	}
+	if s.deviceSessionStore != nil {
+		s.deviceSessionStore.Stop()
+	}
+	if s.siwcSessionStore != nil {
+		s.siwcSessionStore.Stop()
+	}
 }
 
 func normalizeOpenAIOAuthPlatform(platform string) string {

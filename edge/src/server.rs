@@ -25,7 +25,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::admission::{AdmissionError, AdmissionGate, AdmittedStream};
-use crate::cage::{LandingCageExecutor, rewrite_url_for_credential_base_strict};
+use crate::cage::{
+    LandingCageExecutor, TlsProfile, rewrite_url_for_credential_base_with_mode,
+};
 use crate::central::{CentralClient, CredentialError, PermitError, UpstreamCredentialDto};
 use crate::config::{
     Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT, normalize_listen_addr,
@@ -39,8 +41,9 @@ use fabric_proto::{
     LinkDirection, RegisterTrunkServiceRequest, TrunkLocalTarget, TrunkProtectionMode,
 };
 use crate::identity::{
-    AntigravityBridgeMode, AntigravitySseUnwrapper, is_blocked_upstream_response_header,
-    normalize_codex_ws_client_frame, prepare_landing_http_request, prepare_landing_ws_session,
+    AntigravityBridgeMode, AntigravitySseUnwrapper, WsFrameContext,
+    is_blocked_upstream_response_header, normalize_ws_client_frame,
+    prepare_landing_http_request, prepare_landing_ws_session,
     transform_v1internal_models_response, unwrap_v1internal_unary_response,
 };
 use crate::proto::{
@@ -1758,7 +1761,7 @@ impl EdgeServer {
                     return text_response(403, "upstream credential missing authoritative base_url");
                 }
                 if !c.base_url.is_empty() {
-                    match rewrite_url_for_credential_base_strict(&up_url, &c.base_url) {
+                    match rewrite_url_for_credential_base_with_mode(&up_url, &c.base_url, &c.auth_mode) {
                         Ok(rewritten) => up_url = rewritten,
                         Err(e) => {
                             self.record_receipt(&claims, 0, 0, 403, 0, start.elapsed());
@@ -1767,7 +1770,7 @@ impl EdgeServer {
                     }
                 }
             }
-            let (up_headers, codex_ws_ctx) =
+            let (up_headers, ws_frame_ctx) =
                 match prepare_landing_ws_session(&headers, &claims, cred.as_ref()) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1886,11 +1889,15 @@ impl EdgeServer {
                             }
                         }
                         if matches!(out_op & 0x0F, 1 | 2) && !out_payload.is_empty() {
-                            if let Some(ref ws_ctx) = codex_ws_ctx {
-                                match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
+                            if let Some(ref ws_ctx) = ws_frame_ctx {
+                                match normalize_ws_client_frame(&out_payload, ws_ctx) {
                                     Ok(Some(patched)) => out_payload = patched,
                                     Ok(None) => {}
                                     Err(_) => {
+                                        let close_reason = match ws_ctx {
+                                            WsFrameContext::Codex(_) => "invalid_client_metadata",
+                                            WsFrameContext::OpenAiSiwc => "invalid_ws_frame",
+                                        };
                                         turn_gen.fetch_add(1, Ordering::AcqRel);
                                         let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
                                         if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1898,7 +1905,7 @@ impl EdgeServer {
                                         }
                                         let _ = tokio::time::timeout(Duration::from_secs(2), async {
                                             let mut cw = client_w.lock().await;
-                                            write_rfc6455_close(&mut *cw, 1008, "invalid_client_metadata", false).await
+                                            write_rfc6455_close(&mut *cw, 1008, close_reason, false).await
                                         }).await;
                                         let _ = tokio::time::timeout(
                                             Duration::from_secs(2),
@@ -2723,7 +2730,7 @@ impl EdgeServer {
                 return text_response(403, "upstream credential missing authoritative base_url");
             }
             if !c.base_url.is_empty() {
-                match rewrite_url_for_credential_base_strict(&up_url, &c.base_url) {
+                match rewrite_url_for_credential_base_with_mode(&up_url, &c.base_url, &c.auth_mode) {
                     Ok(rewritten) => up_url = rewritten,
                     Err(e) => {
                         self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
@@ -3340,7 +3347,7 @@ impl EdgeServer {
                 return text_response(403, "upstream credential missing authoritative base_url");
             }
             if !c.base_url.is_empty() {
-                match rewrite_url_for_credential_base_strict(&up_url, &c.base_url) {
+                match rewrite_url_for_credential_base_with_mode(&up_url, &c.base_url, &c.auth_mode) {
                     Ok(rewritten) => up_url = rewritten,
                     Err(e) => {
                         self.record_receipt(&claims, 0, 0, 403, 0, start.elapsed());
@@ -3349,7 +3356,7 @@ impl EdgeServer {
                 }
             }
         }
-        let (up_headers, codex_ws_ctx) =
+        let (up_headers, ws_frame_ctx) =
             match prepare_landing_ws_session(&headers, &claims, cred.as_ref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -3461,18 +3468,22 @@ impl EdgeServer {
                         }
                     }
                     if matches!(out_op & 0x0F, 1 | 2) && !out_payload.is_empty() {
-                        if let Some(ref ws_ctx) = codex_ws_ctx {
-                            match normalize_codex_ws_client_frame(&out_payload, ws_ctx) {
+                        if let Some(ref ws_ctx) = ws_frame_ctx {
+                            match normalize_ws_client_frame(&out_payload, ws_ctx) {
                                 Ok(Some(patched)) => out_payload = patched,
                                 Ok(None) => {}
                                 Err(_) => {
+                                    let close_reason = match ws_ctx {
+                                        WsFrameContext::Codex(_) => "invalid_client_metadata",
+                                        WsFrameContext::OpenAiSiwc => "invalid_ws_frame",
+                                    };
                                     turn_gen.fetch_add(1, Ordering::AcqRel);
                                     let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
                                     if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                                         let _ = t.send(());
                                     }
                                     let mut close_p = 1008u16.to_be_bytes().to_vec();
-                                    close_p.extend_from_slice(b"invalid_client_metadata");
+                                    close_p.extend_from_slice(close_reason.as_bytes());
                                     let _ = tx.try_send(Ok(Frame::data(Bytes::from(encode_ws_h2_frame(
                                         0x80 | WS_OP_CLOSE,
                                         &close_p,
@@ -3795,6 +3806,7 @@ impl EdgeServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn report_oauth_completion(
         &self,
         central: &CentralClient,
@@ -3805,6 +3817,7 @@ impl EdgeServer {
         resp_body_b64: &str,
         resp_body: &str,
         err_msg: &str,
+        error_phase: Option<&str>,
     ) {
         // Retry delivery of the already-computed result without ever re-executing the provider POST!
         for attempt in 0..3 {
@@ -3817,6 +3830,7 @@ impl EdgeServer {
                     resp_body_b64,
                     resp_body,
                     err_msg,
+                    error_phase,
                 )
                 .await
             {
@@ -3851,6 +3865,7 @@ impl EdgeServer {
                 "",
                 "ok",
                 "",
+                None,
             )
             .await;
             return;
@@ -3869,6 +3884,7 @@ impl EdgeServer {
                 "",
                 "",
                 &e.to_string(),
+                Some("pre_send"),
             )
             .await;
             return;
@@ -3888,6 +3904,7 @@ impl EdgeServer {
                         "",
                         "",
                         &format!("invalid base64: {e}"),
+                        Some("pre_send"),
                     )
                     .await;
                     return;
@@ -3908,6 +3925,7 @@ impl EdgeServer {
                 headers.insert(hn, hv);
             }
         }
+        let tls_profile = TlsProfile::for_oauth(&task.tls_profile);
         match self
             .upstream
             .do_oauth_http(
@@ -3919,6 +3937,8 @@ impl EdgeServer {
                 task.cage_epoch,
                 &task.accept_language,
                 task.follow_redirects,
+                tls_profile,
+                &task.header_order,
             )
             .await
         {
@@ -3940,12 +3960,14 @@ impl EdgeServer {
                     &b64,
                     "",
                     "",
+                    None,
                 )
                 .await;
             }
             Err(e) => {
+                let phase = e.phase();
                 warn!(
-                    "berth-edge[{}] OAuth task {} failed: {e}",
+                    "berth-edge[{}] OAuth task {} failed (phase={phase}): {e}",
                     self.cfg.node_name, task.task_id
                 );
                 self.report_oauth_completion(
@@ -3957,6 +3979,7 @@ impl EdgeServer {
                     "",
                     "",
                     &e.to_string(),
+                    Some(phase),
                 )
                 .await;
             }

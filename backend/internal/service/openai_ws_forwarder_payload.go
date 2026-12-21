@@ -33,7 +33,19 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesWSURL(account *Account) (stri
 	var targetURL string
 	switch account.Type {
 	case AccountTypeOAuth:
-		targetURL = chatgptCodexURL
+		if account.IsOpenAISIWC() {
+			if baseURL := strings.TrimSpace(account.GetCredential("base_url")); baseURL != "" {
+				validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+				if err != nil {
+					return "", err
+				}
+				targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
+			} else {
+				targetURL = openaiPlatformAPIURL
+			}
+		} else {
+			targetURL = chatgptCodexURL
+		}
 	case AccountTypeSetupToken:
 		if account.IsOpenAIOAuthLike() {
 			targetURL = chatgptCodexURL
@@ -94,13 +106,16 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	}
 
 	sessionResolution := resolveOpenAIWSSessionHeaders(c, promptCacheKey)
+	isSIWC := account != nil && account.IsOpenAISIWC()
 	if c != nil && c.Request != nil {
 		if v := strings.TrimSpace(c.Request.Header.Get("accept-language")); v != "" {
 			headers.Set("accept-language", v)
 		}
-		for _, value := range c.Request.Header.Values("x-codex-beta-features") {
-			if value = strings.TrimSpace(value); value != "" {
-				headers.Add("x-codex-beta-features", value)
+		if !isSIWC {
+			for _, value := range c.Request.Header.Values("x-codex-beta-features") {
+				if value = strings.TrimSpace(value); value != "" {
+					headers.Add("x-codex-beta-features", value)
+				}
 			}
 		}
 		for _, name := range [...]string{
@@ -110,17 +125,22 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 			"thread-id",
 			"x-client-request-id",
 		} {
+			if isSIWC && isOpenAISIWCBlockedHeader(name) {
+				continue
+			}
 			if value := c.Request.Header.Get(name); strings.TrimSpace(value) != "" {
 				headers.Set(name, value)
 			}
 		}
 	}
-	// 真实 Codex 的 WS 握手同样携带会话级 x-codex-beta-features
-	// （client.rs build_websocket_headers 复用 build_responses_headers），
-	// 客户端未声明时补成默认形态，与 HTTP 出站保持一致。放在客户端头拷贝
-	// 之外：该头是账号/会话级属性，不依赖入站请求是否存在，也避免预热与
-	// 实际请求因头差异落进不同的连接池兼容分桶。
-	applyOpenAICodexBetaFeatures(c, account, headers)
+	if !isSIWC {
+		// 真实 Codex 的 WS 握手同样携带会话级 x-codex-beta-features
+		// （client.rs build_websocket_headers 复用 build_responses_headers），
+		// 客户端未声明时补成默认形态，与 HTTP 出站保持一致。放在客户端头拷贝
+		// 之外：该头是账号/会话级属性，不依赖入站请求是否存在，也避免预热与
+		// 实际请求因头差异落进不同的连接池兼容分桶。
+		applyOpenAICodexBetaFeatures(c, account, headers)
+	}
 	// OAuth 账号：将 apiKeyID 混入 session 标识符，防止跨用户会话碰撞。
 	if account != nil && account.UsesOpenAICodexProtocol() {
 		apiKeyID := getAPIKeyIDFromContext(c)
@@ -130,7 +150,7 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 		if sessionResolution.ConversationID != "" {
 			headers.Set("conversation_id", isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), sessionResolution.ConversationID))
 		}
-	} else {
+	} else if !isSIWC {
 		if sessionResolution.SessionID != "" {
 			headers.Set("session_id", sessionResolution.SessionID)
 		}
@@ -138,14 +158,16 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 			headers.Set("conversation_id", sessionResolution.ConversationID)
 		}
 	}
-	if state := strings.TrimSpace(turnState); state != "" {
-		headers.Set(openAIWSTurnStateHeader, state)
+	if !isSIWC {
+		if state := strings.TrimSpace(turnState); state != "" {
+			headers.Set(openAIWSTurnStateHeader, state)
+		}
+		if metadata := strings.TrimSpace(turnMetadata); metadata != "" {
+			headers.Set(openAIWSTurnMetadataHeader, metadata)
+		}
+		applyCodexAccountIdentityHeaders(headers, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
+		applyStagedCodexFingerprintHeaders(c, account, headers)
 	}
-	if metadata := strings.TrimSpace(turnMetadata); metadata != "" {
-		headers.Set(openAIWSTurnMetadataHeader, metadata)
-	}
-	applyCodexAccountIdentityHeaders(headers, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
-	applyStagedCodexFingerprintHeaders(c, account, headers)
 
 	if account != nil && account.UsesOpenAICodexProtocol() {
 		if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, headers, account); err != nil {
@@ -171,7 +193,7 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 			headers.Set("user-agent", ua)
 		}
 	}
-	if s != nil && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+	if (account == nil || !account.IsOpenAISIWC()) && s != nil && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
 		headers.Set("user-agent", CodexCanonicalUserAgent())
 	}
 	// 终态收口：WS 握手与 HTTP 出站共用同一套身份语义，账号级自定义 UA 同样作为
@@ -185,8 +207,12 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	// 握手头是连接级的：按连接作用域解析变量（不含 request_id），连接池再按
 	// 上报身份分桶（见 normalizeOpenAIWSHandshakeCompatibility）。
 	account.ApplyHeaderOverrides(withHeaderOverrideConnectionScope(ctx), headers)
-	setOpenAICodexRoutingHint(headers, account, routingModel, routingServiceTier)
-	sanitizeNativeCodexHeaders(c, headers)
+	if !isSIWC {
+		setOpenAICodexRoutingHint(headers, account, routingModel, routingServiceTier)
+		sanitizeNativeCodexHeaders(c, headers)
+	} else {
+		stripOpenAISIWCBlockedHeaders(headers)
+	}
 	logOpenAIRoutingDiagnostics(
 		ctx,
 		account,
@@ -214,8 +240,12 @@ func (s *OpenAIGatewayService) buildOpenAIWSCreatePayload(reqBody map[string]any
 	}
 	payload["type"] = "response.create"
 
-	// OAuth 默认保持 store=false，避免误依赖服务端历史。
-	if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+	// SIWC enforces store=false and stream=true independently of UsesOpenAICodexProtocol.
+	if account != nil && account.IsOpenAISIWC() {
+		payload["stream"] = true
+		payload["store"] = false
+	} else if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+		// OAuth 默认保持 store=false，避免误依赖服务端历史。
 		payload["store"] = false
 	}
 	return payload
@@ -285,7 +315,7 @@ func (s *OpenAIGatewayService) isOpenAIWSStoreRecoveryAllowed(account *Account) 
 }
 
 func (s *OpenAIGatewayService) isOpenAIWSStoreDisabledInRequest(reqBody map[string]any, account *Account) bool {
-	if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+	if account != nil && (account.IsOpenAISIWC() || (account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account))) {
 		return true
 	}
 	if len(reqBody) == 0 {
@@ -303,7 +333,7 @@ func (s *OpenAIGatewayService) isOpenAIWSStoreDisabledInRequest(reqBody map[stri
 }
 
 func (s *OpenAIGatewayService) isOpenAIWSStoreDisabledInRequestRaw(reqBody []byte, account *Account) bool {
-	if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+	if account != nil && (account.IsOpenAISIWC() || (account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account))) {
 		return true
 	}
 	if len(reqBody) == 0 {

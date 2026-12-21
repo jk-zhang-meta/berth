@@ -14,8 +14,12 @@ import (
 )
 
 const (
-	// PresetClaudeOAuthAxios115 matches CPA axios/1.15.2 Claude OAuth wire order (7/8 headers).
+	// PresetClaudeOAuthAxios115 matches legacy Node 24 axios/1.15.2 Claude OAuth wire order (Host first).
 	PresetClaudeOAuthAxios115 = "claude_oauth_axios_1_15"
+	// PresetClaudeOAuthAxios115Bun matches CPA v8.1.33 Bun 1.5.0 / axios/1.15.2 Claude OAuth token POST wire order.
+	PresetClaudeOAuthAxios115Bun = "claude_oauth_axios_1_15_bun"
+	// PresetClaudeOAuthProfileGet matches CPA v8.1.33 Bun 1.5.0 / axios/1.15.2 Claude OAuth companion GET wire order.
+	PresetClaudeOAuthProfileGet = "claude_oauth_profile_get"
 	// PresetClaudeMessagesV2 matches CPA Claude Code /v1/messages wire order (22 headers).
 	PresetClaudeMessagesV2 = "claude_messages_v2"
 	// PresetClaudeCountTokensV2 matches CPA Claude Code /v1/messages/count_tokens wire order (21 headers).
@@ -54,6 +58,31 @@ var presetHeaderOrders = map[string][]string{
 		"Accept-Language",
 		"Content-Length",
 		"Accept-Encoding",
+		"Connection",
+	},
+	// 7 exact wire slots for CPA v8.1.33 Bun 1.5.0 / axios/1.15.2 Claude OAuth token POST
+	// (Host emitted immediately before Connection, matching Bun's HTTP/1.1 writer).
+	PresetClaudeOAuthAxios115Bun: {
+		"Accept",
+		"Content-Type",
+		"User-Agent",
+		"Content-Length",
+		"Accept-Encoding",
+		"Host",
+		"Connection",
+	},
+	// 8 exact wire slots for CPA v8.1.33 Bun 1.5.0 / axios/1.15.2 Claude OAuth companion GETs
+	// (/api/oauth/profile and /api/oauth/claude_cli/roles). When Content-Type is omitted,
+	// remaining headers stay in exact Accept -> Authorization -> Cache-Control -> User-Agent ->
+	// Accept-Encoding -> Host -> Connection order.
+	PresetClaudeOAuthProfileGet: {
+		"Accept",
+		"Content-Type",
+		"Authorization",
+		"Cache-Control",
+		"User-Agent",
+		"Accept-Encoding",
+		"Host",
 		"Connection",
 	},
 	// 22 exact wire slots for Claude Code /v1/messages.

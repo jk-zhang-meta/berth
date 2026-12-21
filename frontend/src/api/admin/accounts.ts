@@ -823,6 +823,73 @@ export async function refreshOpenAIToken(
   return data
 }
 
+export interface OpenAIDeviceAuthStartResponse {
+  session_id: string
+  verification_url: string
+  user_code: string
+  interval: number
+  expires_in: number
+  expires_at: number
+}
+
+export interface OpenAIDeviceAuthPollResponse {
+  status: 'pending' | 'complete' | 'expired'
+  interval?: number
+  token_info?: Record<string, unknown>
+}
+
+export interface OpenAISIWCAuthURLResponse {
+  auth_url: string
+  session_id: string
+  state: string
+  device_id: string
+  is_reauth: boolean
+}
+
+export async function startOpenAIDeviceAuth(
+  payload: { proxy_id?: number } = {},
+  endpoint: string = '/admin/openai/device-auth/start'
+): Promise<OpenAIDeviceAuthStartResponse> {
+  const { data } = await apiClient.post<OpenAIDeviceAuthStartResponse>(endpoint, payload)
+  return data
+}
+
+export async function pollOpenAIDeviceAuth(
+  payload: { session_id: string; proxy_id?: number },
+  endpoint: string = '/admin/openai/device-auth/poll'
+): Promise<OpenAIDeviceAuthPollResponse> {
+  const { data } = await apiClient.post<OpenAIDeviceAuthPollResponse>(endpoint, payload)
+  return data
+}
+
+export async function generateOpenAISIWCAuthUrl(
+  payload: {
+    proxy_id?: number
+    redirect_uri?: string
+    agent_name_hint?: string
+    account_id?: number
+  } = {},
+  endpoint: string = '/admin/openai/siwc/generate-auth-url'
+): Promise<OpenAISIWCAuthURLResponse> {
+  const { data } = await apiClient.post<OpenAISIWCAuthURLResponse>(endpoint, payload)
+  return data
+}
+
+export async function exchangeOpenAISIWCCode(
+  payload: {
+    session_id: string
+    code: string
+    state: string
+    client_id?: string
+    redirect_uri?: string
+    proxy_id?: number
+  },
+  endpoint: string = '/admin/openai/siwc/exchange-code'
+): Promise<Record<string, unknown>> {
+  const { data } = await apiClient.post<Record<string, unknown>>(endpoint, payload)
+  return data
+}
+
 /**
  * Batch operation result type
  */
@@ -1212,6 +1279,10 @@ export const accountsAPI = {
   generateAuthUrl,
   exchangeCode,
   refreshOpenAIToken,
+  startOpenAIDeviceAuth,
+  pollOpenAIDeviceAuth,
+  generateOpenAISIWCAuthUrl,
+  exchangeOpenAISIWCCode,
   batchCreate,
   batchUpdateCredentials,
   bulkUpdate,

@@ -97,6 +97,38 @@ func (s *SessionStore) Delete(sessionID string) {
 	delete(s.sessions, sessionID)
 }
 
+// TryConsume atomically removes and returns an active (non-expired) session.
+// At most one concurrent caller can observe (session, true) for a given sessionID,
+// preventing parallel ExchangeCode replay.
+func (s *SessionStore) TryConsume(sessionID string) (*OAuthSession, bool) {
+	session, ok, _ := s.TryConsumeIf(sessionID, nil)
+	return session, ok
+}
+
+// TryConsumeIf atomically validates and consumes an active (non-expired) session
+// under the store lock. If check returns a non-nil error, the session remains
+// stored and (nil, true, err) is returned so callers can distinguish validation
+// failures from missing/expired sessions.
+func (s *SessionStore) TryConsumeIf(sessionID string, check func(*OAuthSession) error) (*OAuthSession, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[sessionID]
+	if !ok {
+		return nil, false, nil
+	}
+	if time.Since(session.CreatedAt) > SessionTTL {
+		delete(s.sessions, sessionID)
+		return nil, false, nil
+	}
+	if check != nil {
+		if err := check(session); err != nil {
+			return nil, true, err
+		}
+	}
+	delete(s.sessions, sessionID)
+	return session, true, nil
+}
+
 // cleanup removes expired sessions periodically
 func (s *SessionStore) cleanup() {
 	ticker := time.NewTicker(5 * time.Minute)

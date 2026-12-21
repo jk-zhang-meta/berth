@@ -249,6 +249,28 @@ type EdgeFailoverResponse struct {
 	RecommendedCohort *CageRebindOffer     `json:"recommended_cohort,omitempty"`
 }
 
+const (
+	EdgeOAuthErrorPhasePreSend  = "pre_send"
+	EdgeOAuthErrorPhasePostSend = "post_send"
+)
+
+// EdgeOAuthCancelOutcome classifies the atomic state observed by ResolveOrCancelOAuthTask
+// when a waiting caller cancels or times out on an in-flight Edge OAuth task.
+type EdgeOAuthCancelOutcome string
+
+const (
+	// EdgeOAuthCancelAlreadyCompleted means the task was already terminal ("completed" or
+	// "failed") before cancellation; callers MUST inspect the returned snapshot instead of
+	// discarding a completed refresh response.
+	EdgeOAuthCancelAlreadyCompleted EdgeOAuthCancelOutcome = "already_completed"
+	// EdgeOAuthCancelProvenUnclaimed means the task was still "pending" or "verifying" in
+	// Central before being handed to any Edge node, and was atomically removed and cancelled.
+	EdgeOAuthCancelProvenUnclaimed EdgeOAuthCancelOutcome = "proven_unclaimed"
+	// EdgeOAuthCancelClaimedUnknown means the task was already claimed by an Edge node (or
+	// no longer present in the index), so upstream receipt is ambiguous and callers MUST fail closed.
+	EdgeOAuthCancelClaimedUnknown EdgeOAuthCancelOutcome = "claimed_unknown"
+)
+
 // EdgeOAuthTask represents a Central-dispatched OAuth/refresh/probe task executed
 // strictly by the bound Landing node so Central never contacts AI provider IPs.
 type EdgeOAuthTask struct {
@@ -257,6 +279,8 @@ type EdgeOAuthTask struct {
 	AccountID       int64               `json:"account_id"`
 	CageEpoch       int64               `json:"cage_epoch,omitempty"`
 	AcceptLanguage  string              `json:"accept_language,omitempty"`
+	TLSProfile      string              `json:"tls_profile,omitempty"`
+	HeaderOrder     []string            `json:"header_order,omitempty"`
 	Kind            string              `json:"kind"` // oauth_exchange | token_refresh | health_probe
 	TargetURL       string              `json:"target_url"`
 	Method          string              `json:"method"`
@@ -270,6 +294,7 @@ type EdgeOAuthTask struct {
 	RespBody        string              `json:"resp_body,omitempty"`
 	RespBodyBase64  string              `json:"resp_body_base64,omitempty"`
 	Error           string              `json:"error,omitempty"`
+	ErrorPhase      string              `json:"error_phase,omitempty"`
 	CreatedAt       time.Time           `json:"created_at"`
 	ClaimedAt       time.Time           `json:"-"`
 	CompletedAt     time.Time           `json:"-"`
@@ -1516,6 +1541,61 @@ func (s *BerthEdgeLeaseService) reapExpiredOAuthTasksLocked(now time.Time) {
 	}
 }
 
+func cloneEdgeOAuthTask(t *EdgeOAuthTask) EdgeOAuthTask {
+	if t == nil {
+		return EdgeOAuthTask{}
+	}
+	cp := *t
+	if len(t.HeaderOrder) > 0 {
+		cp.HeaderOrder = make([]string, len(t.HeaderOrder))
+		copy(cp.HeaderOrder, t.HeaderOrder)
+	}
+	if len(t.Headers) > 0 {
+		hdrCopy := make(map[string]string, len(t.Headers))
+		for k, v := range t.Headers {
+			hdrCopy[k] = v
+		}
+		cp.Headers = hdrCopy
+	}
+	if len(t.RespHeaders) > 0 {
+		respHdrCopy := make(map[string][]string, len(t.RespHeaders))
+		for k, vals := range t.RespHeaders {
+			valCopy := make([]string, len(vals))
+			copy(valCopy, vals)
+			respHdrCopy[k] = valCopy
+		}
+		cp.RespHeaders = respHdrCopy
+	}
+	return cp
+}
+
+func purgeEdgeOAuthTaskSecretsLocked(t *EdgeOAuthTask) {
+	if t == nil {
+		return
+	}
+	t.Headers = nil
+	t.BodyBase64 = ""
+	t.RespHeaders = nil
+	t.RespBody = ""
+	t.RespBodyBase64 = ""
+}
+
+func (s *BerthEdgeLeaseService) removePendingOAuthTaskFromNodeLocked(nodeID int64, taskID string) {
+	if list := s.oauthTasksByNode[nodeID]; len(list) > 0 {
+		kept := list[:0]
+		for _, item := range list {
+			if item != nil && item.TaskID != taskID && item.Status == "pending" {
+				kept = append(kept, item)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.oauthTasksByNode, nodeID)
+		} else {
+			s.oauthTasksByNode[nodeID] = kept
+		}
+	}
+}
+
 // EnqueueOAuthTask queues an upstream OAuth/refresh/probe task for execution strictly by nodeID.
 func (s *BerthEdgeLeaseService) EnqueueOAuthTask(task EdgeOAuthTask) EdgeOAuthTask {
 	if task.TaskID == "" {
@@ -1528,12 +1608,13 @@ func (s *BerthEdgeLeaseService) EnqueueOAuthTask(task EdgeOAuthTask) EdgeOAuthTa
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
-	cp := task
+	cp := cloneEdgeOAuthTask(&task)
 	s.mu.Lock()
 	s.reapExpiredOAuthTasksLocked(now)
 	if len(s.oauthTasksByNode[task.NodeID]) >= maxPendingOAuthTasksPerNode {
 		cp.Status = "failed"
 		cp.Error = "edge landing OAuth task queue full"
+		cp.ErrorPhase = EdgeOAuthErrorPhasePreSend
 		cp.CompletedAt = now
 		s.mu.Unlock()
 		return cp
@@ -1546,7 +1627,7 @@ func (s *BerthEdgeLeaseService) EnqueueOAuthTask(task EdgeOAuthTask) EdgeOAuthTa
 	if _, exists := s.oauthWaiters[task.TaskID]; !exists {
 		s.oauthWaiters[task.TaskID] = make(chan struct{})
 	}
-	ret := cp // Copy before releasing lock so concurrent completion cannot race.
+	ret := cloneEdgeOAuthTask(&cp) // Deep copy before releasing lock so concurrent completion cannot race.
 	s.notifyNodeOAuthLocked(task.NodeID)
 	s.mu.Unlock()
 	return ret
@@ -1563,6 +1644,15 @@ func (s *BerthEdgeLeaseService) ListPendingOAuthTasks(nodeID int64) []EdgeOAuthT
 // live account-to-node binding BEFORE releasing any secret-bearing task body so a
 // mid-queue proxy rebind or revocation NEVER leaks secrets to a former Landing node.
 func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNode(ctx context.Context, nodeID int64) []EdgeOAuthTask {
+	type claimVerifyTarget struct {
+		task      *EdgeOAuthTask
+		taskID    string
+		accountID int64
+		claimID   string
+	}
+
+	authVerifier, hasVerifier := s.store.(edgeLandingOAuthAuthVerifier)
+
 	s.mu.Lock()
 	now := time.Now()
 	s.reapExpiredOAuthTasksLocked(now)
@@ -1571,17 +1661,30 @@ func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNode(ctx context.Context
 		s.mu.Unlock()
 		return []EdgeOAuthTask{}
 	}
-	candidates := make([]*EdgeOAuthTask, 0, min(len(list), maxClaimOAuthTaskBatch))
+	out := make([]EdgeOAuthTask, 0, min(len(list), maxClaimOAuthTaskBatch))
+	toVerify := make([]claimVerifyTarget, 0, min(len(list), maxClaimOAuthTaskBatch))
 	remaining := make([]*EdgeOAuthTask, 0, len(list))
+	claimedCount := 0
 	for _, t := range list {
 		if t == nil || t.Status != "pending" {
 			continue
 		}
-		if len(candidates) < maxClaimOAuthTaskBatch {
-			t.Status = "claimed"
+		if claimedCount < maxClaimOAuthTaskBatch {
 			t.ClaimID = uuid.NewString()
-			t.ClaimedAt = now
-			candidates = append(candidates, t)
+			claimedCount++
+			if hasVerifier && t.AccountID > 0 {
+				t.Status = "verifying"
+				toVerify = append(toVerify, claimVerifyTarget{
+					task:      t,
+					taskID:    t.TaskID,
+					accountID: t.AccountID,
+					claimID:   t.ClaimID,
+				})
+			} else {
+				t.Status = "claimed"
+				t.ClaimedAt = now
+				out = append(out, cloneEdgeOAuthTask(t))
+			}
 		} else {
 			remaining = append(remaining, t)
 		}
@@ -1593,26 +1696,33 @@ func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNode(ctx context.Context
 	}
 	s.mu.Unlock()
 
-	authVerifier, hasVerifier := s.store.(edgeLandingOAuthAuthVerifier)
-	out := make([]EdgeOAuthTask, 0, len(candidates))
-	for _, t := range candidates {
-		if hasVerifier && t.AccountID > 0 {
-			if aErr := authVerifier.VerifyAccountEdgeLandingAuthorization(ctx, t.AccountID, nodeID); aErr != nil {
-				s.mu.Lock()
-				t.Status = "failed"
-				t.Error = fmt.Sprintf("landing node %d no longer authorized for account %d at claim time: %v", nodeID, t.AccountID, aErr)
-				t.Headers = nil
-				t.BodyBase64 = ""
-				t.CompletedAt = time.Now()
-				if ch, ok := s.oauthWaiters[t.TaskID]; ok {
-					close(ch)
-					delete(s.oauthWaiters, t.TaskID)
-				}
-				s.mu.Unlock()
-				continue
-			}
+	for _, c := range toVerify {
+		aErr := authVerifier.VerifyAccountEdgeLandingAuthorization(ctx, c.accountID, nodeID)
+		s.mu.Lock()
+		cur, ok := s.oauthTaskIndex[c.taskID]
+		if !ok || cur != c.task || cur.Status != "verifying" || cur.ClaimID != c.claimID {
+			// Task was concurrently cancelled, reaped, or otherwise moved out of "verifying" while verifying authorization.
+			s.mu.Unlock()
+			continue
 		}
-		out = append(out, *t)
+		if aErr != nil {
+			cur.Status = "failed"
+			cur.Error = fmt.Sprintf("landing node %d no longer authorized for account %d at claim time: %v", nodeID, c.accountID, aErr)
+			cur.ErrorPhase = EdgeOAuthErrorPhasePreSend
+			cur.Headers = nil
+			cur.BodyBase64 = ""
+			cur.CompletedAt = time.Now()
+			if ch, exists := s.oauthWaiters[c.taskID]; exists {
+				close(ch)
+				delete(s.oauthWaiters, c.taskID)
+			}
+			s.mu.Unlock()
+			continue
+		}
+		cur.Status = "claimed"
+		cur.ClaimedAt = time.Now()
+		out = append(out, cloneEdgeOAuthTask(cur))
+		s.mu.Unlock()
 	}
 	return out
 }
@@ -1632,6 +1742,20 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskFull(
 	respHeaders map[string][]string,
 	errMsg string,
 ) (*EdgeOAuthTask, error) {
+	return s.CompleteOAuthTaskWithPhase(nodeID, taskID, claimID, statusCode, respBody, respBodyBase64, respHeaders, errMsg, "")
+}
+
+// CompleteOAuthTaskWithPhase records the Landing node's execution result along with its
+// failure phase (`pre_send` vs `post_send`), binds completion to claimID when present,
+// and purges request secrets immediately.
+func (s *BerthEdgeLeaseService) CompleteOAuthTaskWithPhase(
+	nodeID int64,
+	taskID, claimID string,
+	statusCode int,
+	respBody, respBodyBase64 string,
+	respHeaders map[string][]string,
+	errMsg, errorPhase string,
+) (*EdgeOAuthTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.oauthTaskIndex[taskID]
@@ -1641,16 +1765,28 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskFull(
 	if t.ClaimID != "" && claimID != "" && t.ClaimID != claimID {
 		return nil, ErrEdgeLeaseForbidden
 	}
+	if t.Status == "verifying" {
+		return nil, ErrEdgeLeaseForbidden
+	}
 	// Terminal completion is strictly idempotent: never overwrite the first terminal result.
 	if t.Status == "completed" || t.Status == "failed" {
-		cp := *t
+		cp := cloneEdgeOAuthTask(t)
 		return &cp, nil
 	}
 	if errMsg != "" {
 		t.Status = "failed"
 		t.Error = errMsg
+		switch strings.ToLower(strings.TrimSpace(errorPhase)) {
+		case EdgeOAuthErrorPhasePreSend:
+			t.ErrorPhase = EdgeOAuthErrorPhasePreSend
+		case EdgeOAuthErrorPhasePostSend:
+			t.ErrorPhase = EdgeOAuthErrorPhasePostSend
+		default:
+			t.ErrorPhase = ""
+		}
 	} else {
 		t.Status = "completed"
+		t.ErrorPhase = ""
 	}
 	t.StatusCode = statusCode
 	t.RespBody = respBody
@@ -1672,7 +1808,7 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskFull(
 		close(ch)
 		delete(s.oauthWaiters, taskID)
 	}
-	cp := *t
+	cp := cloneEdgeOAuthTask(t)
 	return &cp, nil
 }
 
@@ -1685,50 +1821,114 @@ func (s *BerthEdgeLeaseService) ConsumeOAuthTask(taskID string) (EdgeOAuthTask, 
 	if !ok || t == nil {
 		return EdgeOAuthTask{}, false
 	}
-	snap := *t
-	t.Headers = nil
-	t.BodyBase64 = ""
-	t.RespHeaders = nil
-	t.RespBody = ""
-	t.RespBodyBase64 = ""
+	snap := cloneEdgeOAuthTask(t)
+	purgeEdgeOAuthTaskSecretsLocked(t)
 	delete(s.oauthTaskIndex, taskID)
 	delete(s.oauthWaiters, taskID)
 	return snap, true
 }
 
+// ResolveOrCancelOAuthTask atomically inspects taskID under s.mu.Lock():
+//   - If already terminal ("completed" or "failed"): returns a full snapshot BEFORE
+//     purging secrets and removes it from the active index (EdgeOAuthCancelAlreadyCompleted)
+//     so an already-completed token refresh is NEVER discarded on timeout race.
+//   - If still "pending" or "verifying": transitions to "failed" (pre_send), removes from the
+//     node queue, and purges secrets (EdgeOAuthCancelProvenUnclaimed), because the task was
+//     NEVER handed to any Edge node.
+//   - If already "claimed" (or missing): transitions to "failed" and purges secrets
+//     (EdgeOAuthCancelClaimedUnknown) so callers fail closed.
+func (s *BerthEdgeLeaseService) ResolveOrCancelOAuthTask(nodeID int64, taskID, reason string) (EdgeOAuthTask, EdgeOAuthCancelOutcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.oauthTaskIndex[taskID]
+	if !ok || t == nil {
+		if ch, exists := s.oauthWaiters[taskID]; exists {
+			close(ch)
+			delete(s.oauthWaiters, taskID)
+		}
+		s.removePendingOAuthTaskFromNodeLocked(nodeID, taskID)
+		return EdgeOAuthTask{}, EdgeOAuthCancelClaimedUnknown
+	}
+
+	switch t.Status {
+	case "completed", "failed":
+		snap := cloneEdgeOAuthTask(t)
+		purgeEdgeOAuthTaskSecretsLocked(t)
+		if ch, exists := s.oauthWaiters[taskID]; exists {
+			close(ch)
+			delete(s.oauthWaiters, taskID)
+		}
+		s.removePendingOAuthTaskFromNodeLocked(t.NodeID, taskID)
+		if nodeID != t.NodeID {
+			s.removePendingOAuthTaskFromNodeLocked(nodeID, taskID)
+		}
+		delete(s.oauthTaskIndex, taskID)
+		return snap, EdgeOAuthCancelAlreadyCompleted
+
+	case "pending", "verifying":
+		t.Status = "failed"
+		t.Error = reason
+		t.ErrorPhase = EdgeOAuthErrorPhasePreSend
+		t.CompletedAt = time.Now()
+		purgeEdgeOAuthTaskSecretsLocked(t)
+		if ch, exists := s.oauthWaiters[taskID]; exists {
+			close(ch)
+			delete(s.oauthWaiters, taskID)
+		}
+		s.removePendingOAuthTaskFromNodeLocked(t.NodeID, taskID)
+		if nodeID != t.NodeID {
+			s.removePendingOAuthTaskFromNodeLocked(nodeID, taskID)
+		}
+		return cloneEdgeOAuthTask(t), EdgeOAuthCancelProvenUnclaimed
+
+	default:
+		// "claimed" or any unexpected non-terminal state: fail closed.
+		t.Status = "failed"
+		t.Error = reason
+		t.ErrorPhase = EdgeOAuthErrorPhasePostSend
+		t.CompletedAt = time.Now()
+		purgeEdgeOAuthTaskSecretsLocked(t)
+		if ch, exists := s.oauthWaiters[taskID]; exists {
+			close(ch)
+			delete(s.oauthWaiters, taskID)
+		}
+		s.removePendingOAuthTaskFromNodeLocked(t.NodeID, taskID)
+		if nodeID != t.NodeID {
+			s.removePendingOAuthTaskFromNodeLocked(nodeID, taskID)
+		}
+		return cloneEdgeOAuthTask(t), EdgeOAuthCancelClaimedUnknown
+	}
+}
+
 // CancelOAuthTask marks an expired/cancelled task as failed and purges its secrets from memory.
+// Already-completed tasks are never wiped so a concurrent consumer can still commit them.
 func (s *BerthEdgeLeaseService) CancelOAuthTask(nodeID int64, taskID, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t, ok := s.oauthTaskIndex[taskID]; ok && t != nil {
-		if t.Status == "pending" || t.Status == "claimed" {
+		switch t.Status {
+		case "pending", "verifying":
 			t.Status = "failed"
 			t.Error = reason
+			t.ErrorPhase = EdgeOAuthErrorPhasePreSend
 			t.CompletedAt = time.Now()
+			purgeEdgeOAuthTaskSecretsLocked(t)
+		case "claimed":
+			t.Status = "failed"
+			t.Error = reason
+			t.ErrorPhase = EdgeOAuthErrorPhasePostSend
+			t.CompletedAt = time.Now()
+			purgeEdgeOAuthTaskSecretsLocked(t)
+		case "completed", "failed":
+			// Preserve terminal result so an in-flight consumer does not lose a completed refresh.
+			return
 		}
-		t.Headers = nil
-		t.BodyBase64 = ""
-		t.RespHeaders = nil
-		t.RespBody = ""
-		t.RespBodyBase64 = ""
 	}
 	if ch, ok := s.oauthWaiters[taskID]; ok {
 		close(ch)
 		delete(s.oauthWaiters, taskID)
 	}
-	if list := s.oauthTasksByNode[nodeID]; len(list) > 0 {
-		kept := list[:0]
-		for _, t := range list {
-			if t != nil && t.TaskID != taskID && t.Status == "pending" {
-				kept = append(kept, t)
-			}
-		}
-		if len(kept) == 0 {
-			delete(s.oauthTasksByNode, nodeID)
-		} else {
-			s.oauthTasksByNode[nodeID] = kept
-		}
-	}
+	s.removePendingOAuthTaskFromNodeLocked(nodeID, taskID)
 }
 
 // ---------- PostgreSQL BerthEdgeLeaseStore ----------

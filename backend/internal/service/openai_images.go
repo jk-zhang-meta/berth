@@ -753,6 +753,9 @@ func (s *OpenAIGatewayService) ForwardImages(
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
+	if account != nil && account.IsOpenAISIWC() {
+		return nil, fmt.Errorf("openai images endpoint is not supported for SIWC accounts")
+	}
 	switch account.Type {
 	case AccountTypeAPIKey:
 		return s.forwardOpenAIImagesAPIKey(ctx, c, account, body, parsed, channelMappedModel)

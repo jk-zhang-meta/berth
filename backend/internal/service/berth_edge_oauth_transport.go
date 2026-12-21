@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,10 +19,99 @@ import (
 )
 
 const (
+	EdgeOAuthTLSProfileClaudeH1NoALPN = "claude_oauth_h1_no_alpn"
+	EdgeOAuthTLSProfileOpenAIH1       = "openai_oauth_h1"
+	EdgeOAuthTLSProfileAntigravityH1  = "antigravity_oauth_h1"
+
 	edgeInternalHostSuffix  = ".edge.internal"
 	maxEdgeOAuthRequestBody = 4 * 1024 * 1024
 	defaultEdgeOAuthTimeout = 35 * time.Second
 )
+
+type edgeOAuthAccountIDCtxKey struct{}
+type edgeOAuthRequestProfileCtxKey struct{}
+
+type edgeOAuthRequestProfile struct {
+	tlsProfile  string
+	headerOrder []string
+}
+
+// WithEdgeOAuthAccountID attaches an authoritative accountID onto ctx so Edge landing
+// OAuth transports created without an explicit accountID still enforce Central-side
+// authorization, cage quarantine checks, and isolated TLS/cage routing.
+func WithEdgeOAuthAccountID(ctx context.Context, accountID int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if accountID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, edgeOAuthAccountIDCtxKey{}, accountID)
+}
+
+// EdgeOAuthAccountIDFromContext extracts the accountID attached via WithEdgeOAuthAccountID.
+func EdgeOAuthAccountIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if id, ok := ctx.Value(edgeOAuthAccountIDCtxKey{}).(int64); ok && id > 0 {
+		return id
+	}
+	return 0
+}
+
+// WithEdgeOAuthRequestProfile attaches the upstream TLS profile and header order onto ctx
+// so Edge landing nodes apply the provider-specific H1/TLS fingerprint for OAuth requests.
+func WithEdgeOAuthRequestProfile(ctx context.Context, tlsProfile string, headerOrder []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var orderCopy []string
+	if len(headerOrder) > 0 {
+		orderCopy = make([]string, 0, len(headerOrder))
+		for _, h := range headerOrder {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				orderCopy = append(orderCopy, trimmed)
+			}
+		}
+	}
+	return context.WithValue(ctx, edgeOAuthRequestProfileCtxKey{}, edgeOAuthRequestProfile{
+		tlsProfile:  strings.TrimSpace(tlsProfile),
+		headerOrder: orderCopy,
+	})
+}
+
+// EdgeOAuthRequestProfileFromContext extracts the TLS profile and defensive copy of headerOrder
+// attached via WithEdgeOAuthRequestProfile.
+func EdgeOAuthRequestProfileFromContext(ctx context.Context) (tlsProfile string, headerOrder []string) {
+	if ctx == nil {
+		return "", nil
+	}
+	p, ok := ctx.Value(edgeOAuthRequestProfileCtxKey{}).(edgeOAuthRequestProfile)
+	if !ok {
+		return "", nil
+	}
+	if len(p.headerOrder) > 0 {
+		headerOrder = make([]string, len(p.headerOrder))
+		copy(headerOrder, p.headerOrder)
+	}
+	return p.tlsProfile, headerOrder
+}
+
+type edgeNodeOAuthCapabilityMeta struct {
+	OAuthH1Isolated bool `json:"oauth_h1_isolated"`
+}
+
+func edgeNodeSupportsIsolatedOAuthH1(node *EdgeNode) bool {
+	if node == nil || len(node.Meta) == 0 {
+		return false
+	}
+	var meta edgeNodeOAuthCapabilityMeta
+	if err := json.Unmarshal(node.Meta, &meta); err != nil {
+		return false
+	}
+	return meta.OAuthH1Isolated
+}
 
 var (
 	defaultEdgeLeaseMu  sync.RWMutex
@@ -187,9 +276,16 @@ type edgeLandingRoundTripper struct {
 func (rt *edgeLandingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	svc := getDefaultEdgeLeaseService()
 	if svc == nil {
-		return nil, fmt.Errorf("edge landing proxy %q unavailable: BerthEdgeLeaseService not registered", rt.nodeName)
+		return nil, fmt.Errorf("%w: edge landing proxy %q unavailable: BerthEdgeLeaseService not registered", ErrRefreshPreSend, rt.nodeName)
 	}
-	return svc.ExecuteOAuthTaskSyncForAccount(req.Context(), rt.nodeName, rt.accountID, req)
+	if req == nil {
+		return nil, fmt.Errorf("%w: edge landing OAuth request is nil", ErrRefreshPreSend)
+	}
+	accountID := rt.accountID
+	if accountID <= 0 {
+		accountID = EdgeOAuthAccountIDFromContext(req.Context())
+	}
+	return svc.ExecuteOAuthTaskSyncForAccount(req.Context(), rt.nodeName, accountID, req)
 }
 
 // WaitPendingOAuthTasks returns any pending OAuth tasks for nodeID immediately, or
@@ -248,43 +344,66 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSync(ctx context.Context, nodeNa
 // without internal redirect following so the Go caller enforces its own redirect policy.
 func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Context, nodeName string, accountID int64, req *http.Request) (*http.Response, error) {
 	if s == nil || s.zones == nil {
-		return nil, errors.New("edge landing OAuth dispatch unavailable")
+		return nil, fmt.Errorf("%w: edge landing OAuth dispatch unavailable", ErrRefreshPreSend)
 	}
 	if req == nil || req.URL == nil || strings.TrimSpace(req.URL.Host) == "" {
-		return nil, errors.New("edge landing OAuth request missing target URL")
+		return nil, fmt.Errorf("%w: edge landing OAuth request missing target URL", ErrRefreshPreSend)
+	}
+	if accountID <= 0 {
+		accountID = EdgeOAuthAccountIDFromContext(ctx)
+		if accountID <= 0 {
+			accountID = EdgeOAuthAccountIDFromContext(req.Context())
+		}
 	}
 	nodes, err := s.zones.ListNodes(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("lookup edge landing node %q: %w", nodeName, err)
+		return nil, fmt.Errorf("%w: lookup edge landing node %q: %w", ErrRefreshPreSend, nodeName, err)
 	}
 	targetNode := findEdgeLandingNode(nodes, nodeName)
 	if targetNode == nil {
-		return nil, fmt.Errorf("edge landing node %q not found", nodeName)
+		return nil, fmt.Errorf("%w: edge landing node %q not found", ErrRefreshPreSend, nodeName)
 	}
 	if targetNode.Status != EdgeNodeStatusActive && targetNode.Status != EdgeNodeStatusDraining {
-		return nil, fmt.Errorf("edge landing node %q is %s (must be active)", nodeName, targetNode.Status)
+		return nil, fmt.Errorf("%w: edge landing node %q is %s (must be active)", ErrRefreshPreSend, nodeName, targetNode.Status)
 	}
 	if !targetNode.HasRole(EdgeRoleLanding) && !targetNode.HasRole(EdgeRoleCompat) {
-		return nil, fmt.Errorf("edge landing node %q does not have landing role", nodeName)
+		return nil, fmt.Errorf("%w: edge landing node %q does not have landing role", ErrRefreshPreSend, nodeName)
 	}
 	var cageEpoch int64
 	var cageLocale string
 	if accountID > 0 {
 		if authVerifier, ok := s.store.(edgeLandingOAuthAuthVerifier); ok {
 			if err := authVerifier.VerifyAccountEdgeLandingAuthorization(ctx, accountID, targetNode.ID); err != nil {
-				return nil, fmt.Errorf("edge landing OAuth authorization denied for account %d on node %d: %w", accountID, targetNode.ID, err)
+				return nil, fmt.Errorf("%w: edge landing OAuth authorization denied for account %d on node %d: %w", ErrRefreshPreSend, accountID, targetNode.ID, err)
 			}
 		}
 		if cageResolver, ok := s.store.(edgeLeaseAccountCageResolver); ok {
 			_, dbEpoch, gateState, _, _, dbLocale, found, cErr := cageResolver.ResolveAccountCageState(ctx, accountID)
-			if cErr == nil && found {
+			if cErr != nil {
+				return nil, fmt.Errorf("%w: resolve cage state for account %d: %w", ErrRefreshPreSend, accountID, cErr)
+			}
+			if found {
 				if gateState == CageGateStateQuarantined || gateState == CageGateStateClosed {
-					return nil, fmt.Errorf("edge landing OAuth denied for account %d: cage is %s", accountID, gateState)
+					return nil, fmt.Errorf("%w: edge landing OAuth denied for account %d: cage is %s", ErrRefreshPreSend, accountID, gateState)
 				}
 				cageEpoch = dbEpoch
 				cageLocale = strings.TrimSpace(dbLocale)
 			}
 		}
+	}
+
+	// P0 Rolling-Upgrade Gate: only transmit non-zero CageEpoch on the wire when
+	// the target Edge node advertises `oauth_h1_isolated: true`. Legacy 2.4.0 nodes
+	// receive CageEpoch=0 so they stay on their safe single-use non-pooled H1 path
+	// and never activate pooled H2 double-POST during rollout.
+	wireCageEpoch := int64(0)
+	if edgeNodeSupportsIsolatedOAuthH1(targetNode) {
+		wireCageEpoch = cageEpoch
+	}
+
+	tlsProfile, headerOrder := EdgeOAuthRequestProfileFromContext(ctx)
+	if tlsProfile == "" && len(headerOrder) == 0 {
+		tlsProfile, headerOrder = EdgeOAuthRequestProfileFromContext(req.Context())
 	}
 
 	var bodyBytes []byte
@@ -293,10 +412,10 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		bodyBytes, rErr = io.ReadAll(io.LimitReader(req.Body, maxEdgeOAuthRequestBody+1))
 		_ = req.Body.Close()
 		if rErr != nil {
-			return nil, fmt.Errorf("read OAuth request body: %w", rErr)
+			return nil, fmt.Errorf("%w: read OAuth request body: %w", ErrRefreshPreSend, rErr)
 		}
 		if len(bodyBytes) > maxEdgeOAuthRequestBody {
-			return nil, fmt.Errorf("OAuth request body exceeds %d bytes", maxEdgeOAuthRequestBody)
+			return nil, fmt.Errorf("%w: OAuth request body exceeds %d bytes", ErrRefreshPreSend, maxEdgeOAuthRequestBody)
 		}
 	}
 
@@ -306,7 +425,7 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 			continue
 		}
 		lk := strings.ToLower(k)
-		if lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding" {
+		if lk == "host" || lk == "content-length" || lk == "connection" {
 			continue
 		}
 		if lk == "cookie" {
@@ -319,8 +438,10 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 	task := s.EnqueueOAuthTask(EdgeOAuthTask{
 		NodeID:          targetNode.ID,
 		AccountID:       accountID,
-		CageEpoch:       cageEpoch,
+		CageEpoch:       wireCageEpoch,
 		AcceptLanguage:  cageLocale,
+		TLSProfile:      tlsProfile,
+		HeaderOrder:     headerOrder,
 		Kind:            "oauth_exchange",
 		TargetURL:       req.URL.String(),
 		Method:          req.Method,
@@ -329,12 +450,12 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		FollowRedirects: false,
 	})
 	if task.Status == "failed" {
-		return nil, fmt.Errorf("edge landing node %q rejected OAuth task: %s", nodeName, task.Error)
+		return nil, fmt.Errorf("%w: edge landing node %q rejected OAuth task: %s", ErrRefreshPreSend, nodeName, task.Error)
 	}
 
 	s.mu.Lock()
 	var waitCh chan struct{}
-	if t, ok := s.oauthTaskIndex[task.TaskID]; ok && (t.Status == "pending" || t.Status == "claimed") {
+	if t, ok := s.oauthTaskIndex[task.TaskID]; ok && (t.Status == "pending" || t.Status == "verifying" || t.Status == "claimed") {
 		if s.oauthWaiters == nil {
 			s.oauthWaiters = make(map[string]chan struct{})
 		}
@@ -347,6 +468,10 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 	}
 	s.mu.Unlock()
 
+	var (
+		snap    EdgeOAuthTask
+		hasSnap bool
+	)
 	if waitCh != nil {
 		waitCtx := ctx
 		var cancel context.CancelFunc
@@ -358,14 +483,27 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		select {
 		case <-waitCh:
 		case <-waitCtx.Done():
-			s.CancelOAuthTask(targetNode.ID, task.TaskID, "timed out waiting for edge landing node")
-			return nil, fmt.Errorf("edge landing node %q timed out executing OAuth task %s: %w", nodeName, task.TaskID, waitCtx.Err())
+			resolvedSnap, outcome := s.ResolveOrCancelOAuthTask(targetNode.ID, task.TaskID, "timed out waiting for edge landing node")
+			switch outcome {
+			case EdgeOAuthCancelAlreadyCompleted:
+				snap = resolvedSnap
+				hasSnap = true
+			case EdgeOAuthCancelProvenUnclaimed:
+				return nil, fmt.Errorf("%w: edge landing node %q timed out before claiming OAuth task %s: %w", ErrRefreshPreSend, nodeName, task.TaskID, waitCtx.Err())
+			default:
+				return nil, fmt.Errorf("edge landing node %q timed out executing OAuth task %s: %w", nodeName, task.TaskID, waitCtx.Err())
+			}
 		}
 	}
 
-	snap, _ := s.ConsumeOAuthTask(task.TaskID)
+	if !hasSnap {
+		snap, _ = s.ConsumeOAuthTask(task.TaskID)
+	}
 
 	if snap.Status == "failed" || snap.Error != "" {
+		if strings.EqualFold(strings.TrimSpace(snap.ErrorPhase), EdgeOAuthErrorPhasePreSend) {
+			return nil, fmt.Errorf("%w: edge landing node %q OAuth request failed: %s", ErrRefreshPreSend, nodeName, snap.Error)
+		}
 		return nil, fmt.Errorf("edge landing node %q OAuth request failed: %s", nodeName, snap.Error)
 	}
 	if snap.StatusCode <= 0 {
@@ -457,7 +595,7 @@ func ProbeEdgeLandingNode(ctx context.Context, nodeName string) (*ProxyExitInfo,
 	}
 	svc.mu.Lock()
 	var waitCh chan struct{}
-	if t, ok := svc.oauthTaskIndex[task.TaskID]; ok && (t.Status == "pending" || t.Status == "claimed") {
+	if t, ok := svc.oauthTaskIndex[task.TaskID]; ok && (t.Status == "pending" || t.Status == "verifying" || t.Status == "claimed") {
 		waitCh = svc.oauthWaiters[task.TaskID]
 	}
 	svc.mu.Unlock()
@@ -494,8 +632,8 @@ func (s *BerthEdgeLeaseService) CancelPendingOAuthTasksForNode(nodeID int64, rea
 	}
 	s.mu.Lock()
 	var ids []string
-	for _, t := range s.oauthTasksByNode[nodeID] {
-		if t.Status == "pending" || t.Status == "claimed" {
+	for _, t := range s.oauthTaskIndex {
+		if t != nil && t.NodeID == nodeID && (t.Status == "pending" || t.Status == "verifying" || t.Status == "claimed") {
 			ids = append(ids, t.TaskID)
 		}
 	}

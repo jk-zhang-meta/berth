@@ -47,6 +47,7 @@ pub const DEFAULT_ALLOWED_PROVIDER_AUTHORITIES: &[&str] = &[
     "eu-west-1.api.x.ai:443",
     "accounts.x.ai:443",
     "auth.x.ai:443",
+    "cli-chat-proxy.grok.com:443",
 ];
 
 #[derive(Debug, Error)]

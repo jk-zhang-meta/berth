@@ -304,14 +304,17 @@ type rateLimitedOAuthRefreshExecutor struct {
 
 func (e *rateLimitedOAuthRefreshExecutor) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
 	if e == nil || e.OAuthRefreshExecutor == nil {
-		return nil, errors.New("OAuth refresh executor is not configured")
+		return nil, fmt.Errorf("%w: OAuth refresh executor is not configured", ErrRefreshPreSend)
 	}
 	release := func() {}
 	if e.acquireRate != nil {
 		var err error
 		release, err = e.acquireRate(ctx)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, ErrRefreshPreSend) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, err)
 		}
 	}
 	defer release()
@@ -411,19 +414,22 @@ func (p *tokenRefreshProviderState) acquire(ctx context.Context) (func(), error)
 
 func (p *tokenRefreshProviderState) acquireRate(ctx context.Context) (func(), error) {
 	if p == nil || p.isTripped() {
-		return nil, errRefreshSkipped
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, errRefreshSkipped)
 	}
 	release := func() {}
 	if p.rateGate != nil {
 		var err error
 		release, err = p.rateGate.acquire(ctx)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, ErrRefreshPreSend) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, err)
 		}
 	}
 	if p.isTripped() {
 		release()
-		return nil, errRefreshSkipped
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, errRefreshSkipped)
 	}
 	return release, nil
 }

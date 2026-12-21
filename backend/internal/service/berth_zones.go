@@ -431,11 +431,12 @@ func (s *BerthZoneService) RecordHeartbeat(ctx context.Context, nodeID int64, up
 		}
 		s.measuredMu.Unlock()
 	}
-	if upd.AgentVersion != "" || upd.AgentArch != "" || upd.AgentSHA256 != "" {
+	if upd.AgentVersion != "" || upd.AgentArch != "" || upd.AgentSHA256 != "" || hasEdgeHeartbeatMetaObject(upd.Meta) {
 		metaMap := map[string]any{}
-		if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" {
+		if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" && trimmed != "null" {
 			_ = json.Unmarshal([]byte(trimmed), &metaMap)
 		}
+		normalizeEdgeHeartbeatCapabilities(metaMap)
 		if upd.AgentVersion != "" {
 			metaMap["agent_version"] = strings.TrimSpace(upd.AgentVersion)
 		}
@@ -450,6 +451,70 @@ func (s *BerthZoneService) RecordHeartbeat(ctx context.Context, nodeID int64, up
 		}
 	}
 	return s.store.RecordHeartbeat(ctx, nodeID, upd, at)
+}
+
+var edgeHeartbeatCapabilityKeys = [...]string{
+	"oauth_h1_isolated",
+	"siwc_auth_mode",
+	"zstd_request",
+}
+
+func hasEdgeHeartbeatMetaObject(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+func normalizeEdgeHeartbeatCapabilities(metaMap map[string]any) {
+	if metaMap == nil {
+		return
+	}
+	for _, key := range edgeHeartbeatCapabilityKeys {
+		v, ok := metaMap[key].(bool)
+		metaMap[key] = ok && v
+	}
+}
+
+func mergeEdgeHeartbeatMeta(existing, incoming json.RawMessage) json.RawMessage {
+	merged := map[string]any{}
+	if trimmed := strings.TrimSpace(string(existing)); trimmed != "" && trimmed != "null" {
+		_ = json.Unmarshal([]byte(trimmed), &merged)
+	}
+	hasExistingCap := false
+	for _, key := range edgeHeartbeatCapabilityKeys {
+		if _, exists := merged[key]; exists {
+			hasExistingCap = true
+			break
+		}
+	}
+	hasIncoming := hasEdgeHeartbeatMetaObject(incoming)
+	if !hasIncoming && !hasExistingCap {
+		return existing
+	}
+	inMap := map[string]any{}
+	if hasIncoming {
+		_ = json.Unmarshal([]byte(strings.TrimSpace(string(incoming))), &inMap)
+	}
+	for _, key := range edgeHeartbeatCapabilityKeys {
+		v, ok := inMap[key].(bool)
+		merged[key] = ok && v
+	}
+	for k, v := range inMap {
+		isCap := false
+		for _, capKey := range edgeHeartbeatCapabilityKeys {
+			if k == capKey {
+				isCap = true
+				break
+			}
+		}
+		if !isCap {
+			merged[k] = v
+		}
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		return existing
+	}
+	return b
 }
 
 // ProbeTargetsForNode returns all active direct peer nodes that nodeID should probe under FR-125.
@@ -1450,7 +1515,7 @@ func syncEdgeLandingProxiesOnNodeUpdate(ctx context.Context, tx *sql.Tx, nodeID 
 
 func (s *sqlZoneStore) RecordHeartbeat(ctx context.Context, nodeID int64, upd EdgeHeartbeatUpdate, at time.Time) (*EdgeNode, error) {
 	var metaParam sql.NullString
-	if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" {
+	if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" && trimmed != "null" {
 		metaParam = sql.NullString{String: trimmed, Valid: true}
 	}
 	row := s.db.QueryRowContext(ctx, `
@@ -1461,7 +1526,24 @@ func (s *sqlZoneStore) RecordHeartbeat(ctx context.Context, nodeID int64, upd Ed
 			exit_timezone = CASE WHEN $5 <> '' THEN $5 ELSE exit_timezone END,
 			exit_locale = CASE WHEN $6 <> '' THEN $6 ELSE exit_locale END,
 			exit_asn_class = CASE WHEN $7 <> '' THEN $7 ELSE exit_asn_class END,
-			meta = COALESCE(meta, '{}'::jsonb) || COALESCE($8::jsonb, '{}'::jsonb),
+			meta = CASE
+				WHEN $8::jsonb IS NOT NULL AND jsonb_typeof($8::jsonb) = 'object' THEN
+					(CASE WHEN jsonb_typeof(meta) = 'object' THEN meta ELSE '{}'::jsonb END)
+					|| jsonb_build_object(
+						'oauth_h1_isolated', COALESCE(($8::jsonb->'oauth_h1_isolated') = 'true'::jsonb, false),
+						'siwc_auth_mode', COALESCE(($8::jsonb->'siwc_auth_mode') = 'true'::jsonb, false),
+						'zstd_request', COALESCE(($8::jsonb->'zstd_request') = 'true'::jsonb, false)
+					)
+					|| ($8::jsonb - 'oauth_h1_isolated' - 'siwc_auth_mode' - 'zstd_request')
+				WHEN jsonb_typeof(meta) = 'object' AND (
+					meta->'oauth_h1_isolated' IS NOT NULL
+					OR meta->'siwc_auth_mode' IS NOT NULL
+					OR meta->'zstd_request' IS NOT NULL
+				) THEN
+					meta || '{"oauth_h1_isolated":false,"siwc_auth_mode":false,"zstd_request":false}'::jsonb
+				ELSE
+					COALESCE(meta, '{}'::jsonb)
+			END,
 			last_heartbeat_at = $9,
 			updated_at = NOW()
 		WHERE id = $1
@@ -1699,9 +1781,7 @@ func (m *MemoryZoneStore) RecordHeartbeat(_ context.Context, nodeID int64, upd E
 	if upd.ExitASNClass != "" {
 		cur.ExitASNClass = upd.ExitASNClass
 	}
-	if len(upd.Meta) > 0 {
-		cur.Meta = upd.Meta
-	}
+	cur.Meta = mergeEdgeHeartbeatMeta(cur.Meta, upd.Meta)
 	t := at
 	cur.LastHeartbeatAt = &t
 	cur.UpdatedAt = at

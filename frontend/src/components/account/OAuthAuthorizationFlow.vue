@@ -26,6 +26,28 @@
                 t('admin.accounts.oauth.manualAuth')
               }}</span>
             </label>
+            <label v-if="showDeviceCodeOption" class="flex cursor-pointer items-center gap-2">
+              <input
+                v-model="inputMethod"
+                type="radio"
+                value="device_code"
+                class="text-blue-600 focus:ring-blue-500"
+              />
+              <span class="text-sm text-blue-900 dark:text-blue-200">{{
+                t('admin.accounts.oauth.openai.deviceCodeAuth')
+              }}</span>
+            </label>
+            <label v-if="showSiwcOption" class="flex cursor-pointer items-center gap-2">
+              <input
+                v-model="inputMethod"
+                type="radio"
+                value="siwc"
+                class="text-blue-600 focus:ring-blue-500"
+              />
+              <span class="text-sm text-blue-900 dark:text-blue-200">{{
+                t('admin.accounts.oauth.openai.siwcAuth')
+              }}</span>
+            </label>
             <label v-if="showCookieOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
@@ -136,6 +158,322 @@
                 t('admin.accounts.oauth.openai.codexPatAuth')
               }}</span>
             </label>
+          </div>
+        </div>
+
+        <!-- Codex Device Code Authorization Flow (OpenAI) -->
+        <div v-if="inputMethod === 'device_code'" class="space-y-4">
+          <div
+            class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+          >
+            <p class="mb-3 text-sm text-blue-700 dark:text-blue-300">
+              {{ t('admin.accounts.oauth.openai.deviceCodeDesc') }}
+            </p>
+
+            <div v-if="!deviceUserCode" class="space-y-3">
+              <button
+                type="button"
+                class="btn btn-primary w-full"
+                :disabled="loading"
+                @click="handleStartDeviceAuth"
+              >
+                <svg
+                  v-if="loading"
+                  class="-ml-1 mr-2 h-4 w-4 animate-spin"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                >
+                  <circle
+                    class="opacity-25"
+                    cx="12"
+                    cy="12"
+                    r="10"
+                    stroke="currentColor"
+                    stroke-width="4"
+                  ></circle>
+                  <path
+                    class="opacity-75"
+                    fill="currentColor"
+                    d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                  ></path>
+                </svg>
+                <Icon v-else name="key" size="sm" class="mr-2" />
+                {{
+                  loading
+                    ? t('admin.accounts.oauth.generating')
+                    : t('admin.accounts.oauth.openai.deviceCodeStart')
+                }}
+              </button>
+            </div>
+
+            <div v-else class="space-y-4">
+              <div>
+                <p class="mb-1 text-xs font-medium text-blue-900 dark:text-blue-200">
+                  {{ t('admin.accounts.oauth.openai.deviceCodeStep1') }}
+                </p>
+                <div class="flex items-center gap-2">
+                  <a
+                    :href="deviceVerificationUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="input flex-1 truncate bg-gray-50 font-mono text-xs text-blue-600 underline dark:bg-gray-700 dark:text-blue-400"
+                  >
+                    {{ deviceVerificationUrl }}
+                  </a>
+                  <button
+                    type="button"
+                    class="btn btn-secondary px-3 py-2 text-xs"
+                    @click="handleCopyDeviceUrl"
+                  >
+                    {{ t('common.copy') }}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <p class="mb-1 text-xs font-medium text-blue-900 dark:text-blue-200">
+                  {{ t('admin.accounts.oauth.openai.deviceCodeStep2') }}
+                </p>
+                <div class="flex items-center gap-2">
+                  <div
+                    class="flex-1 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-center font-mono text-xl font-bold tracking-widest text-blue-900 dark:border-blue-700 dark:bg-blue-950/60 dark:text-blue-100"
+                  >
+                    {{ deviceUserCode }}
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-secondary px-3 py-2 text-xs"
+                    @click="handleCopyDeviceCode"
+                  >
+                    {{ t('common.copy') }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between gap-2 rounded-lg bg-blue-50/70 px-3 py-2 text-xs dark:bg-blue-950/40">
+                <div class="flex items-center gap-2">
+                  <svg
+                    v-if="devicePolling && deviceStatus === 'pending'"
+                    class="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                  </svg>
+                  <span class="text-blue-800 dark:text-blue-200">
+                    {{
+                      deviceStatus === 'complete'
+                        ? t('admin.accounts.oauth.openai.deviceCodeCompleted')
+                        : deviceStatus === 'expired'
+                          ? t('admin.accounts.oauth.openai.deviceCodeExpired')
+                          : t('admin.accounts.oauth.openai.deviceCodeWaiting')
+                    }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <button
+                    v-if="devicePolling"
+                    type="button"
+                    class="text-xs text-gray-600 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200"
+                    @click="emit('stop-device-auth')"
+                  >
+                    {{ t('common.cancel') }}
+                  </button>
+                  <button
+                    type="button"
+                    class="text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400"
+                    :disabled="loading"
+                    @click="handleStartDeviceAuth"
+                  >
+                    {{ t('admin.accounts.oauth.regenerate') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="error"
+              class="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-700 dark:bg-red-900/30"
+            >
+              <p class="whitespace-pre-line text-sm text-red-600 dark:text-red-400">
+                {{ error }}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sign in with ChatGPT (SIWC) Flow (OpenAI) -->
+        <div v-if="inputMethod === 'siwc'" class="space-y-4">
+          <p class="mb-4 text-sm text-blue-800 dark:text-blue-300">
+            {{ t('admin.accounts.oauth.openai.siwcDesc') }}
+          </p>
+
+          <!-- Step 1: Generate SIWC Auth URL -->
+          <div
+            class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+          >
+            <div class="flex items-start gap-3">
+              <div
+                class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white"
+              >
+                1
+              </div>
+              <div class="flex-1">
+                <p class="mb-2 font-medium text-blue-900 dark:text-blue-200">
+                  {{ t('admin.accounts.oauth.openai.siwcStep1GenerateUrl') }}
+                </p>
+                <p v-if="siwcIsReauth" class="mb-2 text-xs text-blue-600 dark:text-blue-400">
+                  {{ t('admin.accounts.oauth.openai.siwcReauthHint') }}
+                </p>
+                <button
+                  v-if="!authUrl"
+                  type="button"
+                  :disabled="loading"
+                  class="btn btn-primary text-sm"
+                  @click="handleGenerateSIWCUrl"
+                >
+                  <svg
+                    v-if="loading"
+                    class="-ml-1 mr-2 h-4 w-4 animate-spin"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                  </svg>
+                  <Icon v-else name="link" size="sm" class="mr-2" />
+                  {{ loading ? t('admin.accounts.oauth.generating') : t('admin.accounts.oauth.openai.siwcGenerateAuthUrl') }}
+                </button>
+                <div v-else class="space-y-3">
+                  <div class="flex items-center gap-2">
+                    <input
+                      :value="authUrl"
+                      readonly
+                      type="text"
+                      class="input flex-1 bg-gray-50 font-mono text-xs dark:bg-gray-700"
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-secondary p-2"
+                      title="Copy URL"
+                      @click="handleCopyUrl"
+                    >
+                      <svg
+                        v-if="!copied"
+                        class="h-4 w-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M15.666 3.888A2.25 2.25 0 0013.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 01-.75.75H9a.75.75 0 01-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 01-2.25 2.25H6.75A2.25 2.25 0 014.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 011.927-.184"
+                        />
+                      </svg>
+                      <Icon
+                        v-else
+                        name="check"
+                        size="sm"
+                        class="text-green-500"
+                        :stroke-width="2"
+                      />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400"
+                    @click="handleRegenerateSIWC"
+                  >
+                    <Icon name="refresh" size="xs" class="mr-1 inline" />
+                    {{ t('admin.accounts.oauth.regenerate') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 2: Open URL and authorize -->
+          <div
+            class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+          >
+            <div class="flex items-start gap-3">
+              <div
+                class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white"
+              >
+                2
+              </div>
+              <div class="flex-1">
+                <p class="mb-2 font-medium text-blue-900 dark:text-blue-200">
+                  {{ oauthStep2OpenUrl }}
+                </p>
+                <p class="text-sm text-blue-700 dark:text-blue-300">
+                  {{ t('admin.accounts.oauth.openai.siwcOpenUrlDesc') }}
+                </p>
+                <div class="mt-2 rounded border border-amber-300 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-900/30">
+                  <p class="text-xs text-amber-800 dark:text-amber-300">
+                    {{ t('admin.accounts.oauth.openai.siwcCallbackNotice') }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 3: Paste SIWC callback URL -->
+          <div
+            class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+          >
+            <div class="flex items-start gap-3">
+              <div
+                class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white"
+              >
+                3
+              </div>
+              <div class="flex-1 space-y-3">
+                <p class="font-medium text-blue-900 dark:text-blue-200">
+                  {{ t('admin.accounts.oauth.openai.siwcStep3EnterCallback') }}
+                </p>
+                <div>
+                  <label class="input-label">
+                    <Icon name="key" size="sm" class="mr-1 inline text-blue-500" />
+                    {{ t('admin.accounts.oauth.openai.siwcCallbackLabel') }}
+                  </label>
+                  <textarea
+                    v-model="authCodeInput"
+                    rows="3"
+                    class="input w-full resize-none font-mono text-sm"
+                    :placeholder="t('admin.accounts.oauth.openai.siwcCallbackPlaceholder')"
+                  ></textarea>
+                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.accounts.oauth.openai.siwcCallbackHint') }}
+                  </p>
+                </div>
+
+                <div v-if="!siwcIsReauth">
+                  <label class="input-label">
+                    {{ t('admin.accounts.oauth.openai.siwcClientIdLabel') }}
+                  </label>
+                  <input
+                    v-model="oauthClientId"
+                    type="text"
+                    class="input w-full font-mono text-xs"
+                    :placeholder="t('admin.accounts.oauth.openai.siwcClientIdPlaceholder')"
+                    @input="handleManualClientIdInput"
+                  />
+                </div>
+
+                <div
+                  v-if="error"
+                  class="rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-700 dark:bg-red-900/30"
+                >
+                  <p class="whitespace-pre-line text-sm text-red-600 dark:text-red-400">
+                    {{ error }}
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -913,6 +1251,13 @@ interface Props {
   allowMultiple?: boolean
   methodLabel?: string
   showCookieOption?: boolean // Whether to show cookie auto-auth option
+  showDeviceCodeOption?: boolean // Whether to show OpenAI Codex Device Code option
+  showSiwcOption?: boolean // Whether to show OpenAI Sign in with ChatGPT (SIWC) option
+  deviceVerificationUrl?: string
+  deviceUserCode?: string
+  deviceStatus?: 'idle' | 'pending' | 'complete' | 'expired' | 'error'
+  devicePolling?: boolean
+  siwcIsReauth?: boolean
   showRefreshTokenOption?: boolean // Whether to show refresh token input option (OpenAI only)
   showMobileRefreshTokenOption?: boolean // Whether to show mobile refresh token option (OpenAI only)
   showSessionTokenOption?: boolean
@@ -944,6 +1289,13 @@ const props = withDefaults(defineProps<Props>(), {
   allowMultiple: false,
   methodLabel: 'Authorization Method',
   showCookieOption: true,
+  showDeviceCodeOption: false,
+  showSiwcOption: false,
+  deviceVerificationUrl: '',
+  deviceUserCode: '',
+  deviceStatus: 'idle',
+  devicePolling: false,
+  siwcIsReauth: false,
   showRefreshTokenOption: false,
   showMobileRefreshTokenOption: false,
   showSessionTokenOption: false,
@@ -962,6 +1314,9 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   'generate-url': []
+  'generate-siwc-url': []
+  'start-device-auth': []
+  'stop-device-auth': []
   'exchange-code': [code: string]
   'cookie-auth': [sessionKey: string]
   'validate-refresh-token': [refreshToken: string]
@@ -1024,8 +1379,21 @@ const ssoCookieInput = ref('')
 const emailPasswordInput = ref(props.initialEmailPassword || '')
 const showHelpDialog = ref(false)
 const oauthState = ref('')
+const oauthClientId = ref('')
 const projectId = ref('')
 let lastExtractedCode = ''
+let lastExtractedClientId = ''
+
+const clearAutoExtractedClientId = () => {
+  if (lastExtractedClientId && oauthClientId.value === lastExtractedClientId) {
+    oauthClientId.value = ''
+  }
+  lastExtractedClientId = ''
+}
+
+const handleManualClientIdInput = () => {
+  lastExtractedClientId = ''
+}
 
 watch(
   () => [props.platform, props.showEmailPasswordOption] as const,
@@ -1049,6 +1417,8 @@ watch(emailPasswordOptionEnabled, (enabled) => {
 // Computed: show method selection only when there is something to choose.
 const methodOptionCount = computed(() => [
   props.showManualOption,
+  props.showDeviceCodeOption,
+  props.showSiwcOption,
   props.showCookieOption,
   props.showRefreshTokenOption,
   props.showMobileRefreshTokenOption,
@@ -1127,6 +1497,10 @@ watch(
 )
 
 watch(inputMethod, (newVal) => {
+  oauthState.value = ''
+  oauthClientId.value = ''
+  lastExtractedCode = ''
+  lastExtractedClientId = ''
   emit('update:inputMethod', newVal)
 })
 
@@ -1136,7 +1510,9 @@ watch(
   () => [props.platform, props.sessionId, props.authUrl] as const,
   ([newPlatform], [oldPlatform]) => {
     oauthState.value = ''
+    oauthClientId.value = ''
     lastExtractedCode = ''
+    lastExtractedClientId = ''
     if (oldPlatform && newPlatform !== oldPlatform) {
       authCodeInput.value = ''
     }
@@ -1151,14 +1527,15 @@ const safeDecodeURIComponent = (raw: string): string => {
   }
 }
 
-// Auto-extract code from callback URL (OpenAI/Gemini/Antigravity/Grok)
-// e.g., http://localhost:8085/callback?code=xxx...&state=...
+// Auto-extract code, state, and client_id (SIWC) from callback URL (OpenAI/Gemini/Antigravity/Grok)
+// e.g., http://127.0.0.1:1455/auth/callback?code=xxx&state=yyy&client_id=app_zzz
 watch(authCodeInput, (newVal) => {
   if (props.platform !== 'openai' && props.platform !== 'gemini' && props.platform !== 'antigravity' && props.platform !== 'grok') return
 
   const trimmed = newVal.trim()
   if (!trimmed) {
     oauthState.value = ''
+    clearAutoExtractedClientId()
     lastExtractedCode = ''
     return
   }
@@ -1170,9 +1547,16 @@ watch(authCodeInput, (newVal) => {
       const url = trimmed.includes('?') ? new URL(trimmed) : new URL(`http://localhost/callback?${trimmed.replace(/^\?/, '')}`)
       const code = url.searchParams.get('code')
       const stateParam = url.searchParams.get('state')
+      const clientIdParam = url.searchParams.get('client_id')?.trim() || ''
       oauthState.value = stateParam || ''
+      if (clientIdParam) {
+        oauthClientId.value = clientIdParam
+        lastExtractedClientId = clientIdParam
+      } else {
+        clearAutoExtractedClientId()
+      }
       if (code && code !== trimmed) {
-        // Replace the input with just the code (remember it so the follow-up watcher tick preserves oauthState)
+        // Replace the input with just the code (remember it so the follow-up watcher tick preserves oauthState/oauthClientId)
         lastExtractedCode = code
         authCodeInput.value = code
       }
@@ -1180,7 +1564,15 @@ watch(authCodeInput, (newVal) => {
       // If URL parsing fails, try regex extraction
       const match = trimmed.match(/(?:^|[?&])code=([^&#]+)/)
       const stateMatch = trimmed.match(/(?:^|[?&])state=([^&#]+)/)
+      const clientIdMatch = trimmed.match(/(?:^|[?&])client_id=([^&#]+)/)
       oauthState.value = stateMatch && stateMatch[1] ? safeDecodeURIComponent(stateMatch[1]) : ''
+      const extractedClientId = clientIdMatch && clientIdMatch[1] ? safeDecodeURIComponent(clientIdMatch[1]).trim() : ''
+      if (extractedClientId) {
+        oauthClientId.value = extractedClientId
+        lastExtractedClientId = extractedClientId
+      } else {
+        clearAutoExtractedClientId()
+      }
       if (match && match[1]) {
         const decodedCode = safeDecodeURIComponent(match[1])
         if (decodedCode && decodedCode !== trimmed) {
@@ -1191,8 +1583,9 @@ watch(authCodeInput, (newVal) => {
     }
   } else if (trimmed !== lastExtractedCode) {
     // Operator pasted or typed a bare authorization code (e.g. from codeassist.google.com/authcode):
-    // clear any previously extracted callback URL state so the active session state is used.
+    // clear any previously extracted callback URL state and auto-extracted client_id.
     oauthState.value = ''
+    clearAutoExtractedClientId()
     lastExtractedCode = ''
   }
 })
@@ -1200,8 +1593,43 @@ watch(authCodeInput, (newVal) => {
 // Methods
 const handleGenerateUrl = () => {
   oauthState.value = ''
+  oauthClientId.value = ''
   lastExtractedCode = ''
+  lastExtractedClientId = ''
   emit('generate-url')
+}
+
+const handleGenerateSIWCUrl = () => {
+  oauthState.value = ''
+  oauthClientId.value = ''
+  lastExtractedCode = ''
+  lastExtractedClientId = ''
+  emit('generate-siwc-url')
+}
+
+const handleRegenerateSIWC = () => {
+  authCodeInput.value = ''
+  oauthState.value = ''
+  oauthClientId.value = ''
+  lastExtractedCode = ''
+  lastExtractedClientId = ''
+  emit('generate-siwc-url')
+}
+
+const handleStartDeviceAuth = () => {
+  emit('start-device-auth')
+}
+
+const handleCopyDeviceUrl = () => {
+  if (props.deviceVerificationUrl) {
+    copyToClipboard(props.deviceVerificationUrl, 'URL copied to clipboard')
+  }
+}
+
+const handleCopyDeviceCode = () => {
+  if (props.deviceUserCode) {
+    copyToClipboard(props.deviceUserCode, 'Code copied to clipboard')
+  }
 }
 
 const handleCopyUrl = () => {
@@ -1213,7 +1641,9 @@ const handleCopyUrl = () => {
 const handleRegenerate = () => {
   authCodeInput.value = ''
   oauthState.value = ''
+  oauthClientId.value = ''
   lastExtractedCode = ''
+  lastExtractedClientId = ''
   emit('generate-url')
 }
 
@@ -1255,6 +1685,7 @@ const handleImportSSO = () => {
 defineExpose({
   authCode: authCodeInput,
   oauthState,
+  oauthClientId,
   projectId,
   sessionKey: sessionKeyInput,
   refreshToken: refreshTokenInput,
@@ -1267,7 +1698,9 @@ defineExpose({
   reset: () => {
     authCodeInput.value = ''
     oauthState.value = ''
+    oauthClientId.value = ''
     lastExtractedCode = ''
+    lastExtractedClientId = ''
     projectId.value = ''
     sessionKeyInput.value = ''
     refreshTokenInput.value = ''

@@ -21,6 +21,7 @@ import (
 	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 	"github.com/jk-zhang-meta/berth/internal/pkg/cage"
 	"github.com/jk-zhang-meta/berth/internal/pkg/claude"
+	"github.com/jk-zhang-meta/berth/internal/pkg/xai"
 )
 
 const (
@@ -398,7 +399,7 @@ func BuildDefaultVirtualClientTuple(platform string, seed []byte) VirtualClientT
 			HostnameAlias:        hostAlias,
 		}
 	case PlatformGrok:
-		appVer := "1.0.13"
+		appVer := xai.CLIClientVersion
 		rustOS := strings.ToLower(chosen.osName)
 		if rustOS == "macos" {
 			rustOS = "macos"

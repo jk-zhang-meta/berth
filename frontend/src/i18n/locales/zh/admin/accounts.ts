@@ -1471,8 +1471,52 @@ export default {
           failedToValidateRT: '验证 Refresh Token 失败',
           errors: {
             OPENAI_OAUTH_PROXY_REQUIRED:
-              '未设置代理，当前服务器无法直连 OpenAI，导致 OpenAI OAuth 请求失败。请先选择可访问 OpenAI 的代理后重试；如果授权码已失效，请重新生成授权链接。'
+              '未设置代理，当前服务器无法直连 OpenAI，导致 OpenAI OAuth 请求失败。请先选择可访问 OpenAI 的代理后重试；如果授权码已失效，请重新生成授权链接。',
+            OPENAI_DEVICE_AUTH_UNSUPPORTED:
+              '当前 OpenAI 服务端未启用设备码登录，请改用浏览器 OAuth 或 Sign in with ChatGPT 授权。',
+            OPENAI_DEVICE_AUTH_SESSION_NOT_FOUND:
+              '设备码会话不存在或已被使用，请重新生成设备码。',
+            OPENAI_SIWC_CLIENT_ID_REQUIRED:
+              'Sign in with ChatGPT 回调缺少服务端签发的 client_id，请粘贴包含 client_id 的完整回调链接。',
+            OPENAI_SIWC_CLIENT_ID_MISMATCH:
+              '回调链接中的 client_id 与当前重授权会话已保存的注册标识不一致。',
+            OPENAI_OAUTH_INVALID_REDIRECT_URI:
+              '回调 redirect_uri 与当前 OAuth 会话不匹配。'
           },
+          // Device Code Auth (Codex deviceauth)
+          deviceCodeAuth: '设备码登录 (Device Code)',
+          deviceCodeDesc:
+            '使用一次性设备码通过 ChatGPT 授权登录，无需本地 localhost 回调；在任意浏览器打开验证链接并输入设备码即可自动完成。',
+          deviceCodeStart: '生成设备码',
+          deviceCodeStep1: '1. 在浏览器中打开此验证链接并登录账号',
+          deviceCodeStep2: '2. 输入下方一次性设备码（15 分钟内有效）',
+          deviceCodeWaiting: '正在等待浏览器端完成授权...',
+          deviceCodeCompleted: '授权已完成，正在保存账号...',
+          deviceCodeExpired: '设备码已过期，请重新生成后再试。',
+          deviceCodeStartFailed: '启动 OpenAI 设备码授权失败',
+          deviceCodePollFailed: '轮询 OpenAI 设备码授权状态失败',
+          // Sign in with ChatGPT (SIWC / dynamic_agent_client)
+          siwcAuth: 'Sign in with ChatGPT (SIWC)',
+          siwcDesc:
+            '通过 Sign in with ChatGPT 动态客户端注册直接授权访问官方 OpenAI API (api.openai.com/v1)。',
+          siwcStep1GenerateUrl: '点击下方按钮生成 Sign in with ChatGPT 授权链接',
+          siwcGenerateAuthUrl: '生成 SIWC 授权链接',
+          siwcReauthHint:
+            '重新授权已有 SIWC 账号会自动复用已保存的 client_id 与 device_id。',
+          siwcOpenUrlDesc:
+            '请在新标签页中打开授权链接，登录 ChatGPT 并批准直接 API 访问权限。',
+          siwcCallbackNotice:
+            '重要提示：授权跳转后，请务必复制完整的回调链接（http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...），以便自动提取签发的 client_id。',
+          siwcStep3EnterCallback: '粘贴完整 SIWC 回调链接',
+          siwcCallbackLabel: 'SIWC 回调链接',
+          siwcCallbackPlaceholder:
+            '请粘贴完整回调链接：\nhttp://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...',
+          siwcCallbackHint:
+            '系统会自动从回调链接中提取 code、state 以及服务端签发的 client_id。',
+          siwcClientIdLabel: '已签发的 Client ID（从回调链接自动提取）',
+          siwcClientIdPlaceholder: 'app_...（粘贴完整回调链接后自动填充）',
+          siwcFailedToGenerateUrl: '生成 Sign in with ChatGPT 授权链接失败',
+          siwcFailedToExchangeCode: 'Sign in with ChatGPT 授权码兑换失败',
           // Refresh Token auth
           refreshTokenAuth: '手动输入 RT',
           refreshTokenDesc: '输入您已有的 OpenAI Refresh Token，支持批量输入（每行一个），系统将自动验证并创建账号。',

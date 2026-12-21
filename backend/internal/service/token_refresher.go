@@ -112,7 +112,14 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time
 		return account.IsRateLimited()
 	}
 
-	return time.Until(*expiresAt) < refreshWindow
+	now := time.Now()
+	if account.IsOpenAISIWC() && expiresAt.After(now) {
+		if earliest := account.GetCredentialAsTime("earliest_refresh_at"); earliest != nil && now.Before(*earliest) {
+			return false
+		}
+	}
+
+	return expiresAt.Sub(now) < refreshWindow
 }
 
 // Refresh 执行token刷新

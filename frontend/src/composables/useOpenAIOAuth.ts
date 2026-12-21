@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { getCurrentInstance, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -8,11 +8,14 @@ export interface OpenAITokenInfo {
   access_token?: string
   refresh_token?: string
   client_id?: string
+  auth_mode?: string
+  device_id?: string
   id_token?: string
   token_type?: string
   expires_in?: number
   expires_at?: number
   scope?: string
+  earliest_refresh_at?: string
   email?: string
   name?: string
   plan_type?: string
@@ -26,24 +29,61 @@ export interface OpenAITokenInfo {
 }
 
 export type OpenAIOAuthPlatform = 'openai'
+export type OpenAIDeviceAuthStatus = 'idle' | 'pending' | 'complete' | 'expired' | 'error'
 
 export function useOpenAIOAuth() {
   const appStore = useAppStore()
   const { t } = useI18n()
   const endpointPrefix = '/admin/openai'
 
-  // State
+  // Standard & SIWC OAuth state
   const authUrl = ref('')
   const sessionId = ref('')
   const oauthState = ref('')
+  const siwcIsReauth = ref(false)
   const loading = ref(false)
   const error = ref('')
 
+  // Codex Device Code Auth state
+  const deviceSessionId = ref('')
+  const deviceVerificationUrl = ref('')
+  const deviceUserCode = ref('')
+  const deviceInterval = ref(5)
+  const deviceExpiresAt = ref(0)
+  const deviceStatus = ref<OpenAIDeviceAuthStatus>('idle')
+  const devicePolling = ref(false)
+
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let pollGeneration = 0
+
+  const stopDeviceAuthPolling = () => {
+    pollGeneration += 1
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    devicePolling.value = false
+  }
+
+  if (getCurrentInstance()) {
+    onBeforeUnmount(() => {
+      stopDeviceAuthPolling()
+    })
+  }
+
   // Reset state
   const resetState = () => {
+    stopDeviceAuthPolling()
     authUrl.value = ''
     sessionId.value = ''
     oauthState.value = ''
+    siwcIsReauth.value = false
+    deviceSessionId.value = ''
+    deviceVerificationUrl.value = ''
+    deviceUserCode.value = ''
+    deviceInterval.value = 5
+    deviceExpiresAt.value = 0
+    deviceStatus.value = 'idle'
     loading.value = false
     error.value = ''
   }
@@ -57,6 +97,7 @@ export function useOpenAIOAuth() {
     authUrl.value = ''
     sessionId.value = ''
     oauthState.value = ''
+    siwcIsReauth.value = false
     error.value = ''
 
     try {
@@ -123,6 +164,250 @@ export function useOpenAIOAuth() {
         t,
         'admin.accounts.oauth.openai.errors',
         t('admin.accounts.oauth.openai.failedToExchangeCode')
+      )
+      appStore.showError(error.value)
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  // Start Codex Device Code Auth and run a setTimeout-chained poller until complete/expired/stopped.
+  const startDeviceAuth = async (
+    proxyId?: number | null,
+    onComplete?: (tokenInfo: OpenAITokenInfo) => void
+  ): Promise<boolean> => {
+    stopDeviceAuthPolling()
+    const activeGeneration = ++pollGeneration
+    loading.value = true
+    error.value = ''
+    deviceSessionId.value = ''
+    deviceVerificationUrl.value = ''
+    deviceUserCode.value = ''
+    deviceInterval.value = 5
+    deviceExpiresAt.value = 0
+    deviceStatus.value = 'idle'
+
+    try {
+      const payload: { proxy_id?: number } = {}
+      if (proxyId) {
+        payload.proxy_id = proxyId
+      }
+
+      const res = await adminAPI.accounts.startOpenAIDeviceAuth(
+        payload,
+        `${endpointPrefix}/device-auth/start`
+      )
+      if (activeGeneration !== pollGeneration) {
+        return false
+      }
+
+      deviceSessionId.value = res.session_id
+      deviceVerificationUrl.value = res.verification_url
+      deviceUserCode.value = res.user_code
+      deviceInterval.value = Math.max(1, res.interval || 5)
+      deviceExpiresAt.value = res.expires_at
+      deviceStatus.value = 'pending'
+      devicePolling.value = true
+
+      const scheduleNextPoll = (delaySeconds: number) => {
+        if (activeGeneration !== pollGeneration) return
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer)
+          pollTimer = null
+        }
+        const delayMs = Math.max(1, delaySeconds) * 1000
+        pollTimer = setTimeout(() => {
+          pollTimer = null
+          if (activeGeneration !== pollGeneration) return
+          void pollOnce()
+        }, delayMs)
+      }
+
+      const pollOnce = async () => {
+        if (activeGeneration !== pollGeneration || !deviceSessionId.value) return
+        const currentSessionId = deviceSessionId.value
+        try {
+          const pollPayload: { session_id: string; proxy_id?: number } = {
+            session_id: currentSessionId
+          }
+          if (proxyId) {
+            pollPayload.proxy_id = proxyId
+          }
+          const pollRes = await adminAPI.accounts.pollOpenAIDeviceAuth(
+            pollPayload,
+            `${endpointPrefix}/device-auth/poll`
+          )
+          if (activeGeneration !== pollGeneration) return
+
+          if (pollRes.status === 'complete' && pollRes.token_info) {
+            stopDeviceAuthPolling()
+            deviceStatus.value = 'complete'
+            onComplete?.(pollRes.token_info as OpenAITokenInfo)
+            return
+          }
+          if (pollRes.status === 'expired') {
+            stopDeviceAuthPolling()
+            deviceStatus.value = 'expired'
+            error.value = t('admin.accounts.oauth.openai.deviceCodeExpired')
+            return
+          }
+          const nextInterval = Math.max(1, pollRes.interval || deviceInterval.value)
+          deviceInterval.value = nextInterval
+          scheduleNextPoll(nextInterval)
+        } catch (err: any) {
+          if (activeGeneration !== pollGeneration) return
+          stopDeviceAuthPolling()
+          deviceStatus.value = 'error'
+          error.value = extractI18nErrorMessage(
+            err,
+            t,
+            'admin.accounts.oauth.openai.errors',
+            t('admin.accounts.oauth.openai.deviceCodePollFailed')
+          )
+          appStore.showError(error.value)
+        }
+      }
+
+      scheduleNextPoll(deviceInterval.value)
+      return true
+    } catch (err: any) {
+      if (activeGeneration !== pollGeneration) {
+        return false
+      }
+      deviceStatus.value = 'error'
+      error.value = extractI18nErrorMessage(
+        err,
+        t,
+        'admin.accounts.oauth.openai.errors',
+        t('admin.accounts.oauth.openai.deviceCodeStartFailed')
+      )
+      appStore.showError(error.value)
+      return false
+    } finally {
+      if (activeGeneration === pollGeneration) {
+        loading.value = false
+      }
+    }
+  }
+
+  // Generate Sign in with ChatGPT (SIWC) authorization URL (initial or reauth)
+  const generateSIWCAuthUrl = async (options?: {
+    proxyId?: number | null
+    redirectUri?: string
+    agentNameHint?: string
+    accountId?: number
+  }): Promise<boolean> => {
+    loading.value = true
+    authUrl.value = ''
+    sessionId.value = ''
+    oauthState.value = ''
+    siwcIsReauth.value = false
+    error.value = ''
+
+    try {
+      const payload: {
+        proxy_id?: number
+        redirect_uri?: string
+        agent_name_hint?: string
+        account_id?: number
+      } = {}
+      if (options?.proxyId) {
+        payload.proxy_id = options.proxyId
+      }
+      if (options?.redirectUri) {
+        payload.redirect_uri = options.redirectUri
+      }
+      if (options?.agentNameHint) {
+        payload.agent_name_hint = options.agentNameHint
+      }
+      if (options?.accountId && options.accountId > 0) {
+        payload.account_id = options.accountId
+      }
+
+      const response = await adminAPI.accounts.generateOpenAISIWCAuthUrl(
+        payload,
+        `${endpointPrefix}/siwc/generate-auth-url`
+      )
+      authUrl.value = response.auth_url
+      sessionId.value = response.session_id
+      siwcIsReauth.value = Boolean(response.is_reauth)
+      if (response.state) {
+        oauthState.value = response.state
+      } else {
+        try {
+          const parsed = new URL(response.auth_url)
+          oauthState.value = parsed.searchParams.get('state') || ''
+        } catch {
+          oauthState.value = ''
+        }
+      }
+      return true
+    } catch (err: any) {
+      error.value = extractI18nErrorMessage(
+        err,
+        t,
+        'admin.accounts.oauth.openai.errors',
+        t('admin.accounts.oauth.openai.siwcFailedToGenerateUrl')
+      )
+      appStore.showError(error.value)
+      return false
+    } finally {
+      loading.value = false
+    }
+  }
+
+  // Exchange Sign in with ChatGPT (SIWC) authorization code for tokens
+  const exchangeSIWCCode = async (params: {
+    code: string
+    sessionId: string
+    state: string
+    clientId?: string
+    redirectUri?: string
+    proxyId?: number | null
+  }): Promise<OpenAITokenInfo | null> => {
+    if (!params.code.trim() || !params.sessionId || !params.state.trim()) {
+      error.value = 'Missing auth code, session ID, or state'
+      return null
+    }
+
+    loading.value = true
+    error.value = ''
+
+    try {
+      const payload: {
+        session_id: string
+        code: string
+        state: string
+        client_id?: string
+        redirect_uri?: string
+        proxy_id?: number
+      } = {
+        session_id: params.sessionId,
+        code: params.code.trim(),
+        state: params.state.trim()
+      }
+      if (params.clientId?.trim()) {
+        payload.client_id = params.clientId.trim()
+      }
+      if (params.redirectUri?.trim()) {
+        payload.redirect_uri = params.redirectUri.trim()
+      }
+      if (params.proxyId) {
+        payload.proxy_id = params.proxyId
+      }
+
+      const tokenInfo = await adminAPI.accounts.exchangeOpenAISIWCCode(
+        payload,
+        `${endpointPrefix}/siwc/exchange-code`
+      )
+      return tokenInfo as OpenAITokenInfo
+    } catch (err: any) {
+      error.value = extractI18nErrorMessage(
+        err,
+        t,
+        'admin.accounts.oauth.openai.errors',
+        t('admin.accounts.oauth.openai.siwcFailedToExchangeCode')
       )
       appStore.showError(error.value)
       return null
@@ -204,6 +489,21 @@ export function useOpenAIOAuth() {
     if (tokenInfo.client_id) {
       creds.client_id = tokenInfo.client_id
     }
+    const authMode = typeof tokenInfo.auth_mode === 'string' ? tokenInfo.auth_mode.trim() : ''
+    if (authMode) {
+      creds.auth_mode = authMode
+    }
+    if (authMode.toLowerCase() === 'siwc') {
+      if (tokenInfo.device_id) {
+        creds.device_id = tokenInfo.device_id
+      }
+      if (tokenInfo.earliest_refresh_at) {
+        creds.earliest_refresh_at = tokenInfo.earliest_refresh_at
+      }
+    }
+    if (tokenInfo.scope) {
+      creds.scope = tokenInfo.scope
+    }
 
     return creds
   }
@@ -228,12 +528,24 @@ export function useOpenAIOAuth() {
     authUrl,
     sessionId,
     oauthState,
+    siwcIsReauth,
+    deviceSessionId,
+    deviceVerificationUrl,
+    deviceUserCode,
+    deviceInterval,
+    deviceExpiresAt,
+    deviceStatus,
+    devicePolling,
     loading,
     error,
     // Methods
     resetState,
+    stopDeviceAuthPolling,
     generateAuthUrl,
     exchangeAuthCode,
+    startDeviceAuth,
+    generateSIWCAuthUrl,
+    exchangeSIWCCode,
     validateRefreshToken,
     buildCredentials,
     buildExtraInfo

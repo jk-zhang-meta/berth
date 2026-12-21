@@ -869,12 +869,13 @@ func (h *BerthEdgeHandler) EdgeCompleteOAuthTask(c *gin.Context) {
 		RespBody       string              `json:"resp_body"`
 		RespBodyBase64 string              `json:"resp_body_base64"`
 		Error          string              `json:"error"`
+		ErrorPhase     string              `json:"error_phase"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		response.BadRequest(c, "Invalid task completion body")
 		return
 	}
-	task, err := h.leases.CompleteOAuthTaskFull(
+	task, err := h.leases.CompleteOAuthTaskWithPhase(
 		nodeID,
 		taskID,
 		strings.TrimSpace(body.ClaimID),
@@ -883,6 +884,7 @@ func (h *BerthEdgeHandler) EdgeCompleteOAuthTask(c *gin.Context) {
 		body.RespBodyBase64,
 		body.RespHeaders,
 		body.Error,
+		strings.TrimSpace(body.ErrorPhase),
 	)
 	if err != nil {
 		response.ErrorFrom(c, err)

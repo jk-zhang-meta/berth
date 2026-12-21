@@ -115,7 +115,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	} else if toolSchemaSanitized {
 		body = sanitizedToolBody
 	}
-	if account.IsOpenAIOAuthLike() {
+	if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() {
 		reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, account.GetMappedModel(gjson.GetBytes(body, "model").String()))
 		if reasoningErr != nil {
 			return nil, fmt.Errorf("normalize OpenAI Responses reasoning.mode: %w", reasoningErr)
@@ -670,6 +670,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			promptCacheKey = currentPromptCacheKey
 		} else if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
+		}
+	} else if account.IsOpenAISIWC() && !isCompactRequest {
+		// SIWC accounts target https://api.openai.com/v1/responses directly (outside
+		// UsesOpenAICodexProtocol), and still enforce store=false and stream=true.
+		if !requestView.StoreIsFalse {
+			markPatchSet("store", false)
+		}
+		if !requestView.Stream {
+			markPatchSet("stream", true)
 		}
 	}
 
@@ -1534,8 +1543,20 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	var targetURL string
 	switch account.Type {
 	case AccountTypeOAuth:
-		// OAuth accounts use ChatGPT internal API
-		targetURL = chatgptCodexURL
+		if account.IsOpenAISIWC() {
+			if baseURL := strings.TrimSpace(account.GetCredential("base_url")); baseURL != "" {
+				validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+				if err != nil {
+					return nil, err
+				}
+				targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
+			} else {
+				targetURL = openaiPlatformAPIURL
+			}
+		} else {
+			// OAuth accounts use ChatGPT internal API
+			targetURL = chatgptCodexURL
+		}
 	case AccountTypeSetupToken:
 		if account.IsOpenAIOAuthLike() {
 			targetURL = chatgptCodexURL
@@ -1613,11 +1634,15 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	// Whitelist passthrough headers
 	for key, values := range c.Request.Header {
-		lowerKey := strings.ToLower(key)
-		if openaiAllowedHeaders[lowerKey] {
-			for _, v := range values {
-				req.Header.Add(key, v)
-			}
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		if !openaiAllowedHeaders[lowerKey] {
+			continue
+		}
+		if account.IsOpenAISIWC() && isOpenAISIWCBlockedHeader(lowerKey) {
+			continue
+		}
+		for _, v := range values {
+			req.Header.Add(key, v)
 		}
 	}
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
@@ -1659,6 +1684,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		// compact 上游是 unary JSON 协议：API-key 账号也显式声明 Accept，
 		// 避免 OpenAI 兼容网关按 SSE 返回（#3777 期望行为 4）。
 		req.Header.Set("accept", "application/json")
+	} else if account.IsOpenAISIWC() {
+		req.Header.Set("accept", "text/event-stream")
 	}
 
 	// Apply custom User-Agent if configured
@@ -1669,16 +1696,18 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	// 若开启 ForceCodexCLI，则强制将上游 User-Agent 伪装为规范 Codex 身份。
 	// 用于网关未透传/改写 User-Agent 时，仍能命中 Codex 侧识别逻辑。
-	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+	if !account.IsOpenAISIWC() && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
 		req.Header.Set("user-agent", CodexCanonicalUserAgent())
 	}
 
-	// 账号 namespace 不改变客户端身份基数，但确保 scheduler failover 后不会把
-	// 同一组 Codex IDs 发送给另一份 OAuth 凭据。可选指纹收敛随后仍可覆盖这些值。
-	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
+	if !account.IsOpenAISIWC() {
+		// 账号 namespace 不改变客户端身份基数，但确保 scheduler failover 后不会把
+		// 同一组 Codex IDs 发送给另一份 OAuth 凭据。可选指纹收敛随后仍可覆盖这些值。
+		applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
 
-	// 指纹收敛：使用 Forward() 中预计算的收敛 ID 改写出站头，与请求体使用同一份 IDs。
-	applyStagedCodexFingerprintHeaders(c, account, req.Header)
+		// 指纹收敛：使用 Forward() 中预计算的收敛 ID 改写出站头，与请求体使用同一份 IDs。
+		applyStagedCodexFingerprintHeaders(c, account, req.Header)
+	}
 
 	// 终态收口：强制统一 OAuth 出站身份（User-Agent / originator / version 同源自洽）。
 	// 客户端自报身份不参与构造，浏览器型 UA 也因此不会再到达上游（原浏览器 UA 兜底已被吸收）。
@@ -1698,17 +1727,51 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body, openCodeSessionHintBody(promptCacheKey))
-	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
-	// 保证不被覆盖丢失）。
-	applyOpenAICodexBetaFeatures(c, account, req.Header)
-	setOpenAICodexRoutingHintFromBody(req.Header, account, body)
-	sanitizeNativeCodexHeaders(c, req.Header)
-	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
+	if !account.IsOpenAISIWC() {
+		// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
+		// 保证不被覆盖丢失）。
+		applyOpenAICodexBetaFeatures(c, account, req.Header)
+		setOpenAICodexRoutingHintFromBody(req.Header, account, body)
+		sanitizeNativeCodexHeaders(c, req.Header)
+		logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
 
-	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
-		return nil, err
+		if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
+			return nil, err
+		}
+	} else {
+		stripOpenAISIWCBlockedHeaders(req.Header)
 	}
 	return req, nil
+}
+
+// isOpenAISIWCBlockedHeader identifies Codex-only / ChatGPT-internal headers that
+// must never be forwarded upstream when routing a Sign in with ChatGPT (SIWC) account
+// to https://api.openai.com/v1.
+func isOpenAISIWCBlockedHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "originator",
+		"session_id",
+		"session-id",
+		"conversation_id",
+		"version",
+		"chatgpt-account-id",
+		"x-openai-fedramp",
+		"thread-id":
+		return true
+	default:
+		return strings.HasPrefix(lowerKey, "x-codex-")
+	}
+}
+
+func stripOpenAISIWCBlockedHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for key := range h {
+		if isOpenAISIWCBlockedHeader(strings.ToLower(strings.TrimSpace(key))) {
+			delete(h, key)
+		}
+	}
 }
 
 // codexIdentityOverrideUA 返回账号级显式配置的出站 User-Agent，供强制统一身份时作为覆写来源。

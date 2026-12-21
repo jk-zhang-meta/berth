@@ -26,6 +26,7 @@ type GrokOAuthHandler struct {
 	importProber     grokImportProber
 	reconciler       service.GrokOAuthReconciler
 	stewards         *service.StewardStore
+	oauthRefreshAPI  *service.OAuthRefreshAPI
 }
 
 func (h *GrokOAuthHandler) SetStewards(store *service.StewardStore) {
@@ -33,6 +34,13 @@ func (h *GrokOAuthHandler) SetStewards(store *service.StewardStore) {
 		return
 	}
 	h.stewards = store
+}
+
+func (h *GrokOAuthHandler) SetOAuthRefreshAPI(api *service.OAuthRefreshAPI) {
+	if h == nil {
+		return
+	}
+	h.oauthRefreshAPI = api
 }
 
 func (h *GrokOAuthHandler) allowAccount(c *gin.Context, accountID int64) bool {
@@ -225,6 +233,32 @@ func (h *GrokOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	}
 	if !account.IsOAuth() {
 		response.BadRequest(c, "Cannot refresh non-OAuth account credentials")
+		return
+	}
+	if h.oauthRefreshAPI != nil {
+		if h.grokOAuthService == nil {
+			response.InternalError(c, "Grok OAuth service is not configured")
+			return
+		}
+		executor := service.NewGrokTokenRefresher(h.grokOAuthService)
+		result, refreshErr := h.oauthRefreshAPI.ForceRefresh(c.Request.Context(), account, executor)
+		if refreshErr != nil {
+			response.ErrorFrom(c, refreshErr)
+			return
+		}
+		if result == nil || result.LockHeld {
+			response.ErrorFrom(c, infraerrors.Conflict("OAUTH_REFRESH_IN_PROGRESS", "token refresh is already in progress on another worker; retry in a few seconds"))
+			return
+		}
+		if !result.Refreshed {
+			response.ErrorFrom(c, infraerrors.Conflict("OAUTH_REFRESH_NOT_APPLIED", "token refresh was not executed or was superseded by a concurrent credential update; retry if needed"))
+			return
+		}
+		updatedAccount := result.Account
+		if updatedAccount == nil {
+			updatedAccount = account
+		}
+		response.Success(c, dto.AccountFromService(updatedAccount))
 		return
 	}
 	tokenInfo, err := h.grokOAuthService.RefreshAccountToken(c.Request.Context(), account)

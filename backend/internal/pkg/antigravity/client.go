@@ -4,6 +4,8 @@ package antigravity
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,13 +13,18 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/proxyurl"
 	"github.com/jk-zhang-meta/berth/internal/pkg/proxyutil"
 	"github.com/jk-zhang-meta/berth/internal/pkg/servertiming"
+	"github.com/jk-zhang-meta/berth/internal/util/logredact"
 )
 
 // ForbiddenError 表示上游返回 403 Forbidden
@@ -284,18 +291,372 @@ const (
 	proxyTLSHandshakeTimeout = 5 * time.Second
 	// clientTimeout 整体请求超时（含连接、发送、等待响应、读取 body）
 	clientTimeout = 10 * time.Second
+
+	// EnvEdgeDataPlaneStrict mirrors service.EnvEdgeDataPlaneStrict without introducing an import cycle.
+	EnvEdgeDataPlaneStrict = "EDGE_DATA_PLANE_STRICT"
+
+	// MaxAuthResponseBytes caps 2xx OAuth/API JSON responses at 1 MiB.
+	MaxAuthResponseBytes int64 = 1 << 20
+	// MaxAuthErrorBodyBytes caps non-2xx error response body reads at 64 KiB.
+	MaxAuthErrorBodyBytes int64 = 64 << 10
+
+	maxOAuthErrorCodeSnippetBytes        = 128
+	maxOAuthErrorDescriptionSnippetBytes = 512
+	maxOAuthErrorFallbackSnippetBytes    = 256
 )
 
-func NewClient(proxyURL string) (*Client, error) {
-	client := &http.Client{
-		Timeout: clientTimeout,
-	}
+var (
+	// ErrDirectEgressBlocked is returned when EDGE_DATA_PLANE_STRICT=true and no proxy/edge transport is bound.
+	ErrDirectEgressBlocked = errors.New("antigravity: direct central egress blocked when EDGE_DATA_PLANE_STRICT=true")
+	// ErrPreSend marks a transport error proven to have occurred before any HTTP request bytes were written.
+	ErrPreSend = errors.New("antigravity: oauth request aborted before write")
+)
 
-	_, parsed, err := proxyurl.Parse(proxyURL)
+// TerminalOAuthGrantError identifies an explicit terminal rejection by Google's token endpoint.
+// Generic invalid_grant without an explicit revoked/expired description or invalid_rapt subtype
+// is NOT treated as terminal.
+type TerminalOAuthGrantError string
+
+func (e TerminalOAuthGrantError) Error() string { return string(e) }
+
+// ParseTerminalOAuthGrantError conservatively classifies terminal Google OAuth token rejections.
+// It never treats generic invalid_grant, non-JSON diagnostics, or transport failures as permanent revocation.
+func ParseTerminalOAuthGrantError(status int, body []byte) TerminalOAuthGrantError {
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return ""
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return ""
+	}
+	rawCode, ok := payload["error"].(string)
+	if !ok {
+		return ""
+	}
+	code := strings.ToLower(strings.TrimSpace(rawCode))
+	switch code {
+	case "invalid_client", "unauthorized_client", "invalid_rapt", "token_revoked", "refresh_token_revoked", "refresh_token_expired":
+		return TerminalOAuthGrantError(code)
+	case "invalid_grant":
+		if subtype, ok := payload["error_subtype"].(string); ok && strings.EqualFold(strings.TrimSpace(subtype), "invalid_rapt") {
+			return TerminalOAuthGrantError("invalid_rapt")
+		}
+		if desc, ok := payload["error_description"].(string); ok {
+			normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(desc)), ".")
+			switch normalized {
+			case "token has been expired or revoked",
+				"refresh token expired",
+				"refresh token revoked",
+				"refresh token has been revoked":
+				return TerminalOAuthGrantError("invalid_grant")
+			}
+		}
+	}
+	return ""
+}
+
+// IsTerminalOAuthGrantError reports whether err wraps an explicit TerminalOAuthGrantError.
+func IsTerminalOAuthGrantError(err error) bool {
+	var termErr TerminalOAuthGrantError
+	return errors.As(err, &termErr) && termErr != ""
+}
+
+// OAuthHTTPStatusError represents a sanitized non-2xx HTTP response from Antigravity OAuth/API endpoints.
+type OAuthHTTPStatusError struct {
+	Op            string
+	StatusCode    int
+	Detail        string
+	Header        http.Header
+	TerminalGrant TerminalOAuthGrantError
+}
+
+func (e *OAuthHTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Detail == "" {
+		return fmt.Sprintf("%s (HTTP %d)", e.Op, e.StatusCode)
+	}
+	return fmt.Sprintf("%s (HTTP %d): %s", e.Op, e.StatusCode, e.Detail)
+}
+
+func (e *OAuthHTTPStatusError) Unwrap() error {
+	if e == nil || e.TerminalGrant == "" {
+		return nil
+	}
+	return e.TerminalGrant
+}
+
+func noRedirectCheck(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func isEdgeDataPlaneStrict() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(EnvEdgeDataPlaneStrict)), "true")
+}
+
+func applyH1NoALPNTransport(tr *http.Transport, disableKeepAlives bool) {
+	if tr == nil {
+		return
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	tr.Protocols = &protocols
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	if tr.TLSClientConfig != nil {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	} else {
+		tr.TLSClientConfig = &tls.Config{}
+	}
+	tr.TLSClientConfig.NextProtos = nil
+	tr.TLSClientConfig.SessionTicketsDisabled = true
+	tr.TLSClientConfig.ClientSessionCache = nil
+	if disableKeepAlives {
+		tr.DisableKeepAlives = true
+		tr.MaxIdleConnsPerHost = -1
+	}
+}
+
+func (c *Client) newOAuthHTTPClient(disableKeepAlives bool) (*http.Client, func()) {
+	noop := func() {}
+	if c == nil || c.httpClient == nil {
+		tr := &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: proxyDialTimeout}).DialContext,
+			TLSHandshakeTimeout: proxyTLSHandshakeTimeout,
+		}
+		applyH1NoALPNTransport(tr, disableKeepAlives)
+		return &http.Client{
+			Timeout:       clientTimeout,
+			Transport:     tr,
+			CheckRedirect: noRedirectCheck,
+		}, tr.CloseIdleConnections
+	}
+	copied := *c.httpClient
+	copied.CheckRedirect = noRedirectCheck
+
+	switch rt := copied.Transport.(type) {
+	case nil:
+		var tr *http.Transport
+		if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
+			tr = defTr.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		applyH1NoALPNTransport(tr, disableKeepAlives)
+		copied.Transport = tr
+		return &copied, tr.CloseIdleConnections
+	case *http.Transport:
+		tr := rt.Clone()
+		applyH1NoALPNTransport(tr, disableKeepAlives)
+		copied.Transport = tr
+		return &copied, tr.CloseIdleConnections
+	default:
+		// Preserve custom RoundTrippers (e.g. Berth Edge Landing RoundTripper or test interceptors).
+		return &copied, noop
+	}
+}
+
+func readBoundedResponseBody(body io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if edgeRT := proxyutil.NewEdgeRoundTripper(proxyURL); edgeRT != nil {
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// FormatOAuthErrorBody extracts a bounded, redacted summary from an OAuth/API error body.
+// Never dumps raw credentials, unallowlisted JSON fields, malformed JSON, or huge HTML pages.
+func FormatOAuthErrorBody(body []byte) string {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if json.Valid(trimmed) {
+		var top map[string]any
+		if err := json.Unmarshal(trimmed, &top); err == nil && top != nil {
+			if errStr, ok := top["error"].(string); ok {
+				code := strings.TrimSpace(logredact.RedactText(errStr))
+				if len(code) > maxOAuthErrorCodeSnippetBytes {
+					code = truncateUTF8Bytes(code, maxOAuthErrorCodeSnippetBytes-3) + "..."
+				}
+				desc := ""
+				if descStr, ok := top["error_description"].(string); ok {
+					desc = strings.TrimSpace(logredact.RedactText(descStr))
+					if len(desc) > maxOAuthErrorDescriptionSnippetBytes {
+						desc = truncateUTF8Bytes(desc, maxOAuthErrorDescriptionSnippetBytes-3) + "..."
+					}
+				}
+				switch {
+				case code != "" && desc != "" && !strings.EqualFold(code, desc):
+					return code + ": " + desc
+				case code != "":
+					return code
+				case desc != "":
+					return desc
+				default:
+					return ""
+				}
+			}
+			if errObj, ok := top["error"].(map[string]any); ok {
+				parts := make([]string, 0, 3)
+				if codeNum, ok := errObj["code"].(float64); ok && codeNum != 0 {
+					parts = append(parts, fmt.Sprintf("code=%d", int(codeNum)))
+				}
+				if statusStr, ok := errObj["status"].(string); ok {
+					st := strings.TrimSpace(logredact.RedactText(statusStr))
+					if len(st) > 64 {
+						st = truncateUTF8Bytes(st, 64)
+					}
+					if st != "" {
+						parts = append(parts, "status="+st)
+					}
+				}
+				if msgStr, ok := errObj["message"].(string); ok {
+					msg := strings.TrimSpace(logredact.RedactText(msgStr))
+					if len(msg) > maxOAuthErrorFallbackSnippetBytes {
+						msg = truncateUTF8Bytes(msg, maxOAuthErrorFallbackSnippetBytes-3) + "..."
+					}
+					if msg != "" {
+						parts = append(parts, msg)
+					}
+				}
+				if len(parts) > 0 {
+					return strings.Join(parts, ", ")
+				}
+			}
+			if descStr, ok := top["error_description"].(string); ok {
+				desc := strings.TrimSpace(logredact.RedactText(descStr))
+				if len(desc) > maxOAuthErrorDescriptionSnippetBytes {
+					desc = truncateUTF8Bytes(desc, maxOAuthErrorDescriptionSnippetBytes-3) + "..."
+				}
+				return desc
+			}
+		}
+		return ""
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return ""
+	}
+	lower := strings.ToLower(string(trimmed[:min(len(trimmed), 256)]))
+	if strings.Contains(lower, "<!doctype html") || strings.Contains(lower, "<html") || strings.Contains(lower, "<head") || strings.Contains(lower, "<body") {
+		return "upstream returned HTML error page"
+	}
+	fallback := strings.Join(strings.Fields(logredact.RedactText(string(trimmed))), " ")
+	if len(fallback) > maxOAuthErrorFallbackSnippetBytes {
+		fallback = truncateUTF8Bytes(fallback, maxOAuthErrorFallbackSnippetBytes-3) + "..."
+	}
+	return fallback
+}
+
+func buildOAuthStatusError(op string, statusCode int, header http.Header, body []byte) *OAuthHTTPStatusError {
+	termGrant := ParseTerminalOAuthGrantError(statusCode, body)
+	detail := FormatOAuthErrorBody(body)
+	if termGrant == "" && detail != "" && strings.Contains(strings.ToLower(detail), "invalid_grant") {
+		// Prevent non-terminal generic invalid_grant strings from triggering legacy
+		// substring-based permanent ban classifiers downstream.
+		detail = replaceCaseInsensitive(detail, "invalid_grant", "oauth_grant_rejected_non_terminal")
+	}
+	var clonedHeader http.Header
+	if header != nil {
+		clonedHeader = header.Clone()
+	}
+	return &OAuthHTTPStatusError{
+		Op:            op,
+		StatusCode:    statusCode,
+		Detail:        detail,
+		Header:        clonedHeader,
+		TerminalGrant: termGrant,
+	}
+}
+
+func replaceCaseInsensitive(s, needle, replacement string) string {
+	lowerS := strings.ToLower(s)
+	lowerNeedle := strings.ToLower(needle)
+	idx := strings.Index(lowerS, lowerNeedle)
+	if idx < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + len(replacement))
+	pos := 0
+	for {
+		idx := strings.Index(lowerS[pos:], lowerNeedle)
+		if idx < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		b.WriteString(s[pos : pos+idx])
+		b.WriteString(replacement)
+		pos += idx + len(needle)
+	}
+	return b.String()
+}
+
+func isProvenDialOrTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var certUnknown x509.UnknownAuthorityError
+	if errors.As(err, &certUnknown) {
+		return true
+	}
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &certInvalid) {
+		return true
+	}
+	var certHost x509.HostnameError
+	if errors.As(err, &certHost) {
+		return true
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	return errors.As(err, &alertErr)
+}
+
+func NewClient(proxyURL string) (*Client, error) {
+	client := &http.Client{
+		Timeout:       clientTimeout,
+		CheckRedirect: noRedirectCheck,
+	}
+
+	trimmed, parsed, err := proxyurl.Parse(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if edgeRT := proxyutil.NewEdgeRoundTripper(trimmed); edgeRT != nil {
 		client.Timeout = 30 * time.Second
 		client.Transport = edgeRT
 		return &Client{httpClient: client}, nil
@@ -307,10 +668,15 @@ func NewClient(proxyURL string) (*Client, error) {
 			}).DialContext,
 			TLSHandshakeTimeout: proxyTLSHandshakeTimeout,
 		}
+		applyH1NoALPNTransport(transport, false)
 		if err := proxyutil.ConfigureTransportProxy(transport, parsed); err != nil {
 			return nil, fmt.Errorf("configure proxy: %w", err)
 		}
 		client.Transport = transport
+		return &Client{httpClient: client}, nil
+	}
+	if isEdgeDataPlaneStrict() {
+		return nil, ErrDirectEgressBlocked
 	}
 	return &Client{
 		httpClient: client,
@@ -367,34 +733,94 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*
 	params.Set("grant_type", "authorization_code")
 	params.Set("code_verifier", codeVerifier)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenURL, strings.NewReader(params.Encode()))
+	var connected, wroteAny, tlsFailed atomic.Bool
+	trace := &httptrace.ClientTrace{
+		ConnectDone: func(_, _ string, err error) {
+			if err == nil {
+				connected.Store(true)
+			}
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Conn != nil {
+				connected.Store(true)
+			}
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				tlsFailed.Store(true)
+			}
+		},
+		WroteHeaders: func() {
+			connected.Store(true)
+			wroteAny.Store(true)
+		},
+		WroteRequest: func(_ httptrace.WroteRequestInfo) {
+			connected.Store(true)
+			wroteAny.Store(true)
+		},
+		GotFirstResponseByte: func() {
+			connected.Store(true)
+			wroteAny.Store(true)
+		},
+	}
+	reqCtx := httptrace.WithClientTrace(ctx, trace)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, TokenURL, strings.NewReader(params.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("创建请求失败: %w", err)
 	}
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	httpClient, cleanup := c.newOAuthHTTPClient(true)
+	defer cleanup()
+
+	resp, err := servertiming.Do(httpClient, req)
 	if err != nil {
+		if !wroteAny.Load() && (tlsFailed.Load() || (!connected.Load() && isProvenDialOrTLSError(err))) {
+			return nil, fmt.Errorf("token 交换请求失败: %w: %w", ErrPreSend, err)
+		}
 		return nil, fmt.Errorf("token 交换请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取响应失败: %w", readErr)
+		}
+		return nil, buildOAuthStatusError("token 交换失败", resp.StatusCode, resp.Header, errBody)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token 交换失败 (HTTP %d): %s", resp.StatusCode, string(bodyBytes))
+	bodyBytes, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	var tokenResp TokenResponse
 	if err := json.Unmarshal(bodyBytes, &tokenResp); err != nil {
 		return nil, fmt.Errorf("token 解析失败: %w", err)
 	}
+	if err := validateTokenResponse(&tokenResp); err != nil {
+		return nil, fmt.Errorf("token 交换失败: %w", err)
+	}
 
 	return &tokenResp, nil
+}
+
+func validateTokenResponse(tokenResp *TokenResponse) error {
+	if tokenResp == nil {
+		return errors.New("token response is empty")
+	}
+	tokenResp.AccessToken = strings.TrimSpace(tokenResp.AccessToken)
+	if tokenResp.AccessToken == "" {
+		return errors.New("token response missing access_token")
+	}
+	if tokenResp.ExpiresIn <= 0 {
+		return fmt.Errorf("token response invalid expires_in: %d", tokenResp.ExpiresIn)
+	}
+	return nil
 }
 
 // RefreshToken 刷新 access_token
@@ -410,31 +836,77 @@ func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (*TokenR
 	params.Set("refresh_token", refreshToken)
 	params.Set("grant_type", "refresh_token")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenURL, strings.NewReader(params.Encode()))
+	var connected, wroteAny, tlsFailed atomic.Bool
+	trace := &httptrace.ClientTrace{
+		ConnectDone: func(_, _ string, err error) {
+			if err == nil {
+				connected.Store(true)
+			}
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Conn != nil {
+				connected.Store(true)
+			}
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				tlsFailed.Store(true)
+			}
+		},
+		WroteHeaders: func() {
+			connected.Store(true)
+			wroteAny.Store(true)
+		},
+		WroteRequest: func(_ httptrace.WroteRequestInfo) {
+			connected.Store(true)
+			wroteAny.Store(true)
+		},
+		GotFirstResponseByte: func() {
+			connected.Store(true)
+			wroteAny.Store(true)
+		},
+	}
+	reqCtx := httptrace.WithClientTrace(ctx, trace)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, TokenURL, strings.NewReader(params.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("创建请求失败: %w", err)
 	}
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	httpClient, cleanup := c.newOAuthHTTPClient(true)
+	defer cleanup()
+
+	resp, err := servertiming.Do(httpClient, req)
 	if err != nil {
+		if !wroteAny.Load() && (tlsFailed.Load() || (!connected.Load() && isProvenDialOrTLSError(err))) {
+			return nil, fmt.Errorf("token 刷新请求失败: %w: %w", ErrPreSend, err)
+		}
 		return nil, fmt.Errorf("token 刷新请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取响应失败: %w", readErr)
+		}
+		return nil, buildOAuthStatusError("token 刷新失败", resp.StatusCode, resp.Header, errBody)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token 刷新失败 (HTTP %d): %s", resp.StatusCode, string(bodyBytes))
+	bodyBytes, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	var tokenResp TokenResponse
 	if err := json.Unmarshal(bodyBytes, &tokenResp); err != nil {
 		return nil, fmt.Errorf("token 解析失败: %w", err)
+	}
+	if err := validateTokenResponse(&tokenResp); err != nil {
+		return nil, fmt.Errorf("token 刷新失败: %w", err)
 	}
 
 	return &tokenResp, nil
@@ -449,19 +921,26 @@ func (c *Client) GetUserInfo(ctx context.Context, accessToken string) (*UserInfo
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	httpClient, cleanup := c.newOAuthHTTPClient(false)
+	defer cleanup()
+
+	resp, err := servertiming.Do(httpClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("用户信息请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取响应失败: %w", readErr)
+		}
+		return nil, buildOAuthStatusError("获取用户信息失败", resp.StatusCode, resp.Header, errBody)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("获取用户信息失败 (HTTP %d): %s", resp.StatusCode, string(bodyBytes))
+	bodyBytes, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	var userInfo UserInfo
@@ -485,6 +964,9 @@ func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (*LoadC
 		return nil, nil, fmt.Errorf("序列化请求失败: %w", err)
 	}
 
+	httpClient, cleanup := c.newOAuthHTTPClient(false)
+	defer cleanup()
+
 	// 固定顺序：prod -> daily
 	availableURLs := BaseURLs
 
@@ -496,11 +978,12 @@ func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (*LoadC
 			lastErr = fmt.Errorf("创建请求失败: %w", err)
 			continue
 		}
+		req.GetBody = nil
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-		resp, err := servertiming.Do(c.httpClient, req)
+		resp, err := servertiming.Do(httpClient, req)
 		if err != nil {
 			lastErr = fmt.Errorf("loadCodeAssist 请求失败: %w", err)
 			if shouldFallbackToNextURL(err, 0) && urlIdx < len(availableURLs)-1 {
@@ -510,20 +993,27 @@ func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (*LoadC
 			return nil, nil, lastErr
 		}
 
-		respBodyBytes, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close() // 立即关闭，避免循环内 defer 导致的资源泄漏
-		if err != nil {
-			return nil, nil, fmt.Errorf("读取响应失败: %w", err)
-		}
-
 		// 检查是否需要 URL 降级
 		if shouldFallbackToNextURL(nil, resp.StatusCode) && urlIdx < len(availableURLs)-1 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+			_ = resp.Body.Close()
 			log.Printf("[antigravity] loadCodeAssist URL fallback (HTTP %d): %s -> %s", resp.StatusCode, baseURL, availableURLs[urlIdx+1])
 			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			return nil, nil, fmt.Errorf("loadCodeAssist 失败 (HTTP %d): %s", resp.StatusCode, string(respBodyBytes))
+			errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return nil, nil, fmt.Errorf("读取响应失败: %w", readErr)
+			}
+			return nil, nil, buildOAuthStatusError("loadCodeAssist 失败", resp.StatusCode, resp.Header, errBody)
+		}
+
+		respBodyBytes, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+		_ = resp.Body.Close() // 立即关闭，避免循环内 defer 导致的资源泄漏
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取响应失败: %w", err)
 		}
 
 		var loadResp LoadCodeAssistResponse
@@ -563,6 +1053,9 @@ func (c *Client) OnboardUser(ctx context.Context, accessToken, tierID string) (s
 		return "", fmt.Errorf("序列化请求失败: %w", err)
 	}
 
+	httpClient, cleanup := c.newOAuthHTTPClient(false)
+	defer cleanup()
+
 	availableURLs := BaseURLs
 	var lastErr error
 
@@ -575,11 +1068,12 @@ func (c *Client) OnboardUser(ctx context.Context, accessToken, tierID string) (s
 				lastErr = fmt.Errorf("创建请求失败: %w", err)
 				break
 			}
+			req.GetBody = nil
 			req.Header.Set("Authorization", "Bearer "+accessToken)
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-			resp, err := servertiming.Do(c.httpClient, req)
+			resp, err := servertiming.Do(httpClient, req)
 			if err != nil {
 				lastErr = fmt.Errorf("onboardUser 请求失败: %w", err)
 				if shouldFallbackToNextURL(err, 0) && urlIdx < len(availableURLs)-1 {
@@ -589,20 +1083,27 @@ func (c *Client) OnboardUser(ctx context.Context, accessToken, tierID string) (s
 				return "", lastErr
 			}
 
-			respBodyBytes, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				return "", fmt.Errorf("读取响应失败: %w", err)
-			}
-
 			if shouldFallbackToNextURL(nil, resp.StatusCode) && urlIdx < len(availableURLs)-1 {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+				_ = resp.Body.Close()
 				log.Printf("[antigravity] onboardUser URL fallback (HTTP %d): %s -> %s", resp.StatusCode, baseURL, availableURLs[urlIdx+1])
 				break
 			}
 
 			if resp.StatusCode != http.StatusOK {
-				lastErr = fmt.Errorf("onboardUser 失败 (HTTP %d): %s", resp.StatusCode, string(respBodyBytes))
+				errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+				_ = resp.Body.Close()
+				if readErr != nil {
+					return "", fmt.Errorf("读取响应失败: %w", readErr)
+				}
+				lastErr = buildOAuthStatusError("onboardUser 失败", resp.StatusCode, resp.Header, errBody)
 				return "", lastErr
+			}
+
+			respBodyBytes, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+			_ = resp.Body.Close()
+			if err != nil {
+				return "", fmt.Errorf("读取响应失败: %w", err)
 			}
 
 			var onboardResp OnboardUserResponse
@@ -621,9 +1122,16 @@ func (c *Client) OnboardUser(ctx context.Context, accessToken, tierID string) (s
 			}
 
 			// done=false 时等待后重试，避免在上游仍未完成时提前结束轮询。
+			timer := time.NewTimer(2 * time.Second)
 			select {
-			case <-time.After(2 * time.Second):
+			case <-timer.C:
 			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
 				return "", ctx.Err()
 			}
 		}
@@ -887,6 +1395,7 @@ func (c *Client) SetUserSettings(ctx context.Context, accessToken string) (*SetU
 	if err != nil {
 		return nil, fmt.Errorf("创建请求失败: %w", err)
 	}
+	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "*/*")
@@ -894,19 +1403,26 @@ func (c *Client) SetUserSettings(ctx context.Context, accessToken string) (*SetU
 	req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
 	req.Host = "daily-cloudcode-pa.googleapis.com"
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	httpClient, cleanup := c.newOAuthHTTPClient(false)
+	defer cleanup()
+
+	resp, err := servertiming.Do(httpClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("setUserSettings 请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取响应失败: %w", readErr)
+		}
+		return nil, buildOAuthStatusError("setUserSettings 失败", resp.StatusCode, resp.Header, errBody)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("setUserSettings 失败 (HTTP %d): %s", resp.StatusCode, string(respBody))
+	respBody, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	var result SetUserSettingsResponse
@@ -930,6 +1446,7 @@ func (c *Client) FetchUserInfo(ctx context.Context, accessToken, projectID strin
 	if err != nil {
 		return nil, fmt.Errorf("创建请求失败: %w", err)
 	}
+	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "*/*")
@@ -937,19 +1454,26 @@ func (c *Client) FetchUserInfo(ctx context.Context, accessToken, projectID strin
 	req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
 	req.Host = "daily-cloudcode-pa.googleapis.com"
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	httpClient, cleanup := c.newOAuthHTTPClient(false)
+	defer cleanup()
+
+	resp, err := servertiming.Do(httpClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("fetchUserInfo 请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAuthErrorBodyBytes))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取响应失败: %w", readErr)
+		}
+		return nil, buildOAuthStatusError("fetchUserInfo 失败", resp.StatusCode, resp.Header, errBody)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetchUserInfo 失败 (HTTP %d): %s", resp.StatusCode, string(respBody))
+	respBody, err := readBoundedResponseBody(resp.Body, MaxAuthResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	var result FetchUserInfoResponse

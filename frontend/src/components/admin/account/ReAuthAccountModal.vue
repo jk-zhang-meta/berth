@@ -130,6 +130,13 @@
         :show-help="isAnthropic"
         :show-proxy-warning="isAnthropic"
         :show-cookie-option="isAnthropic"
+        :show-device-code-option="isOpenAI"
+        :show-siwc-option="isOpenAI"
+        :device-verification-url="openaiOAuth.deviceVerificationUrl.value"
+        :device-user-code="openaiOAuth.deviceUserCode.value"
+        :device-status="openaiOAuth.deviceStatus.value"
+        :device-polling="openaiOAuth.devicePolling.value"
+        :siwc-is-reauth="openaiOAuth.siwcIsReauth.value"
         :show-refresh-token-option="isOpenAI || isAntigravity || isGrok"
         :show-sso-option="isGrok"
         :show-email-password-option="false"
@@ -139,6 +146,10 @@
         :show-project-id="isGemini && geminiOAuthType === 'code_assist'"
         :initial-input-method="grokInitialInputMethod"
         @generate-url="handleGenerateUrl"
+        @generate-siwc-url="handleOpenAIGenerateSIWCUrl"
+        @start-device-auth="handleOpenAIStartDeviceAuth"
+        @stop-device-auth="openaiOAuth.stopDeviceAuthPolling"
+        @update:input-method="handleOAuthInputMethodChange"
         @cookie-auth="handleCookieAuth"
         @validate-refresh-token="handleValidateRefreshToken"
         @import-sso="handleGrokImportSSO"
@@ -213,6 +224,7 @@ import OAuthAuthorizationFlow from '@/components/account/OAuthAuthorizationFlow.
 interface OAuthFlowExposed {
   authCode: string
   oauthState: string
+  oauthClientId: string
   projectId: string
   sessionKey: string
   inputMethod: AuthInputMethod
@@ -256,13 +268,17 @@ const isAntigravity = computed(() => props.account?.platform === 'antigravity')
 const isGrok = computed(() => props.account?.platform === 'grok')
 
 /**
- * Grok reauth default tab (password auth is hidden):
- * - refresh_token when RT may still work
- * - SSO cookie otherwise
+ * Initial reauth tab selection:
+ * - OpenAI SIWC accounts auto-select 'siwc' so saved client_id/device_id are reused
+ * - Grok selects 'refresh_token' when RT exists, else 'sso_cookie'
+ * - Otherwise 'manual'
  */
 const grokInitialInputMethod = computed<AuthInputMethod>(() => {
-  if (!isGrok.value) return 'manual'
   const creds = (props.account?.credentials || {}) as Record<string, unknown>
+  if (isOpenAI.value && typeof creds.auth_mode === 'string' && creds.auth_mode.toLowerCase() === 'siwc') {
+    return 'siwc'
+  }
+  if (!isGrok.value) return 'manual'
   const hasRT =
     (typeof creds.refresh_token === 'string' && creds.refresh_token.trim() !== '') ||
     (typeof creds.has_refresh_token === 'boolean' && creds.has_refresh_token)
@@ -300,11 +316,14 @@ const currentError = computed(() => {
   return claudeOAuth.error.value
 })
 
-// Computed — footer "complete auth" only for code-exchange flows, not SSO/password/RT.
+// Computed — footer "complete auth" only for code-exchange flows, not SSO/password/RT/device_code.
 const isManualInputMethod = computed(() => {
   const method = oauthFlowRef.value?.inputMethod
-  if (method === 'sso_cookie' || method === 'email_password' || method === 'refresh_token') {
+  if (method === 'sso_cookie' || method === 'email_password' || method === 'refresh_token' || method === 'device_code') {
     return false
+  }
+  if (method === 'siwc') {
+    return true
   }
   // OpenAI/Gemini/Antigravity/Grok use manual code paste by default (no cookie auth)
   return (
@@ -385,6 +404,57 @@ const handleGenerateUrl = async () => {
   }
 }
 
+const handleOAuthInputMethodChange = () => {
+  if (isOpenAILike.value) {
+    openaiOAuth.resetState()
+  }
+}
+
+const buildOpenAIReauthCredentials = (tokenInfo: import('@/composables/useOpenAIOAuth').OpenAITokenInfo) => {
+  const credentials = openaiOAuth.buildCredentials(tokenInfo)
+  // Explicitly clear auth_mode on non-SIWC reauth so stale SIWC/PAT mode is never retained.
+  if (!credentials.auth_mode) {
+    credentials.auth_mode = ''
+  }
+  return credentials
+}
+
+const applyOpenAIReauthTokenInfo = async (tokenInfo: import('@/composables/useOpenAIOAuth').OpenAITokenInfo) => {
+  if (!props.account) return
+  const credentials = buildOpenAIReauthCredentials(tokenInfo)
+  const extra = openaiOAuth.buildExtraInfo(tokenInfo)
+
+  try {
+    const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
+      type: 'oauth',
+      credentials,
+      extra
+    })
+
+    appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+    emit('reauthorized', updatedAccount)
+    handleClose()
+  } catch (error: any) {
+    openaiOAuth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+    appStore.showError(openaiOAuth.error.value)
+  }
+}
+
+const handleOpenAIGenerateSIWCUrl = async () => {
+  if (!props.account || !isOpenAILike.value) return
+  await openaiOAuth.generateSIWCAuthUrl({
+    proxyId: props.account.proxy_id,
+    accountId: props.account.id
+  })
+}
+
+const handleOpenAIStartDeviceAuth = async () => {
+  if (!props.account || !isOpenAILike.value) return
+  await openaiOAuth.startDeviceAuth(props.account.proxy_id, (tokenInfo) => {
+    void applyOpenAIReauthTokenInfo(tokenInfo)
+  })
+}
+
 const handleExchangeCode = async () => {
   if (!props.account) return
 
@@ -392,7 +462,7 @@ const handleExchangeCode = async () => {
   if (!authCode.trim()) return
 
   if (isOpenAILike.value) {
-    // OpenAI OAuth flow
+    // OpenAI OAuth / SIWC flow
     const oauthClient = openaiOAuth
     const sessionId = oauthClient.sessionId.value
     if (!sessionId) return
@@ -403,32 +473,24 @@ const handleExchangeCode = async () => {
       return
     }
 
-    const tokenInfo = await oauthClient.exchangeAuthCode(
-      authCode.trim(),
-      sessionId,
-      stateToUse,
-      props.account.proxy_id
-    )
+    const isSiwc = oauthFlowRef.value?.inputMethod === 'siwc'
+    const tokenInfo = isSiwc
+      ? await oauthClient.exchangeSIWCCode({
+          code: authCode.trim(),
+          sessionId,
+          state: stateToUse,
+          clientId: (oauthFlowRef.value?.oauthClientId || '').trim(),
+          proxyId: props.account.proxy_id
+        })
+      : await oauthClient.exchangeAuthCode(
+          authCode.trim(),
+          sessionId,
+          stateToUse,
+          props.account.proxy_id
+        )
     if (!tokenInfo) return
 
-    // Build credentials and extra info
-    const credentials = oauthClient.buildCredentials(tokenInfo)
-    const extra = oauthClient.buildExtraInfo(tokenInfo)
-
-    try {
-      const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
-        type: 'oauth',
-        credentials,
-        extra
-      })
-
-      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
-      emit('reauthorized', updatedAccount)
-      handleClose()
-    } catch (error: any) {
-      oauthClient.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
-      appStore.showError(oauthClient.error.value)
-    }
+    await applyOpenAIReauthTokenInfo(tokenInfo)
   } else if (isGemini.value) {
     const sessionId = geminiOAuth.sessionId.value
     if (!sessionId) return
@@ -649,7 +711,7 @@ const handleValidateRefreshToken = async (refreshTokenInput: string) => {
 
       const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
         type: 'oauth',
-        credentials: openaiOAuth.buildCredentials(tokenInfo),
+        credentials: buildOpenAIReauthCredentials(tokenInfo),
         extra: openaiOAuth.buildExtraInfo(tokenInfo)
       })
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))

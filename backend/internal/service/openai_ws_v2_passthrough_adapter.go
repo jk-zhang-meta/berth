@@ -18,6 +18,7 @@ import (
 	"github.com/jk-zhang-meta/berth/internal/pkg/requestmodel"
 	openaiwsv2 "github.com/jk-zhang-meta/berth/internal/service/openai_ws_v2"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type openAIWSClientFrameConn struct {
@@ -714,7 +715,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		firstClientMessage = liteFirstMessage
 	}
-	if isNativeCodexPrivacy {
+	if isNativeCodexPrivacy && !account.IsOpenAISIWC() {
 		sanitized, changed, privacyErr := sanitizeCodexWebSocketFrame(firstClientMessage, account.Proxy)
 		if privacyErr != nil {
 			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request privacy context", privacyErr)
@@ -784,7 +785,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	} else if compatibilityChanged {
 		firstClientMessage = normalized
 	}
-	if account.IsOpenAIOAuthLike() {
+	if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() {
 		aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(firstClientMessage)
 		if aliasErr != nil {
 			return aliasErr
@@ -794,12 +795,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			firstClientMessage = aliasedBody
 		}
 	}
-	accountScopedFirst, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(firstClientMessage, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
-	if scopeErr != nil {
-		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
-	}
-	if accountScoped {
-		firstClientMessage = accountScopedFirst
+	if !account.IsOpenAISIWC() {
+		accountScopedFirst, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(firstClientMessage, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+		if scopeErr != nil {
+			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
+		}
+		if accountScoped {
+			firstClientMessage = accountScopedFirst
+		}
+	} else if strings.TrimSpace(gjson.GetBytes(firstClientMessage, "type").String()) == "response.create" {
+		if updated, err := enforceSIWCWSFrameDefaults(firstClientMessage); err == nil {
+			firstClientMessage = updated
+		}
 	}
 	usageMeta := newOpenAIWSPassthroughUsageMeta(initialRequestModel, firstClientMessage)
 	updatedFirst, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, firstClientMessage)
@@ -1034,7 +1041,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						turnLifecycle.cancelResponseCreate()
 					}
 				}()
-				if isNativeCodexPrivacy {
+				if isNativeCodexPrivacy && !account.IsOpenAISIWC() {
 					sanitized, changed, privacyErr := sanitizeCodexWebSocketFrame(payload, account.Proxy)
 					if privacyErr != nil {
 						return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request privacy context", privacyErr)
@@ -1052,7 +1059,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					payload = normalized
 				}
 			}
-			if account.IsOpenAIOAuthLike() && (isResponseCreate || eventType == "session.update") {
+			if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() && (isResponseCreate || eventType == "session.update") {
 				aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(payload)
 				if aliasErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, aliasErr.Error(), aliasErr)
@@ -1062,13 +1069,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					payload = aliasedBody
 				}
 			}
-			if isResponseCreate || eventType == "session.update" {
+			if !account.IsOpenAISIWC() && (isResponseCreate || eventType == "session.update") {
 				accountScopedPayload, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(payload, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
 				if scopeErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
 				}
 				if accountScoped {
 					payload = accountScopedPayload
+				}
+			}
+			if account.IsOpenAISIWC() && isResponseCreate {
+				if updated, err := enforceSIWCWSFrameDefaults(payload); err == nil {
+					payload = updated
 				}
 			}
 			if isResponseCreate {
@@ -1525,6 +1537,28 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		hooks.AfterTurn(turnCount+1, nil, turnErr)
 	}
 	return turnErr
+}
+
+func enforceSIWCWSFrameDefaults(payload []byte) ([]byte, error) {
+	if len(payload) == 0 {
+		return payload, nil
+	}
+	updated := payload
+	if store := gjson.GetBytes(updated, "store"); !store.Exists() || store.Type != gjson.False {
+		next, err := sjson.SetBytes(updated, "store", false)
+		if err != nil {
+			return payload, err
+		}
+		updated = next
+	}
+	if stream := gjson.GetBytes(updated, "stream"); !stream.Exists() || stream.Type != gjson.True {
+		next, err := sjson.SetBytes(updated, "stream", true)
+		if err != nil {
+			return payload, err
+		}
+		updated = next
+	}
+	return updated, nil
 }
 
 func openAIWSPassthroughRelayClientClose(exit openaiwsv2.RelayExit, completedTurns int) (coderws.StatusCode, string, bool) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jk-zhang-meta/berth/internal/handler/dto"
 	"github.com/jk-zhang-meta/berth/internal/pkg/adminaccess"
+	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/jk-zhang-meta/berth/internal/pkg/openai"
 	"github.com/jk-zhang-meta/berth/internal/pkg/response"
 	"github.com/jk-zhang-meta/berth/internal/service"
@@ -25,6 +26,7 @@ type OpenAIOAuthHandler struct {
 	referralService    openAIReferralService
 	rateLimitService   openAIAccountStateRecoverer
 	stewards           *service.StewardStore
+	oauthRefreshAPI    *service.OAuthRefreshAPI
 }
 
 func (h *OpenAIOAuthHandler) SetStewards(store *service.StewardStore) {
@@ -32,6 +34,13 @@ func (h *OpenAIOAuthHandler) SetStewards(store *service.StewardStore) {
 		return
 	}
 	h.stewards = store
+}
+
+func (h *OpenAIOAuthHandler) SetOAuthRefreshAPI(api *service.OAuthRefreshAPI) {
+	if h == nil {
+		return
+	}
+	h.oauthRefreshAPI = api
 }
 
 func (h *OpenAIOAuthHandler) allowAccount(c *gin.Context, accountID int64) bool {
@@ -302,6 +311,33 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	// 再被凭据写守卫拦下的无谓副作用(外审第6轮)。
 	if account.IsCredentialShadow() {
 		response.BadRequest(c, "Cannot refresh spark shadow account; its credentials are managed by the parent account")
+		return
+	}
+
+	if h.oauthRefreshAPI != nil {
+		if h.openaiOAuthService == nil {
+			response.InternalError(c, "OpenAI OAuth service is not configured")
+			return
+		}
+		executor := service.NewOpenAITokenRefresher(h.openaiOAuthService, nil)
+		result, refreshErr := h.oauthRefreshAPI.ForceRefresh(c.Request.Context(), account, executor)
+		if refreshErr != nil {
+			response.ErrorFrom(c, refreshErr)
+			return
+		}
+		if result == nil || result.LockHeld {
+			response.ErrorFrom(c, infraerrors.Conflict("OAUTH_REFRESH_IN_PROGRESS", "token refresh is already in progress on another worker; retry in a few seconds"))
+			return
+		}
+		if !result.Refreshed {
+			response.ErrorFrom(c, infraerrors.Conflict("OAUTH_REFRESH_NOT_APPLIED", "token refresh was not executed or was superseded by a concurrent credential update; retry if needed"))
+			return
+		}
+		updatedAccount := result.Account
+		if updatedAccount == nil {
+			updatedAccount = account
+		}
+		response.Success(c, dto.AccountFromService(updatedAccount))
 		return
 	}
 

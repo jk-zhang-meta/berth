@@ -62,6 +62,20 @@ pub struct HeartbeatReport {
     pub measured_links: Option<Vec<MeasuredPeerLink>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_reverse_tunnels: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+impl HeartbeatReport {
+    /// Capability flags advertised in heartbeat `meta` so Central can safely detect
+    /// upgraded Edge nodes during a Central-first rolling upgrade.
+    pub fn default_capabilities_meta() -> serde_json::Value {
+        serde_json::json!({
+            "oauth_h1_isolated": true,
+            "siwc_auth_mode": true,
+            "zstd_request": true,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,6 +121,10 @@ pub struct OAuthTaskDto {
     pub follow_redirects: bool,
     #[serde(default)]
     pub claim_id: String,
+    #[serde(default)]
+    pub tls_profile: String,
+    #[serde(default)]
+    pub header_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,6 +176,8 @@ pub struct UpstreamCredentialDto {
     pub platform: String,
     #[serde(default)]
     pub account_type: String,
+    #[serde(default)]
+    pub auth_mode: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
     #[serde(default)]
@@ -324,6 +344,7 @@ impl CentralClient {
             agent_sha256: String::new(),
             measured_links: None,
             live_reverse_tunnels: None,
+            meta: None,
         };
         Ok(self.heartbeat_full(&report).await?.revocation_snapshot)
     }
@@ -495,15 +516,29 @@ impl CentralClient {
         resp_body_base64: &str,
         resp_body: &str,
         error_msg: &str,
+        error_phase: Option<&str>,
     ) -> Result<()> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "claim_id": claim_id,
-            "status_code": status_code,
-            "resp_headers": resp_headers,
-            "resp_body_base64": resp_body_base64,
-            "resp_body": resp_body,
-            "error": error_msg,
-        }))?;
+        #[derive(Serialize)]
+        struct CompleteOAuthBody<'a> {
+            claim_id: &'a str,
+            status_code: u16,
+            resp_headers: &'a HashMap<String, Vec<String>>,
+            resp_body_base64: &'a str,
+            resp_body: &'a str,
+            error: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error_phase: Option<&'a str>,
+        }
+        let payload = CompleteOAuthBody {
+            claim_id,
+            status_code,
+            resp_headers,
+            resp_body_base64,
+            resp_body,
+            error: error_msg,
+            error_phase: error_phase.filter(|s| !s.is_empty()),
+        };
+        let body = serde_json::to_vec(&payload)?;
         let path = format!("/api/v1/internal/edge/oauth-tasks/{task_id}/complete");
         let (code, _) = self
             .do_signed_json(&self.http, reqwest::Method::POST, &path, body)
@@ -763,5 +798,100 @@ mod tests {
             assert_eq!(exp, 0);
             let _ = h.await;
         }
+    }
+
+    #[test]
+    fn wire_dtos_serialize_and_deserialize_v250_fields() {
+        let hb = HeartbeatReport {
+            status: "active".into(),
+            agent_version: "2.5.0-edge-rs".into(),
+            agent_arch: "linux/amd64".into(),
+            agent_sha256: "abc".into(),
+            measured_links: None,
+            live_reverse_tunnels: None,
+            meta: Some(HeartbeatReport::default_capabilities_meta()),
+        };
+        let hb_val: serde_json::Value = serde_json::to_value(&hb).unwrap();
+        assert_eq!(hb_val["meta"]["oauth_h1_isolated"], true);
+        assert_eq!(hb_val["meta"]["siwc_auth_mode"], true);
+        assert_eq!(hb_val["meta"]["zstd_request"], true);
+
+        let task: OAuthTaskDto = serde_json::from_str(
+            r#"{
+                "task_id": "t-1",
+                "tls_profile": "claude_oauth_h1_no_alpn",
+                "header_order": ["Host", "Accept", "Content-Type", "User-Agent"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(task.tls_profile, "claude_oauth_h1_no_alpn");
+        assert_eq!(
+            task.header_order,
+            vec!["Host", "Accept", "Content-Type", "User-Agent"]
+        );
+
+        let cred: UpstreamCredentialDto = serde_json::from_str(
+            r#"{
+                "account_id": 42,
+                "platform": "openai",
+                "account_type": "oauth",
+                "auth_mode": "siwc",
+                "base_url": "https://api.openai.com"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cred.auth_mode, "siwc");
+    }
+
+    #[tokio::test]
+    async fn complete_oauth_task_omits_error_phase_on_success_and_emits_on_error() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let capture_body = |expected_phase: Option<&'static str>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                let v: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                match expected_phase {
+                    None => assert!(
+                        v.get("error_phase").is_none(),
+                        "error_phase must be omitted on success: {v}"
+                    ),
+                    Some(p) => assert_eq!(v["error_phase"], p),
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            (format!("http://{addr}"), handle)
+        };
+
+        let hdrs = HashMap::new();
+        let (u1, h1) = capture_body(None).await;
+        CentralClient::new(&u1, 1, key.clone())
+            .unwrap()
+            .complete_oauth_task("t1", "c1", 200, &hdrs, "", "ok", "", None)
+            .await
+            .unwrap();
+        h1.await.unwrap();
+
+        let (u2, h2) = capture_body(Some("pre_send")).await;
+        CentralClient::new(&u2, 1, key.clone())
+            .unwrap()
+            .complete_oauth_task("t2", "c2", 0, &hdrs, "", "", "tls fail", Some("pre_send"))
+            .await
+            .unwrap();
+        h2.await.unwrap();
+
+        let (u3, h3) = capture_body(Some("post_send")).await;
+        CentralClient::new(&u3, 1, key)
+            .unwrap()
+            .complete_oauth_task("t3", "c3", 0, &hdrs, "", "", "timeout", Some("post_send"))
+            .await
+            .unwrap();
+        h3.await.unwrap();
     }
 }

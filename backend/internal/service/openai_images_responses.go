@@ -1845,7 +1845,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err := validateOpenAIImagesModel(upstreamModel); err != nil {
 		return nil, err
 	}
-	direct := usesCodexDirectImages(upstreamModel) && !isOpenAIImagesForceResponses(ctx)
+	direct := !account.IsOpenAISIWC() && usesCodexDirectImages(upstreamModel) && !isOpenAIImagesForceResponses(ctx)
 	beginUpstreamResponseModelObservation(c)
 	SetOpsUpstreamModel(c, upstreamModel)
 	uploadParts := make([]string, 0, len(parsed.Uploads))
@@ -1875,7 +1875,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		responsesBody, targetURL, err = buildOpenAIImagesOAuthPayloadForContext(ctx, parsed, upstreamModel)
 	} else {
 		responsesBody, err = buildOpenAIImagesResponsesRequest(parsed, upstreamModel)
-		targetURL = chatgptCodexURL
+		if !account.IsOpenAISIWC() {
+			targetURL = chatgptCodexURL
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -1886,9 +1888,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		return nil, err
 	}
 	// 复用 Codex 认证、影子账号及指纹头；仅切换已构造请求的端点和响应协议。
-	upstreamReq.URL, err = url.Parse(targetURL)
-	if err != nil {
-		return nil, err
+	// SIWC 账号保持 buildUpstreamRequest 解析出的 https://api.openai.com/v1/responses，不覆写为 chatgptCodexURL。
+	if targetURL != "" {
+		upstreamReq.URL, err = url.Parse(targetURL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	upstreamReq.Header.Set("Content-Type", "application/json")
 	upstreamReq.Header.Set("Accept", "text/event-stream")
@@ -1897,7 +1902,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		if !parsed.Stream {
 			upstreamReq.Header.Set("Accept", "application/json")
 		}
-	} else {
+	} else if !account.IsOpenAISIWC() {
 		upstreamReq.Header.Set("OpenAI-Beta", "responses=experimental")
 	}
 

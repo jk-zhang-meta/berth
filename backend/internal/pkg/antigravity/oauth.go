@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -373,6 +375,46 @@ func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
 		return nil, false
 	}
 	return session, true
+}
+
+var (
+	// ErrSessionNotFoundOrExpired indicates an Antigravity OAuth session is missing, consumed, or expired.
+	ErrSessionNotFoundOrExpired = errors.New("session 不存在或已过期")
+	// ErrInvalidState indicates an Antigravity OAuth callback state mismatch.
+	ErrInvalidState = errors.New("state 无效")
+)
+
+// VerifyState performs constant-time verification of OAuth state values.
+func VerifyState(expected, actual string) bool {
+	expected = strings.TrimSpace(expected)
+	actual = strings.TrimSpace(actual)
+	if expected == "" || actual == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(actual)) == 1
+}
+
+// TryConsume atomically validates state via constant-time comparison and removes
+// the session under a single write lock so concurrent callbacks cannot replay it.
+func (s *SessionStore) TryConsume(sessionID, state string) (*OAuthSession, error) {
+	if s == nil {
+		return nil, ErrSessionNotFoundOrExpired
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[sessionID]
+	if !ok || session == nil {
+		return nil, ErrSessionNotFoundOrExpired
+	}
+	if time.Since(session.CreatedAt) > SessionTTL {
+		delete(s.sessions, sessionID)
+		return nil, ErrSessionNotFoundOrExpired
+	}
+	if !VerifyState(session.State, state) {
+		return nil, ErrInvalidState
+	}
+	delete(s.sessions, sessionID)
+	return session, nil
 }
 
 func (s *SessionStore) Delete(sessionID string) {

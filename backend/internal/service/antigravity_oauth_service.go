@@ -2,13 +2,74 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 )
+
+type antigravityNoInternalRetryKey struct{}
+
+func withAntigravityNoInternalRetry(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, antigravityNoInternalRetryKey{}, true)
+}
+
+func isAntigravityNoInternalRetry(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if v, ok := ctx.Value(antigravityNoInternalRetryKey{}).(bool); ok && v {
+		return true
+	}
+	// Running inside WAL RefreshTraceTracker attaches an httptrace.ClientTrace;
+	// disable internal blind retries so single-use refresh tokens are never replayed.
+	return httptrace.ContextClientTrace(ctx) != nil
+}
+
+func mapAntigravityClientError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, antigravity.ErrDirectEgressBlocked) {
+		return ErrCentralDirectEgressBlocked
+	}
+	if errors.Is(err, antigravity.ErrPreSend) {
+		return fmt.Errorf("%w: %w", ErrRefreshPreSend, err)
+	}
+	var statusErr *antigravity.OAuthHTTPStatusError
+	if errors.As(err, &statusErr) {
+		if cooldownErr := ParseRetryAfterCooldown(statusErr.StatusCode, statusErr.Header, err); cooldownErr != nil {
+			return cooldownErr
+		}
+	}
+	return err
+}
+
+func waitAntigravityBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 type AntigravityOAuthService struct {
 	sessionStore *antigravity.SessionStore
@@ -93,38 +154,53 @@ type AntigravityTokenInfo struct {
 
 // ExchangeCode 用 authorization code 交换 token
 func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *AntigravityExchangeCodeInput) (*AntigravityTokenInfo, error) {
-	session, ok := s.sessionStore.Get(input.SessionID)
-	if !ok {
-		return nil, fmt.Errorf("session 不存在或已过期")
+	if input == nil {
+		return nil, fmt.Errorf("input 不能为空")
 	}
 
-	if strings.TrimSpace(input.State) == "" || input.State != session.State {
-		return nil, fmt.Errorf("state 无效")
-	}
-
-	// 确定代理 URL（fail-closed）
-	proxyURL := session.ProxyURL
+	// Resolve requested proxy BEFORE atomic session consumption so a local proxy
+	// lookup failure never destroys the user's one-time OAuth session.
+	var overrideProxyURL string
 	if input.ProxyID != nil && *input.ProxyID > 0 {
 		resolved, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, input.ProxyID, nil)
 		if proxyErr != nil {
 			return nil, fmt.Errorf("解析代理失败: %w", proxyErr)
 		}
-		proxyURL = resolved
+		overrideProxyURL = resolved
+	}
+
+	session, err := s.sessionStore.TryConsume(input.SessionID, input.State)
+	if err != nil {
+		return nil, err
+	}
+
+	// 确定代理 URL（fail-closed）
+	proxyURL := session.ProxyURL
+	if overrideProxyURL != "" {
+		proxyURL = overrideProxyURL
 	}
 
 	client, err := antigravity.NewClient(proxyURL)
 	if err != nil {
+		if time.Since(session.CreatedAt) <= antigravity.SessionTTL {
+			s.sessionStore.Set(input.SessionID, session)
+		}
+		if errors.Is(err, antigravity.ErrDirectEgressBlocked) {
+			return nil, ErrCentralDirectEgressBlocked
+		}
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
 	}
 
-	// 交换 token
-	tokenResp, err := client.ExchangeCode(ctx, input.Code, session.CodeVerifier)
-	if err != nil {
-		return nil, fmt.Errorf("token 交换失败: %w", err)
-	}
+	oauthCtx := WithEdgeOAuthRequestProfile(ctx, EdgeOAuthTLSProfileAntigravityH1, nil)
 
-	// 删除 session
-	s.sessionStore.Delete(input.SessionID)
+	// 交换 token
+	tokenResp, err := client.ExchangeCode(oauthCtx, input.Code, session.CodeVerifier)
+	if err != nil {
+		return nil, fmt.Errorf("token 交换失败: %w", mapAntigravityClientError(err))
+	}
+	if tokenResp == nil || strings.TrimSpace(tokenResp.AccessToken) == "" || tokenResp.ExpiresIn <= 0 {
+		return nil, fmt.Errorf("token 交换失败: 上游返回无效 token 响应")
+	}
 
 	// 计算过期时间（减去 5 分钟安全窗口）
 	expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - int64(antigravityOAuthExpirySkew/time.Second)
@@ -138,7 +214,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 获取用户信息
-	userInfo, err := client.GetUserInfo(ctx, tokenResp.AccessToken)
+	userInfo, err := client.GetUserInfo(oauthCtx, tokenResp.AccessToken)
 	if err != nil {
 		fmt.Printf("[AntigravityOAuth] 警告: 获取用户信息失败: %v\n", err)
 	} else {
@@ -146,7 +222,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 获取 project_id + plan_type（部分账户类型可能没有），失败时重试
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenResp.AccessToken, proxyURL, 3)
+	loadResult, loadErr := s.loadProjectIDWithRetry(oauthCtx, tokenResp.AccessToken, proxyURL, 3)
 	if loadErr != nil {
 		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
 		result.ProjectIDMissing = true
@@ -159,7 +235,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 令牌刚获取，立即设置隐私（不依赖后续账号创建流程）
-	result.PrivacyMode = setAntigravityPrivacy(ctx, result.AccessToken, result.ProjectID, proxyURL)
+	result.PrivacyMode = setAntigravityPrivacy(oauthCtx, result.AccessToken, result.ProjectID, proxyURL)
 
 	return result, nil
 }
@@ -168,29 +244,46 @@ const antigravityOAuthExpirySkew = 5 * time.Minute
 
 // RefreshToken 刷新 token
 func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*AntigravityTokenInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	oauthCtx := WithEdgeOAuthRequestProfile(ctx, EdgeOAuthTLSProfileAntigravityH1, nil)
+	maxAttempts := 3
+	if isAntigravityNoInternalRetry(ctx) {
+		maxAttempts = 0
+	}
+
 	var lastErr error
 
-	for attempt := 0; attempt <= 3; attempt++ {
+	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
 			if backoff > 30*time.Second {
 				backoff = 30 * time.Second
 			}
-			time.Sleep(backoff)
+			if err := waitAntigravityBackoff(ctx, backoff); err != nil {
+				return nil, err
+			}
 		}
 
 		client, err := antigravity.NewClient(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("create antigravity client failed: %w", err)
+			if errors.Is(err, antigravity.ErrDirectEgressBlocked) {
+				return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, ErrCentralDirectEgressBlocked)
+			}
+			return nil, fmt.Errorf("%w: create antigravity client failed: %w", ErrRefreshPreSend, err)
 		}
-		tokenResp, err := client.RefreshToken(ctx, refreshToken)
+		tokenResp, err := client.RefreshToken(oauthCtx, refreshToken)
+		if err == nil && (tokenResp == nil || strings.TrimSpace(tokenResp.AccessToken) == "" || tokenResp.ExpiresIn <= 0) {
+			err = fmt.Errorf("token 刷新失败: 上游返回无效 token 响应")
+		}
 		if err == nil {
 			now := time.Now()
 			expiresAt := now.Unix() + tokenResp.ExpiresIn - int64(antigravityOAuthExpirySkew/time.Second)
 			fmt.Printf("[AntigravityOAuth] Token refreshed: expires_in=%d, expires_at=%d (%s)\n",
 				tokenResp.ExpiresIn, expiresAt, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
 			return &AntigravityTokenInfo{
-				AccessToken:  tokenResp.AccessToken,
+				AccessToken:  strings.TrimSpace(tokenResp.AccessToken),
 				RefreshToken: tokenResp.RefreshToken,
 				ExpiresIn:    tokenResp.ExpiresIn,
 				ExpiresAt:    expiresAt,
@@ -198,14 +291,28 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
 			}, nil
 		}
 
-		if isNonRetryableAntigravityOAuthError(err) {
-			return nil, err
+		mappedErr := mapAntigravityClientError(err)
+		if errors.Is(mappedErr, ErrCentralDirectEgressBlocked) {
+			return nil, mappedErr
+		}
+		var cooldownErr *RefreshCooldownError
+		if errors.As(mappedErr, &cooldownErr) {
+			return nil, mappedErr
+		}
+		if errors.Is(mappedErr, ErrRefreshPreSend) {
+			return nil, mappedErr
+		}
+		if isNonRetryableAntigravityOAuthError(mappedErr) {
+			return nil, mappedErr
 		}
 		// 代理连接错误（TCP 超时、连接拒绝、DNS 失败）不重试，立即返回
-		if antigravity.IsConnectionError(err) {
-			return nil, fmt.Errorf("proxy unavailable: %w", err)
+		if antigravity.IsConnectionError(mappedErr) {
+			return nil, fmt.Errorf("proxy unavailable: %w", mappedErr)
 		}
-		lastErr = err
+		if maxAttempts == 0 {
+			return nil, mappedErr
+		}
+		lastErr = mappedErr
 	}
 
 	return nil, fmt.Errorf("token 刷新失败 (重试后): %w", lastErr)
@@ -256,14 +363,27 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 }
 
 func isNonRetryableAntigravityOAuthError(err error) bool {
-	msg := err.Error()
-	nonRetryable := []string{
-		"invalid_grant",
+	if err == nil {
+		return false
+	}
+	if antigravity.IsTerminalOAuthGrantError(err) {
+		return true
+	}
+	// Structured HTTP status errors without a conservative TerminalOAuthGrantError
+	// (such as generic invalid_grant) must NOT be classified as terminal revocation.
+	var statusErr *antigravity.OAuthHTTPStatusError
+	if errors.As(err, &statusErr) {
+		return false
+	}
+	if antigravity.IsConnectionError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
 		"invalid_client",
 		"unauthorized_client",
 		"access_denied",
-	}
-	for _, needle := range nonRetryable {
+	} {
 		if strings.Contains(msg, needle) {
 			return true
 		}
@@ -284,12 +404,19 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 
 	proxyURL, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, account.ProxyID, account.Proxy)
 	if proxyErr != nil {
-		return nil, fmt.Errorf("解析账号代理失败: %w", proxyErr)
+		return nil, fmt.Errorf("%w: 解析账号代理失败: %w", ErrRefreshPreSend, proxyErr)
 	}
 
-	tokenInfo, err := s.RefreshToken(ctx, refreshToken, proxyURL)
+	accountCtx := WithEdgeOAuthAccountID(ctx, account.ID)
+	accountCtx = WithEdgeOAuthRequestProfile(accountCtx, EdgeOAuthTLSProfileAntigravityH1, nil)
+	refreshCtx := withAntigravityNoInternalRetry(accountCtx)
+
+	tokenInfo, err := s.RefreshToken(refreshCtx, refreshToken, proxyURL)
 	if err != nil {
 		return nil, err
+	}
+	if tokenInfo == nil || strings.TrimSpace(tokenInfo.AccessToken) == "" || tokenInfo.ExpiresIn <= 0 {
+		return nil, fmt.Errorf("token 刷新失败: 上游返回无效 token 响应")
 	}
 
 	// 保留原有的 email
@@ -300,7 +427,7 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 
 	// 每次刷新都调用 LoadCodeAssist 获取 project_id + plan_type，失败时重试
 	existingProjectID := strings.TrimSpace(account.GetCredential("project_id"))
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenInfo.AccessToken, proxyURL, 3)
+	loadResult, loadErr := s.loadProjectIDWithRetry(accountCtx, tokenInfo.AccessToken, proxyURL, 3)
 
 	if loadErr != nil {
 		tokenInfo.ProjectID = existingProjectID
@@ -338,11 +465,16 @@ func (s *AntigravityOAuthService) loadProjectIDWithRetry(ctx context.Context, ac
 			if backoff > 8*time.Second {
 				backoff = 8 * time.Second
 			}
-			time.Sleep(backoff)
+			if err := waitAntigravityBackoff(ctx, backoff); err != nil {
+				return nil, err
+			}
 		}
 
 		client, err := antigravity.NewClient(proxyURL)
 		if err != nil {
+			if errors.Is(err, antigravity.ErrDirectEgressBlocked) {
+				return nil, ErrCentralDirectEgressBlocked
+			}
 			return nil, fmt.Errorf("create antigravity client failed: %w", err)
 		}
 		loadResp, loadRaw, err := client.LoadCodeAssist(ctx, accessToken)
@@ -439,7 +571,8 @@ func (s *AntigravityOAuthService) FillProjectID(ctx context.Context, account *Ac
 	if proxyErr != nil {
 		return "", fmt.Errorf("解析账号代理失败: %w", proxyErr)
 	}
-	result, err := s.loadProjectIDWithRetry(ctx, accessToken, proxyURL, 3)
+	accountCtx := WithEdgeOAuthAccountID(ctx, account.ID)
+	result, err := s.loadProjectIDWithRetry(accountCtx, accessToken, proxyURL, 3)
 	if result != nil {
 		return result.ProjectID, err
 	}

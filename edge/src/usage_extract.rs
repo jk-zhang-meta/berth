@@ -57,6 +57,7 @@ enum TapDecoder {
     Gzip(flate2::write::GzDecoder<BoundedTapSink>),
     Deflate(flate2::write::ZlibDecoder<BoundedTapSink>),
     Brotli(Box<brotli::DecompressorWriter<BoundedTapSink>>),
+    Zstd(Box<zstd::stream::write::Decoder<'static, BoundedTapSink>>),
 }
 
 impl TapDecoder {
@@ -80,6 +81,12 @@ impl TapDecoder {
                 }
                 Ok(d.get_mut().take_bytes())
             }
+            TapDecoder::Zstd(d) => {
+                if d.write_all(chunk).is_err() || d.flush().is_err() {
+                    return Err(());
+                }
+                Ok(d.get_mut().take_bytes())
+            }
         }
     }
 
@@ -90,6 +97,7 @@ impl TapDecoder {
             TapDecoder::Brotli(d) => match d.into_inner() {
                 Ok(mut s) | Err(mut s) => s.take_bytes(),
             },
+            TapDecoder::Zstd(d) => (*d).finish().map(|mut s| s.take_bytes()).unwrap_or_default(),
         }
     }
 }
@@ -200,7 +208,19 @@ impl UsageStreamSniffer {
                     ),
                 ))),
             ),
-            // Unknown or stacked Content-Encoding (e.g. zstd): gracefully skip sniffing without
+            Some("zstd") => match zstd::stream::write::Decoder::new(BoundedTapSink::new(
+                MAX_DECOMPRESSED_TAP_BYTES,
+            )) {
+                Ok(mut dec) => {
+                    if dec.window_log_max(24).is_ok() {
+                        (false, Some(TapDecoder::Zstd(Box::new(dec))))
+                    } else {
+                        (true, None)
+                    }
+                }
+                Err(_) => (true, None),
+            },
+            // Unknown or stacked Content-Encoding: gracefully skip sniffing without
             // disturbing wire forwarding.
             Some(_) => (true, None),
         };
@@ -735,5 +755,54 @@ mod tests {
         assert_eq!(u_br.input_tokens, 300);
         assert_eq!(u_br.cache_read_tokens, 900);
         assert_eq!(u_br.output_tokens, 42);
+    }
+
+    #[test]
+    fn extracts_zstd_compressed_sse_and_json_usage_and_caps_window_log() {
+        // 1) zstd SSE (OpenAI Responses) fed in small chunks
+        let sse = b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":900,\"input_tokens_details\":{\"cached_tokens\":350},\"output_tokens\":77}}}\n\n";
+        let zstd_sse = zstd::stream::encode_all(std::io::Cursor::new(sse), 3).unwrap();
+        let mut s_sse = UsageStreamSniffer::new_http(RequestMeta::default(), true, Some("zstd"));
+        for chunk in zstd_sse.chunks(11) {
+            s_sse.feed_http_chunk(chunk);
+        }
+        let u_sse = s_sse.finish();
+        assert_eq!(u_sse.model, "gpt-5.4");
+        assert_eq!(u_sse.input_tokens, 550);
+        assert_eq!(u_sse.cache_read_tokens, 350);
+        assert_eq!(u_sse.output_tokens, 77);
+
+        // 2) zstd non-streaming JSON (Anthropic Messages)
+        let json_body = br#"{"id":"msg_z1","type":"message","model":"claude-sonnet-4-6","usage":{"input_tokens":140,"output_tokens":33,"cache_creation_input_tokens":12,"cache_read_input_tokens":80}}"#;
+        let zstd_json = zstd::stream::encode_all(std::io::Cursor::new(json_body), 3).unwrap();
+        let mut s_json = UsageStreamSniffer::new_http(RequestMeta::default(), false, Some("zstd"));
+        for chunk in zstd_json.chunks(9) {
+            s_json.feed_http_chunk(chunk);
+        }
+        let u_json = s_json.finish();
+        assert_eq!(u_json.model, "claude-sonnet-4-6");
+        assert_eq!(u_json.input_tokens, 140);
+        assert_eq!(u_json.output_tokens, 33);
+        assert_eq!(u_json.cache_creation_tokens, 12);
+        assert_eq!(u_json.cache_read_tokens, 80);
+
+        // 3) Oversized window_log (25 > 24) fails closed cleanly on the tap without panicking
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(25).unwrap();
+        enc.write_all(json_body).unwrap();
+        let high_win = enc.finish().unwrap();
+        let mut s_hi = UsageStreamSniffer::new_http(
+            RequestMeta {
+                model: "fallback-model".into(),
+                stream: false,
+            },
+            false,
+            Some("zstd"),
+        );
+        s_hi.feed_http_chunk(&high_win);
+        let u_hi = s_hi.finish();
+        assert_eq!(u_hi.model, "fallback-model");
+        assert_eq!(u_hi.input_tokens, 0);
+        assert_eq!(u_hi.output_tokens, 0);
     }
 }
