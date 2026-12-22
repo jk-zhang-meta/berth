@@ -343,6 +343,34 @@ func (s *OAuthService) RefreshToken(ctx context.Context, refreshToken string, pr
 	}, nil
 }
 
+type claudeRefreshScopeCtxKey struct{}
+
+// WithClaudeRefreshScope attaches the exact normalized OAuth scope to send on
+// Claude token refresh requests so per-account granted scopes (e.g. setup-token's
+// `user:inference` or pre-plugins grants) are preserved without requesting ungranted scopes.
+func WithClaudeRefreshScope(ctx context.Context, scope string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(scope)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeRefreshScopeCtxKey{}, trimmed)
+}
+
+// ClaudeRefreshScopeFromContext extracts the per-account refresh scope attached via
+// WithClaudeRefreshScope, returning "" when unset.
+func ClaudeRefreshScopeFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(claudeRefreshScopeCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // RefreshAccountToken refreshes token for an account
 func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*TokenInfo, error) {
 	refreshToken := account.GetCredential("refresh_token")
@@ -355,7 +383,9 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 		return nil, fmt.Errorf("%w: failed to resolve account oauth proxy: %w", ErrRefreshPreSend, err)
 	}
 
+	refreshScope := oauth.NormalizeRefreshScope(account.GetCredential("scope"), account.Type == AccountTypeSetupToken)
 	ctx = WithEdgeOAuthAccountID(ctx, account.ID)
+	ctx = WithClaudeRefreshScope(ctx, refreshScope)
 	return s.RefreshToken(ctx, refreshToken, proxyURL)
 }
 

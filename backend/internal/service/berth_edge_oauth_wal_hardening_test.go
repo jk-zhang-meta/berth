@@ -314,7 +314,7 @@ func TestEdgeOAuthRollingUpgradeCageEpochGateAndPreDispatchErrors(t *testing.T) 
 
 		require.Equal(t, int64(42), capturedTask.AccountID)
 		require.Equal(t, int64(0), capturedTask.CageEpoch, "legacy Edge without oauth_h1_isolated MUST receive CageEpoch=0")
-		require.Equal(t, "en_US.UTF-8", capturedTask.AcceptLanguage)
+		require.Empty(t, capturedTask.AcceptLanguage, "Claude OAuth H1 profile MUST suppress synthetic Accept-Language")
 		require.Equal(t, EdgeOAuthTLSProfileClaudeH1NoALPN, capturedTask.TLSProfile)
 		require.Equal(t, []string{"Content-Type", "Accept-Encoding", "User-Agent"}, capturedTask.HeaderOrder)
 		require.Equal(t, "gzip, deflate, br", capturedTask.Headers["Accept-Encoding"])

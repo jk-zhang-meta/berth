@@ -23,16 +23,74 @@ const (
 	TokenURL     = "https://platform.claude.com/v1/oauth/token"
 	RedirectURI  = "https://platform.claude.com/oauth/code/callback"
 
-	// Scopes - Browser URL (includes org:create_api_key for user authorization)
-	ScopeOAuth = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
-	// Scopes - Internal API call (org:create_api_key not supported in API)
-	ScopeAPI = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+	// Scopes - Browser URL (matches native Claude Code CLI c0s() including plugins & privacy consents)
+	ScopeOAuth = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write"
+	// Scopes - Internal API / default token refresh (matches native Claude Code CLI j_n())
+	ScopeAPI = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+	// Scopes - Pre-plugins core API scope used as single fallback when refresh hits 400 invalid_scope
+	ScopeAPICore = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
 	// Scopes - Setup token (inference only)
 	ScopeInference = "user:inference"
 
 	// Session TTL
 	SessionTTL = 30 * time.Minute
 )
+
+// NormalizeRefreshScope preserves an account's actually granted OAuth scopes for
+// token refresh (stripping org:create_api_key which is authorize-only and deduplicating
+// while preserving wire order). Falls back to ScopeInference for setup-token accounts
+// and ScopeAPI for regular OAuth accounts when no granted scope was recorded.
+func NormalizeRefreshScope(grantedScope string, isSetupToken bool) string {
+	fields := strings.Fields(strings.TrimSpace(grantedScope))
+	if len(fields) > 0 {
+		out := make([]string, 0, len(fields))
+		seen := make(map[string]struct{}, len(fields))
+		for _, tok := range fields {
+			if tok == "org:create_api_key" {
+				continue
+			}
+			if _, ok := seen[tok]; ok {
+				continue
+			}
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+		if len(out) > 0 {
+			return strings.Join(out, " ")
+		}
+	}
+	if isSetupToken {
+		return ScopeInference
+	}
+	return ScopeAPI
+}
+
+// StripOptionalRefreshScopes drops newer optional OAuth scopes (user:plugins,
+// user:privacy_consents:write) so a refresh call that fails pre-rotation with
+// 400 invalid_scope on an older grant can safely retry once with core scopes.
+func StripOptionalRefreshScopes(scope string) string {
+	fields := strings.Fields(strings.TrimSpace(scope))
+	if len(fields) == 0 {
+		return ""
+	}
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]struct{}, len(fields))
+	for _, tok := range fields {
+		switch tok {
+		case "org:create_api_key", "user:plugins", "user:privacy_consents:write":
+			continue
+		}
+		if _, ok := seen[tok]; ok {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	if len(out) == 0 {
+		return ScopeAPICore
+	}
+	return strings.Join(out, " ")
+}
 
 // OAuthSession stores OAuth flow state
 

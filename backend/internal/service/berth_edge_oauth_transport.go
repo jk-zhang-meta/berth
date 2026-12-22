@@ -19,14 +19,24 @@ import (
 )
 
 const (
-	EdgeOAuthTLSProfileClaudeH1NoALPN = "claude_oauth_h1_no_alpn"
-	EdgeOAuthTLSProfileOpenAIH1       = "openai_oauth_h1"
-	EdgeOAuthTLSProfileAntigravityH1  = "antigravity_oauth_h1"
+	EdgeOAuthTLSProfileClaudeH1NoALPN        = "claude_oauth_h1_no_alpn"
+	EdgeOAuthTLSProfileClaudeH1NoALPNClassic = "claude_oauth_h1_no_alpn_classic"
+	EdgeOAuthTLSProfileOpenAIH1              = "openai_oauth_h1"
+	EdgeOAuthTLSProfileAntigravityH1         = "antigravity_oauth_h1"
 
 	edgeInternalHostSuffix  = ".edge.internal"
 	maxEdgeOAuthRequestBody = 4 * 1024 * 1024
 	defaultEdgeOAuthTimeout = 35 * time.Second
 )
+
+func edgeOAuthProfileSuppressesAcceptLanguage(tlsProfile string) bool {
+	switch strings.ToLower(strings.TrimSpace(tlsProfile)) {
+	case EdgeOAuthTLSProfileClaudeH1NoALPN, EdgeOAuthTLSProfileClaudeH1NoALPNClassic:
+		return true
+	default:
+		return false
+	}
+}
 
 type edgeOAuthAccountIDCtxKey struct{}
 type edgeOAuthRequestProfileCtxKey struct{}
@@ -435,11 +445,16 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		}
 	}
 
+	wireAcceptLanguage := cageLocale
+	if edgeOAuthProfileSuppressesAcceptLanguage(tlsProfile) {
+		wireAcceptLanguage = ""
+	}
+
 	task := s.EnqueueOAuthTask(EdgeOAuthTask{
 		NodeID:          targetNode.ID,
 		AccountID:       accountID,
 		CageEpoch:       wireCageEpoch,
-		AcceptLanguage:  cageLocale,
+		AcceptLanguage:  wireAcceptLanguage,
 		TLSProfile:      tlsProfile,
 		HeaderOrder:     headerOrder,
 		Kind:            "oauth_exchange",

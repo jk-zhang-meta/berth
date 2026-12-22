@@ -1238,8 +1238,17 @@ fn build_hyper_request_inner(
 
     let has_accept_lang = headers.contains_key(http::header::ACCEPT_LANGUAGE);
     let trimmed_locale = locale.trim();
-    let enforce_accept_lang =
-        !has_accept_lang && (account_id > 0 || !trimmed_locale.is_empty()) && !trimmed_locale.is_empty();
+    // Native Claude Code OAuth (Bun/axios) never emits `Accept-Language` on
+    // `/v1/oauth/token`, `/api/oauth/profile`, or `/api/oauth/claude_cli/roles`.
+    // Synthesizing it would append an unexpected header after `Connection: close`.
+    let suppress_accept_lang = matches!(
+        oauth_profile,
+        Some(TlsProfile::ClaudeOAuthH1NoAlpn | TlsProfile::ClaudeOAuthH1NoAlpnClassic)
+    );
+    let enforce_accept_lang = !suppress_accept_lang
+        && !has_accept_lang
+        && (account_id > 0 || !trimmed_locale.is_empty())
+        && !trimmed_locale.is_empty();
     if enforce_accept_lang {
         let formatted = if trimmed_locale.contains(',')
             || trimmed_locale.to_ascii_lowercase().contains(";q=")
@@ -2181,7 +2190,9 @@ mod tests {
             http::header::CONNECTION,
             HeaderValue::from_static("close"),
         );
-        let req = build_oauth_hyper_request(
+        // Claude OAuth (Bun/axios) suppresses synthetic Accept-Language while preserving
+        // Accept-Encoding and explicit Connection: close.
+        let claude_req = build_oauth_hyper_request(
             Method::POST,
             "/v1/oauth/token".parse().unwrap(),
             "platform.claude.com",
@@ -2190,6 +2201,29 @@ mod tests {
             26,
             "en-US,en;q=0.9",
             TlsProfile::ClaudeOAuthH1NoAlpn,
+            &[],
+        )
+        .unwrap();
+        assert!(claude_req.headers().get(http::header::ACCEPT_LANGUAGE).is_none());
+        assert_eq!(
+            claude_req.headers().get(http::header::ACCEPT_ENCODING).unwrap(),
+            "gzip, deflate, br"
+        );
+        assert_eq!(
+            claude_req.headers().get(http::header::CONNECTION).unwrap(),
+            "close"
+        );
+
+        // Non-Claude OAuth (e.g. OpenAI) still emits non-mangled cage Accept-Language.
+        let req = build_oauth_hyper_request(
+            Method::POST,
+            "/oauth/token".parse().unwrap(),
+            "auth.openai.com",
+            &hdrs,
+            Bytes::from_static(b"{}"),
+            26,
+            "en-US,en;q=0.9",
+            TlsProfile::OpenAiOAuthH1,
             &[],
         )
         .unwrap();
@@ -2617,13 +2651,12 @@ mod tests {
         hdrs.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
         hdrs.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
         let order: Vec<String> = vec![
-            "Host",
             "Accept",
             "Content-Type",
             "User-Agent",
-            "Accept-Language",
             "Content-Length",
             "Accept-Encoding",
+            "Host",
             "Connection",
         ]
         .into_iter()
@@ -2665,17 +2698,16 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "Host",
                 "Accept",
                 "Content-Type",
                 "User-Agent",
-                "Accept-Language",
                 "Content-Length",
                 "Accept-Encoding",
+                "Host",
                 "Connection",
             ]
         );
-        assert!(head.contains("Accept-Language: en-US,en;q=0.9"));
+        assert!(!head.to_ascii_lowercase().contains("accept-language:"));
     }
 
     #[tokio::test]
@@ -3004,19 +3036,19 @@ mod tests {
         let guard = Arc::new(CompatSsrfGuard::new(&[], &[addr.to_string()]));
         let exec = LandingCageExecutor::new(guard);
         let mut hdrs = HeaderMap::new();
-        hdrs.insert(http::header::ACCEPT, HeaderValue::from_static("application/json"));
+        hdrs.insert(http::header::ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
         hdrs.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         hdrs.insert(http::header::USER_AGENT, HeaderValue::from_static("axios/1.15.2"));
-        hdrs.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
-        // Deliberately NO `Connection` header in `hdrs`!
+        hdrs.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, compress, deflate, br"));
+        // Deliberately NO `Connection` header in `hdrs`, and non-empty `locale`
+        // to prove ClaudeOAuthH1NoAlpn NEVER synthesizes `Accept-Language`.
         let order: Vec<String> = vec![
-            "Host",
             "Accept",
             "Content-Type",
             "User-Agent",
-            "Accept-Language",
             "Content-Length",
             "Accept-Encoding",
+            "Host",
             "Connection",
         ]
         .into_iter()
@@ -3053,16 +3085,36 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "Host",
                 "Accept",
                 "Content-Type",
                 "User-Agent",
-                "Accept-Language",
                 "Content-Length",
                 "Accept-Encoding",
+                "Host",
                 "Connection",
             ]
         );
         assert_eq!(*lines.last().unwrap(), "Connection: close");
+
+        // OpenAI OAuth profile still synthesizes cage Accept-Language when locale is present.
+        let req_openai = build_oauth_hyper_request(
+            Method::POST,
+            "/oauth/token".parse().unwrap(),
+            "auth.openai.com",
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            26,
+            "en-US,en;q=0.9",
+            TlsProfile::OpenAiOAuthH1,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            req_openai
+                .headers()
+                .get(http::header::ACCEPT_LANGUAGE)
+                .unwrap(),
+            "en-US,en;q=0.9"
+        );
     }
 }

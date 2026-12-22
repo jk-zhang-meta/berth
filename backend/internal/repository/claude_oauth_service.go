@@ -39,7 +39,7 @@ type claudeOAuthService struct {
 }
 
 // claudeOAuthExchangeRequest reproduces the exact JSON wire key order observed in
-// native Claude Code / CPA v8.1.33 authorization-code exchanges to platform.claude.com.
+// native Claude Code authorization-code exchanges to platform.claude.com.
 type claudeOAuthExchangeRequest struct {
 	GrantType    string `json:"grant_type"`
 	Code         string `json:"code"`
@@ -358,56 +358,108 @@ func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, pro
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
 
+	scope := strings.TrimSpace(service.ClaudeRefreshScopeFromContext(ctx))
+	if scope == "" {
+		scope = oauth.ScopeAPI
+	}
+
+	tokenResp, statusCode, rawBody, err := s.doRefreshTokenRequest(ctx, httpClient, refreshToken, scope)
+	if err != nil {
+		// Mirror native Claude Code's single invalid_scope retry when an older grant
+		// lacks newly added optional scopes (e.g. user:plugins): HTTP 400 invalid_scope
+		// is rejected pre-rotation without consuming the refresh token.
+		if statusCode == http.StatusBadRequest && isClaudeInvalidScopeResponse(rawBody) {
+			if fallbackScope := oauth.StripOptionalRefreshScopes(scope); fallbackScope != "" && fallbackScope != scope {
+				retryResp, _, _, retryErr := s.doRefreshTokenRequest(ctx, httpClient, refreshToken, fallbackScope)
+				if retryErr == nil {
+					return retryResp, nil
+				}
+				return nil, retryErr
+			}
+		}
+		return nil, err
+	}
+	return tokenResp, nil
+}
+
+func isClaudeInvalidScopeResponse(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var parsed struct {
+		Error any `json:"error"`
+	}
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		switch v := parsed.Error.(type) {
+		case string:
+			if strings.EqualFold(strings.TrimSpace(v), "invalid_scope") {
+				return true
+			}
+		case map[string]any:
+			if t, ok := v["type"].(string); ok && strings.EqualFold(strings.TrimSpace(t), "invalid_scope") {
+				return true
+			}
+		}
+	}
+	return strings.Contains(strings.ToLower(string(body)), "invalid_scope")
+}
+
+func (s *claudeOAuthService) doRefreshTokenRequest(
+	ctx context.Context,
+	httpClient *http.Client,
+	refreshToken string,
+	scope string,
+) (*oauth.TokenResponse, int, []byte, error) {
 	reqBody := claudeOAuthRefreshRequest{
 		GrantType:    "refresh_token",
 		RefreshToken: refreshToken,
 		ClientID:     oauth.ClientID,
-		Scope:        oauth.ScopeAPI,
+		Scope:        scope,
 	}
 
 	jsonBody, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("marshal token refresh request: %w", err)
+		return nil, 0, nil, fmt.Errorf("marshal token refresh request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, bytes.NewReader(jsonBody))
 	if err != nil {
-		return nil, fmt.Errorf("create token refresh request: %w", err)
+		return nil, 0, nil, fmt.Errorf("create token refresh request: %w", err)
 	}
 	req.ContentLength = int64(len(jsonBody))
 	applyClaudeOAuthAxiosHeaders(req)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, 0, nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readClaudeOAuthResponseBody(resp, claudeOAuthMaxResponseBytes)
 	if err != nil {
-		return nil, fmt.Errorf("read token refresh response: %w", err)
+		return nil, resp.StatusCode, nil, fmt.Errorf("read token refresh response: %w", err)
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		baseErr := fmt.Errorf("token refresh failed: status %d, body: %s", resp.StatusCode, string(body))
 		if cooldownErr := service.ParseRetryAfterCooldown(resp.StatusCode, resp.Header, baseErr); cooldownErr != nil {
-			return nil, cooldownErr
+			return nil, resp.StatusCode, body, cooldownErr
 		}
-		return nil, baseErr
+		return nil, resp.StatusCode, body, baseErr
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("token refresh failed: status %d, body: %s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode, body, fmt.Errorf("token refresh failed: status %d, body: %s", resp.StatusCode, string(body))
 	}
 
 	var tokenResp oauth.TokenResponse
 	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return nil, fmt.Errorf("parse token refresh response: %w", err)
+		return nil, resp.StatusCode, body, fmt.Errorf("parse token refresh response: %w", err)
 	}
 	if strings.TrimSpace(tokenResp.AccessToken) == "" {
-		return nil, fmt.Errorf("token refresh returned empty access_token")
+		return nil, resp.StatusCode, body, fmt.Errorf("token refresh returned empty access_token")
 	}
 
-	return &tokenResp, nil
+	return &tokenResp, resp.StatusCode, body, nil
 }
 
 // probePostLoginCompanions executes the advisory GET /api/oauth/profile and
@@ -434,7 +486,7 @@ func (s *claudeOAuthService) probePostLoginCompanions(ctx context.Context, proxy
 	}
 
 	base := strings.TrimRight(strings.TrimSpace(s.companionBaseURL), "/")
-	if profileBody, err := doClaudeOAuthCompanionGET(probeCtx, httpClient, base+"/api/oauth/profile", tokenResp.AccessToken); err != nil {
+	if profileBody, err := doClaudeOAuthCompanionGET(probeCtx, httpClient, base+"/api/oauth/profile", tokenResp.AccessToken, true); err != nil {
 		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Companion /api/oauth/profile advisory probe failed: %v", err)
 	} else {
 		var profile claudeOAuthCompanionProfile
@@ -462,19 +514,17 @@ func (s *claudeOAuthService) probePostLoginCompanions(ctx context.Context, proxy
 		}
 	}
 
-	if _, err := doClaudeOAuthCompanionGET(probeCtx, httpClient, base+"/api/oauth/claude_cli/roles", tokenResp.AccessToken); err != nil {
+	if _, err := doClaudeOAuthCompanionGET(probeCtx, httpClient, base+"/api/oauth/claude_cli/roles", tokenResp.AccessToken, false); err != nil {
 		logger.LegacyPrintf("repository.claude_oauth", "[OAuth] Companion /api/oauth/claude_cli/roles advisory probe failed: %v", err)
 	}
 }
 
-func doClaudeOAuthCompanionGET(ctx context.Context, httpClient *http.Client, endpoint, accessToken string) ([]byte, error) {
+func doClaudeOAuthCompanionGET(ctx context.Context, httpClient *http.Client, endpoint, accessToken string, includeProfileHeaders bool) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	applyClaudeOAuthAxiosHeaders(req)
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
-	req.Header.Set("Cache-Control", "no-cache")
+	applyClaudeOAuthCompanionHeaders(req, accessToken, includeProfileHeaders)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

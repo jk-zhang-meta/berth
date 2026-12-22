@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/jk-zhang-meta/berth/internal/pkg/claude"
 	"github.com/jk-zhang-meta/berth/internal/pkg/httpwire"
 	"github.com/jk-zhang-meta/berth/internal/pkg/oauth"
 	"github.com/jk-zhang-meta/berth/internal/service"
@@ -194,18 +195,29 @@ func TestClaudeOAuthTransport_ExactBun15WireHeadersJSONOrderAndCompanions(t *tes
 	)
 	require.Equal(t, wantExchangeJSON, string(exchangeReq.body))
 
-	for idx, compReq := range []capturedRawHTTPReq{profileReq, rolesReq} {
-		require.Equal(t, "", compReq.alpn)
-		require.Equal(t, http.MethodGet, compReq.method)
-		require.Equal(t, httpwire.PresetHeaderOrder(httpwire.PresetClaudeOAuthProfileGet), compReq.headerNames, "companion req %d header order", idx)
-		require.Equal(t, "Bearer at-bun15", compReq.headers.Get("Authorization"))
-		require.Equal(t, "no-cache", compReq.headers.Get("Cache-Control"))
-		require.Equal(t, "axios/1.15.2", compReq.headers.Get("User-Agent"))
-	}
-	require.Equal(t, "/api/oauth/profile", profileReq.target)
-	require.Equal(t, "/api/oauth/claude_cli/roles", rolesReq.target)
+	wantCompanionUA := claude.OAuthCompanionUserAgent()
 
-	// 2. RefreshToken: verifies exact 7-header wire order and explicit CPA refresh scope (oauth.ScopeAPI).
+	require.Equal(t, "", profileReq.alpn)
+	require.Equal(t, http.MethodGet, profileReq.method)
+	require.Equal(t, "/api/oauth/profile", profileReq.target)
+	require.Equal(t, httpwire.PresetHeaderOrder(httpwire.PresetClaudeOAuthProfileGet), profileReq.headerNames, "profile header order")
+	require.Equal(t, "Bearer at-bun15", profileReq.headers.Get("Authorization"))
+	require.Equal(t, "application/json", profileReq.headers.Get("Content-Type"))
+	require.Equal(t, "no-cache", profileReq.headers.Get("Cache-Control"))
+	require.Equal(t, wantCompanionUA, profileReq.headers.Get("User-Agent"))
+	require.Empty(t, profileReq.headers.Get("Accept-Language"))
+
+	require.Equal(t, "", rolesReq.alpn)
+	require.Equal(t, http.MethodGet, rolesReq.method)
+	require.Equal(t, "/api/oauth/claude_cli/roles", rolesReq.target)
+	require.Equal(t, []string{"Accept", "Authorization", "User-Agent", "Accept-Encoding", "Host", "Connection"}, rolesReq.headerNames, "roles header order omits Content-Type and Cache-Control")
+	require.Equal(t, "Bearer at-bun15", rolesReq.headers.Get("Authorization"))
+	require.Empty(t, rolesReq.headers.Get("Content-Type"))
+	require.Empty(t, rolesReq.headers.Get("Cache-Control"))
+	require.Equal(t, wantCompanionUA, rolesReq.headers.Get("User-Agent"))
+	require.Empty(t, rolesReq.headers.Get("Accept-Language"))
+
+	// 2. RefreshToken: verifies exact 7-header wire order and explicit refresh scope (oauth.ScopeAPI).
 	mu.Lock()
 	captured = nil
 	mu.Unlock()
@@ -226,6 +238,94 @@ func TestClaudeOAuthTransport_ExactBun15WireHeadersJSONOrderAndCompanions(t *tes
 		oauth.ClientID, oauth.ScopeAPI,
 	)
 	require.Equal(t, wantRefreshJSON, string(refreshReq.body))
+
+	// 3. Setup-token exchange omits expires_in (upstream Sub2API contract 5bd9368ab) and skips companion GETs.
+	mu.Lock()
+	captured = nil
+	mu.Unlock()
+
+	setupTok, err := svc.ExchangeCodeForToken(context.Background(), "SETUP123#ST9", "verifier-setup", "ST9", "", true)
+	require.NoError(t, err)
+	require.Equal(t, "at-bun15", setupTok.AccessToken)
+
+	mu.Lock()
+	require.Len(t, captured, 1, "setup-token exchange must not fire profile/roles companion GETs")
+	setupReq := captured[0]
+	mu.Unlock()
+	wantSetupJSON := fmt.Sprintf(
+		`{"grant_type":"authorization_code","code":"SETUP123","redirect_uri":%q,"client_id":%q,"code_verifier":"verifier-setup","state":"ST9"}`,
+		oauth.RedirectURI, oauth.ClientID,
+	)
+	require.Equal(t, wantSetupJSON, string(setupReq.body))
+
+	// 4. RefreshToken honors per-account scope from context (e.g. setup-token user:inference).
+	mu.Lock()
+	captured = nil
+	mu.Unlock()
+
+	scopedCtx := service.WithClaudeRefreshScope(context.Background(), oauth.ScopeInference)
+	_, err = svc.RefreshToken(scopedCtx, "rt-setup-1", "")
+	require.NoError(t, err)
+	mu.Lock()
+	require.Len(t, captured, 1)
+	scopedRefreshReq := captured[0]
+	mu.Unlock()
+	wantScopedRefreshJSON := fmt.Sprintf(
+		`{"grant_type":"refresh_token","refresh_token":"rt-setup-1","client_id":%q,"scope":%q}`,
+		oauth.ClientID, oauth.ScopeInference,
+	)
+	require.Equal(t, wantScopedRefreshJSON, string(scopedRefreshReq.body))
+}
+
+func TestClaudeOAuthTransport_RefreshInvalidScopeSingleFallbackAndNoRetryOnHold(t *testing.T) {
+	t.Run("retries_once_without_optional_scopes_on_400_invalid_scope", func(t *testing.T) {
+		var seenScopes []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Scope string `json:"scope"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenScopes = append(seenScopes, body.Scope)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Scope, "user:plugins") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":"invalid_scope","error_description":"Unknown scope user:plugins"}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(oauth.TokenResponse{
+				AccessToken:  "at-core-ok",
+				RefreshToken: "rt-core-ok",
+				ExpiresIn:    28800,
+				Scope:        body.Scope,
+			})
+		}))
+		defer srv.Close()
+
+		svc := NewClaudeOAuthClient().(*claudeOAuthService)
+		svc.tokenURL = srv.URL + "/v1/oauth/token"
+		tok, err := svc.RefreshToken(context.Background(), "rt-legacy", "")
+		require.NoError(t, err)
+		require.Equal(t, "at-core-ok", tok.AccessToken)
+		require.Equal(t, []string{oauth.ScopeAPI, oauth.ScopeAPICore}, seenScopes)
+	})
+
+	t.Run("never_retries_on_account_on_hold", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"account_on_hold"}`)
+		}))
+		defer srv.Close()
+
+		svc := NewClaudeOAuthClient().(*claudeOAuthService)
+		svc.tokenURL = srv.URL + "/v1/oauth/token"
+		_, err := svc.RefreshToken(context.Background(), "rt-held", "")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "account_on_hold")
+		require.Equal(t, int32(1), hits.Load())
+	})
 }
 
 func TestClaudeOAuthTransport_PQFallbackToClassicAndZeroBytePreSendBoundary(t *testing.T) {

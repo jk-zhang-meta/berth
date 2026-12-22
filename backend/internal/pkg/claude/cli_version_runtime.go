@@ -41,3 +41,11 @@ func EffectiveCLIVersion() string {
 func DefaultUserAgent() string {
 	return "claude-cli/" + EffectiveCLIVersion() + " (external, cli)"
 }
+
+// OAuthCompanionUserAgent 返回原生 Claude Code CLI 在 OAuth 登录伴随接口
+// （/api/oauth/profile 与 /api/oauth/claude_cli/roles）上使用的 User-Agent
+// （与原生 CLI 的 Ri() 一致：`claude-code/<VERSION>`，区别于推理接口的
+// `claude-cli/<VERSION> (external, cli)` 与 /v1/oauth/token 的 `axios/1.15.2`）。
+func OAuthCompanionUserAgent() string {
+	return "claude-code/" + EffectiveCLIVersion()
+}

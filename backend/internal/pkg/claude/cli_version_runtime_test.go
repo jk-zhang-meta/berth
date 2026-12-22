@@ -23,6 +23,10 @@ func TestEffectiveCLIVersionDefaultsToCLIVersion(t *testing.T) {
 	if got := DefaultHeaders()["User-Agent"]; got != wantUA {
 		t.Fatalf("DefaultHeaders()[User-Agent] = %q, want %q", got, wantUA)
 	}
+	wantCompanionUA := "claude-code/" + CLIVersion()
+	if got := OAuthCompanionUserAgent(); got != wantCompanionUA {
+		t.Fatalf("OAuthCompanionUserAgent() = %q, want %q", got, wantCompanionUA)
+	}
 }
 
 // b. 注入返回更高版本的 resolver 后，DefaultHeaders()["User-Agent"] 跟随变化。
@@ -36,6 +40,10 @@ func TestEffectiveCLIVersionFollowsResolver(t *testing.T) {
 	wantUA := "claude-cli/" + upgraded + " (external, cli)"
 	if got := DefaultHeaders()["User-Agent"]; got != wantUA {
 		t.Fatalf("DefaultHeaders()[User-Agent] = %q, want %q", got, wantUA)
+	}
+	wantCompanionUA := "claude-code/" + upgraded
+	if got := OAuthCompanionUserAgent(); got != wantCompanionUA {
+		t.Fatalf("OAuthCompanionUserAgent() = %q, want %q", got, wantCompanionUA)
 	}
 	if got := DefaultHeaders()["X-App"]; got != "cli" {
 		t.Fatalf("DefaultHeaders()[X-App] = %q, want cli", got)

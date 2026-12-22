@@ -1444,6 +1444,12 @@ func isNonRetryableRefreshError(err error) bool {
 		"entitlement_denied",
 		"invalid_scope",
 		"unknown scope",
+		"account_on_hold",       // Anthropic 账号已被 on hold，不可反复重试刷新
+		"account is on hold",    // Anthropic on hold 文案
+		"claude.ai/restricted",  // Anthropic on hold 申诉跳转链接
+		"organization_disabled", // 组织已禁用
+		"account_suspended",     // 账号已暂停
+		"account_disabled",      // 账号已禁用
 		"subscription required",
 		"no active grok subscription",
 	}

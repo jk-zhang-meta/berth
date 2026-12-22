@@ -24,6 +24,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/jk-zhang-meta/berth/internal/pkg/cage"
+	"github.com/jk-zhang-meta/berth/internal/pkg/claude"
 	"github.com/jk-zhang-meta/berth/internal/pkg/httpwire"
 	"github.com/jk-zhang-meta/berth/internal/pkg/proxyurl"
 	"github.com/jk-zhang-meta/berth/internal/service"
@@ -67,6 +68,29 @@ func applyClaudeOAuthAxiosHeaders(req *http.Request) {
 	req.Header.Set("Accept", claudeOAuthAcceptHeader)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", claudeOAuthUserAgent)
+	req.Header.Set("Accept-Encoding", claudeOAuthAcceptEncoding)
+	req.Header.Set("Connection", "close")
+	req.Close = true
+	req.GetBody = nil
+}
+
+// applyClaudeOAuthCompanionHeaders matches native Claude Code CLI's post-login companion
+// GET headers:
+//   - Both `/api/oauth/profile` and `/api/oauth/claude_cli/roles` send `User-Agent: claude-code/<ver>`
+//     (NOT `axios/1.15.2`).
+//   - `/api/oauth/profile` (`includeProfileHeaders == true`) additionally sets `Content-Type: application/json`
+//     and `Cache-Control: no-cache`, whereas `/api/oauth/claude_cli/roles` omits both.
+func applyClaudeOAuthCompanionHeaders(req *http.Request, accessToken string, includeProfileHeaders bool) {
+	if req == nil {
+		return
+	}
+	req.Header.Set("Accept", claudeOAuthAcceptHeader)
+	if includeProfileHeaders {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Cache-Control", "no-cache")
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
+	req.Header.Set("User-Agent", claude.OAuthCompanionUserAgent())
 	req.Header.Set("Accept-Encoding", claudeOAuthAcceptEncoding)
 	req.Header.Set("Connection", "close")
 	req.Close = true
