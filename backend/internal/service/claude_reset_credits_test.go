@@ -112,3 +112,39 @@ func TestClaudeResetMalformedAndAbsent(t *testing.T) {
 		})
 	}
 }
+
+type resetTokenCtxCaptureStub struct {
+	seenAccountID int64
+}
+
+func (s *resetTokenCtxCaptureStub) GetAccessToken(ctx context.Context, _ *Account) (string, error) {
+	s.seenAccountID = EdgeOAuthAccountIDFromContext(ctx)
+	return "synthetic-token", nil
+}
+
+func TestClaudeResetQueryAttachesEdgeOAuthAccountID(t *testing.T) {
+	tokStub := &resetTokenCtxCaptureStub{}
+	var reqAccountID int64
+	s := &ClaudeResetCreditService{
+		accounts: resetAccountStub{&Account{
+			ID:          42,
+			Platform:    PlatformAnthropic,
+			Type:        AccountTypeOAuth,
+			Credentials: map[string]any{"scope": "user:profile"},
+		}},
+		tokens: tokStub,
+		now:    time.Now,
+		do: func(r *http.Request, _ string) (*http.Response, error) {
+			reqAccountID = EdgeOAuthAccountIDFromContext(r.Context())
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"cedar_ember":{"eligible":true,"grants":[]}}`)),
+			}, nil
+		},
+	}
+	res, err := s.Query(context.Background(), 42)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, int64(42), tokStub.seenAccountID)
+	require.Equal(t, int64(42), reqAccountID)
+}

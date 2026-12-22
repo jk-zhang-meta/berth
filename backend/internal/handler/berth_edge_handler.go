@@ -28,6 +28,7 @@ type BerthEdgeHandler struct {
 	cages                   service.EdgeCageLookup
 	tokens                  service.EdgeTokenRefresher
 	permits                 service.EdgeAccountPermitCache
+	leaseStatus             *service.BerthLeaseStatusService
 	allowUnwiredPassthrough bool
 }
 
@@ -73,6 +74,13 @@ func (h *BerthEdgeHandler) SetAccountPermitCache(permits service.EdgeAccountPerm
 	}
 }
 
+// SetLeaseStatusService attaches the sanitized lease-authenticated account status service.
+func (h *BerthEdgeHandler) SetLeaseStatusService(svc *service.BerthLeaseStatusService) {
+	if h != nil {
+		h.leaseStatus = svc
+	}
+}
+
 // SetAllowUnwiredPassthroughForTests enables explicit 204 no-op responses strictly for
 // unwired topology-only unit tests. Production handlers default to false and fail closed (503).
 func (h *BerthEdgeHandler) SetAllowUnwiredPassthroughForTests(allow bool) {
@@ -94,6 +102,7 @@ func (h *BerthEdgeHandler) RegisterRoutes(r gin.IRouter, userAuth, adminAuth, ed
 		userGroup.Use(userAuth)
 	}
 	userGroup.POST("/ags/leases", h.MintLease)
+	userGroup.GET("/ags/leases/:id/status", h.GetLeaseStatus)
 	userGroup.POST("/ags/leases/:id/renew", h.RenewLease)
 	userGroup.DELETE("/ags/leases/:id", h.RevokeLease)
 	userGroup.GET("/user/landing-nodes", h.ListAvailableLandingNodes)
@@ -322,6 +331,28 @@ func (h *BerthEdgeHandler) MintLease(c *gin.Context) {
 		return
 	}
 	response.Success(c, resp)
+}
+
+func (h *BerthEdgeHandler) GetLeaseStatus(c *gin.Context) {
+	userID, apiKeyID, _, ok := edgeCallerIdentity(c)
+	if !ok {
+		return
+	}
+	if h.leaseStatus == nil {
+		response.ErrorFrom(c, service.ErrEdgeLeaseStatusUnavailable)
+		return
+	}
+	leaseID := strings.TrimSpace(c.Param("id"))
+	if leaseID == "" {
+		response.BadRequest(c, "Missing lease ID")
+		return
+	}
+	status, err := h.leaseStatus.GetLeaseStatus(c.Request.Context(), userID, apiKeyID, leaseID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, status)
 }
 
 func (h *BerthEdgeHandler) RenewLease(c *gin.Context) {

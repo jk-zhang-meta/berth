@@ -31,14 +31,22 @@ type QuotaSummaryGroup struct {
 	Buckets     []QuotaSummaryBucket `json:"buckets"`
 }
 
+// BankedResetsInfo carries optional banked quota reset inventory returned by
+// retrieveUserQuotaSummary when Google enables banked resets on an account.
+type BankedResetsInfo struct {
+	TotalRemaining    *int   `json:"totalRemaining"`
+	SoonestExpireTime string `json:"soonestExpireTime,omitempty"`
+}
+
 // QuotaSummaryResponse is the retrieveUserQuotaSummary response.
 //
 // Unlike fetchAvailableModels, which reports one fraction per model (whichever window is
 // tighter), this reports every window of every group, so the 5-hour and the weekly limit can
 // be told apart. Within a group all models share both windows.
 type QuotaSummaryResponse struct {
-	Groups      []QuotaSummaryGroup `json:"groups"`
-	Description string              `json:"description,omitempty"`
+	Groups       []QuotaSummaryGroup `json:"groups"`
+	Description  string              `json:"description,omitempty"`
+	BankedResets *BankedResetsInfo   `json:"bankedResets,omitempty"`
 }
 
 // RetrieveUserQuotaSummary reads the account's per-group 5-hour and weekly quota windows,

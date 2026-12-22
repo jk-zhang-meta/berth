@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/adminaccess"
+	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 	httppool "github.com/jk-zhang-meta/berth/internal/pkg/httpclient"
 	openaipkg "github.com/jk-zhang-meta/berth/internal/pkg/openai"
 	"github.com/jk-zhang-meta/berth/internal/pkg/pagination"
@@ -188,9 +189,12 @@ type AntigravityQuotaGroup struct {
 
 // AntigravityQuotaWindow is one window ("5h" or "weekly") of an Antigravity quota group.
 type AntigravityQuotaWindow struct {
-	Window      string     `json:"window"`
-	Utilization float64    `json:"utilization"` // used percentage, 0-100
-	ResetsAt    *time.Time `json:"resets_at"`
+	Window            string     `json:"window"`
+	Utilization       float64    `json:"utilization"` // used percentage, 0-100
+	ResetsAt          *time.Time `json:"resets_at"`
+	bucketID          string
+	remainingFraction *float64
+	resetTimeRaw      string
 }
 
 // AntigravityModelQuota Antigravity 单个模型的配额信息
@@ -238,6 +242,8 @@ type UsageInfo struct {
 	// Antigravity per-group 5-hour and weekly windows (retrieveUserQuotaSummary). Within a group
 	// every model shares both windows; fetchAvailableModels cannot tell the two apart.
 	AntigravityQuotaGroups []*AntigravityQuotaGroup `json:"antigravity_quota_groups,omitempty"`
+	// Antigravity optional banked reset inventory from retrieveUserQuotaSummary.
+	AntigravityBankedResets *antigravity.BankedResetsInfo `json:"antigravity_banked_resets,omitempty"`
 
 	// Grok / xAI 被动额度快照
 	GrokRequestQuota       *xai.QuotaWindow `json:"grok_request_quota,omitempty"`

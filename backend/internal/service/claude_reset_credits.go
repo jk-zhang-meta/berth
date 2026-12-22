@@ -139,6 +139,7 @@ func (s *ClaudeResetCreditService) headers(ctx context.Context, req *http.Reques
 }
 
 func (s *ClaudeResetCreditService) query(ctx context.Context, id int64) (*ClaudeResetCredits, error) {
+	ctx = WithEdgeOAuthAccountID(ctx, id)
 	_, token, proxy, err := s.account(ctx, id)
 	if err != nil {
 		return nil, err

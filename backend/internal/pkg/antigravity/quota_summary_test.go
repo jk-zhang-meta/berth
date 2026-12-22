@@ -59,6 +59,38 @@ func TestClient_RetrieveUserQuotaSummaryFromURL(t *testing.T) {
 	if summary.Groups[1].Buckets[1].ResetTime != "" {
 		t.Fatalf("a bucket without resetTime keeps it empty")
 	}
+	if summary.BankedResets != nil {
+		t.Fatalf("expected nil bankedResets when absent, got %+v", summary.BankedResets)
+	}
+}
+
+func TestClient_RetrieveUserQuotaSummaryFromURL_BankedResets(t *testing.T) {
+	bodyWithResets := `{
+		"groups": [],
+		"bankedResets": {
+			"totalRemaining": 3,
+			"soonestExpireTime": "2026-12-28T00:00:00Z"
+		}
+	}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(bodyWithResets))
+	}))
+	defer server.Close()
+
+	client := mustNewClient(t, "")
+	summary, err := client.RetrieveUserQuotaSummaryFromURL(context.Background(), server.URL, "tok", "proj")
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if summary.BankedResets == nil || summary.BankedResets.TotalRemaining == nil {
+		t.Fatalf("expected bankedResets.totalRemaining, got %+v", summary.BankedResets)
+	}
+	if *summary.BankedResets.TotalRemaining != 3 {
+		t.Fatalf("totalRemaining = %d, want 3", *summary.BankedResets.TotalRemaining)
+	}
+	if summary.BankedResets.SoonestExpireTime != "2026-12-28T00:00:00Z" {
+		t.Fatalf("soonestExpireTime = %q", summary.BankedResets.SoonestExpireTime)
+	}
 }
 
 func TestClient_RetrieveUserQuotaSummaryFromURL_Errors(t *testing.T) {

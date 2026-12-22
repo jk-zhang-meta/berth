@@ -100,6 +100,9 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 		slog.Warn("failed to fetch antigravity quota summary", "account_id", account.ID, "error", err)
 	} else {
 		usageInfo.AntigravityQuotaGroups = buildAntigravityQuotaGroups(summary)
+		if summary != nil {
+			usageInfo.AntigravityBankedResets = summary.BankedResets
+		}
 	}
 
 	return &QuotaResult{
@@ -245,7 +248,14 @@ func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*A
 			if used < 0 {
 				used = 0
 			}
-			window := &AntigravityQuotaWindow{Window: bucket.Window, Utilization: used}
+			rem := bucket.RemainingFraction
+			window := &AntigravityQuotaWindow{
+				Window:            bucket.Window,
+				Utilization:       used,
+				bucketID:          bucket.BucketID,
+				remainingFraction: &rem,
+				resetTimeRaw:      bucket.ResetTime,
+			}
 			if bucket.ResetTime != "" {
 				if resetAt, err := time.Parse(time.RFC3339, bucket.ResetTime); err == nil {
 					window.ResetsAt = &resetAt

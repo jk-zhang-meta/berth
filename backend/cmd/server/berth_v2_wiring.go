@@ -34,6 +34,9 @@ type berthV2Deps struct {
 	antigravityTokenProvider *service.AntigravityTokenProvider
 	geminiTokenProvider      *service.GeminiTokenProvider
 	grokTokenProvider        *service.GrokTokenProvider
+	accountUsageService      *service.AccountUsageService
+	claudeResetCreditService *service.ClaudeResetCreditService
+	openAIQuotaService       *service.OpenAIQuotaService
 	marketplace              *service.MarketplaceService
 	paymentService           *service.PaymentService
 	paymentConfigService     *service.PaymentConfigService
@@ -73,6 +76,15 @@ func validateBerthV2Deps(deps berthV2Deps) error {
 	}
 	if deps.concurrencyCache == nil {
 		missing = append(missing, "concurrencyCache")
+	}
+	if deps.accountUsageService == nil {
+		missing = append(missing, "accountUsageService")
+	}
+	if deps.claudeResetCreditService == nil {
+		missing = append(missing, "claudeResetCreditService")
+	}
+	if deps.openAIQuotaService == nil {
+		missing = append(missing, "openAIQuotaService")
 	}
 	if deps.cnProviderHandler == nil {
 		missing = append(missing, "cnProviderHandler")
@@ -225,6 +237,14 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 		Grok:        deps.grokTokenProvider,
 		Accounts:    deps.adminService,
 	})
+	leaseStatusService := service.NewBerthLeaseStatusService(
+		edgeLeaseService,
+		deps.adminService,
+		deps.accountUsageService,
+		deps.claudeResetCreditService,
+		deps.openAIQuotaService,
+	)
+	deps.handlers.BerthEdge.SetLeaseStatusService(leaseStatusService)
 
 	// Track E: Per-account Dubias (lmfpd) model fingerprint diagnostics.
 	if deps.handlers.Admin != nil && deps.handlers.Admin.Account != nil {

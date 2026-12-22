@@ -237,3 +237,137 @@ func TestBerthEdgeHandler_RoutesAuthAndContracts(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), `"revoked":true`)
 }
+
+type stubHandlerAccountLookup struct {
+	accounts map[int64]*service.Account
+}
+
+func (s *stubHandlerAccountLookup) GetAccount(_ context.Context, id int64) (*service.Account, error) {
+	acc, ok := s.accounts[id]
+	if !ok {
+		return nil, service.ErrAccountNotFound
+	}
+	return acc, nil
+}
+
+func TestBerthEdgeHandler_GetLeaseStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	centralPub, centralPriv, centralKid, err := service.LoadOrGenerateEdgeSigningKey("", "")
+	require.NoError(t, err)
+
+	revSeq := int64(1)
+	zoneStore := service.NewMemoryZoneStore(true)
+	zoneSvc := service.NewBerthZoneServiceWithStore(zoneStore)
+	grantStore := service.NewMemoryLandingGrantStore(zoneStore, &revSeq)
+	grantSvc := service.NewBerthLandingGrantServiceWithStore(grantStore)
+	leaseStore := service.NewMemoryEdgeLeaseStore(&revSeq)
+	leaseSvc := service.NewBerthEdgeLeaseServiceWithStore(leaseStore, zoneSvc, grantSvc, centralPub, centralPriv, centralKid)
+
+	now := time.Now()
+	require.NoError(t, leaseStore.InsertLease(context.Background(), service.WorkSessionLeaseRecord{
+		LeaseID:   "lease-siwc-1",
+		UserID:    42,
+		APIKeyID:  99,
+		Platform:  service.PlatformOpenAI,
+		AccountID: 501,
+		CreatedAt: now,
+		ExpiresAt: now.Add(time.Hour),
+	}))
+	revAt := now.Add(-time.Minute)
+	require.NoError(t, leaseStore.InsertLease(context.Background(), service.WorkSessionLeaseRecord{
+		LeaseID:   "lease-revoked-1",
+		UserID:    42,
+		APIKeyID:  99,
+		Platform:  service.PlatformOpenAI,
+		AccountID: 501,
+		CreatedAt: now,
+		ExpiresAt: now.Add(time.Hour),
+		RevokedAt: &revAt,
+	}))
+	require.NoError(t, leaseStore.InsertLease(context.Background(), service.WorkSessionLeaseRecord{
+		LeaseID:   "lease-expired-1",
+		UserID:    42,
+		APIKeyID:  99,
+		Platform:  service.PlatformOpenAI,
+		AccountID: 501,
+		CreatedAt: now.Add(-2 * time.Hour),
+		ExpiresAt: now.Add(-time.Minute),
+	}))
+
+	h := NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
+	router := gin.New()
+	userAuth := func(c *gin.Context) {
+		if uidStr := c.GetHeader("X-Test-User-ID"); uidStr != "" {
+			uid, _ := strconv.ParseInt(uidStr, 10, 64)
+			if keyStr := c.GetHeader("X-Test-APIKey-ID"); keyStr != "" {
+				kid, _ := strconv.ParseInt(keyStr, 10, 64)
+				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: kid, UserID: uid})
+			} else {
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: uid})
+			}
+			c.Set(string(middleware.ContextKeyUserRole), c.GetHeader("X-Test-Role"))
+		}
+		c.Next()
+	}
+	h.RegisterRoutes(router, userAuth, userAuth, nil)
+
+	doGet := func(path string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	ownerKeyHeaders := map[string]string{"X-Test-User-ID": "42", "X-Test-APIKey-ID": "99", "X-Test-Role": service.RoleUser}
+	otherKeyHeaders := map[string]string{"X-Test-User-ID": "42", "X-Test-APIKey-ID": "100", "X-Test-Role": service.RoleUser}
+	otherUserHeaders := map[string]string{"X-Test-User-ID": "43", "X-Test-APIKey-ID": "99", "X-Test-Role": service.RoleUser}
+
+	// Unauthenticated -> 401
+	require.Equal(t, http.StatusUnauthorized, doGet("/api/v1/ags/leases/lease-siwc-1/status", nil).Code)
+
+	// Unwired service -> fail closed 503
+	require.Equal(t, http.StatusServiceUnavailable, doGet("/api/v1/ags/leases/lease-siwc-1/status", ownerKeyHeaders).Code)
+
+	// Wire LeaseStatusService
+	accLookup := &stubHandlerAccountLookup{accounts: map[int64]*service.Account{
+		501: {
+			ID:       501,
+			Platform: service.PlatformOpenAI,
+			Type:     service.AccountTypeOAuth,
+			Credentials: map[string]any{
+				"auth_mode":    service.OpenAIAuthModeSIWC,
+				"access_token": "super-secret-siwc-token",
+			},
+		},
+	}}
+	h.SetLeaseStatusService(service.NewBerthLeaseStatusService(leaseSvc, accLookup, nil, nil, nil))
+
+	// Missing / wrong user / sibling API key / revoked / expired
+	require.Equal(t, http.StatusNotFound, doGet("/api/v1/ags/leases/nonexistent/status", ownerKeyHeaders).Code)
+	require.Equal(t, http.StatusForbidden, doGet("/api/v1/ags/leases/lease-siwc-1/status", otherUserHeaders).Code)
+	require.Equal(t, http.StatusForbidden, doGet("/api/v1/ags/leases/lease-siwc-1/status", otherKeyHeaders).Code)
+	require.Equal(t, http.StatusForbidden, doGet("/api/v1/ags/leases/lease-revoked-1/status", ownerKeyHeaders).Code)
+	require.Equal(t, http.StatusForbidden, doGet("/api/v1/ags/leases/lease-expired-1/status", ownerKeyHeaders).Code)
+
+	// Authorized caller gets 200 with sanitized JSON contract
+	w := doGet("/api/v1/ags/leases/lease-siwc-1/status", ownerKeyHeaders)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotContains(t, w.Body.String(), "super-secret-siwc-token")
+
+	var env struct {
+		Code int                        `json:"code"`
+		Data service.LeaseAccountStatus `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.Equal(t, int64(501), env.Data.AccountID)
+	require.Equal(t, service.PlatformOpenAI, env.Data.Platform)
+	require.Equal(t, service.AccountTypeOAuth, env.Data.AccountType)
+	require.Equal(t, service.OpenAIAuthModeSIWC, env.Data.AuthMode)
+	require.Greater(t, env.Data.FetchedAt, int64(0))
+	require.Nil(t, env.Data.Windows)
+	require.Nil(t, env.Data.Resets)
+}
