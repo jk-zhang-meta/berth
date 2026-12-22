@@ -17,6 +17,8 @@ import type {
 
 const base = '/marketplace'
 
+export const MARKETPLACE_PENDING_INTENT_STORAGE_KEY = 'berth_marketplace_pending_intent_id'
+
 export const marketplaceAPI = {
   async revenue(): Promise<UsageRevenue> {
     const { data } = await apiClient.get<UsageRevenue>(`${base}/revenue`)
@@ -50,8 +52,12 @@ export const marketplaceAPI = {
     const { data } = await apiClient.post<Listing>(`${base}/listings/${id}/decline`)
     return data
   },
-  async checkout(id: number, idempotencyKey: string): Promise<RentalOrder> {
-    const { data } = await apiClient.post<RentalOrder>(`${base}/listings/${id}/checkout`, { idempotency_key: idempotencyKey })
+  async checkout(id: number, idempotencyKey: string, expectedPriceCents?: number): Promise<RentalOrder> {
+    const payload: { idempotency_key: string; expected_price_cents?: number } = { idempotency_key: idempotencyKey }
+    if (expectedPriceCents != null) {
+      payload.expected_price_cents = expectedPriceCents
+    }
+    const { data } = await apiClient.post<RentalOrder>(`${base}/listings/${id}/checkout`, payload)
     return data
   },
   async checkoutPayment(id: number, payload: CheckoutPaymentPayload): Promise<CheckoutPaymentResult> {

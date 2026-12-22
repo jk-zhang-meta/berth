@@ -100,7 +100,7 @@ func (c *EdgeUpstreamCredential) EnvelopeCacheKey() string {
 }
 
 const (
-	maxEdgeCredentialTTL         = 120 * time.Second
+	maxEdgeCredentialTTL          = 120 * time.Second
 	edgeCredentialTokenExpirySkew = 30 * time.Second
 )
 
@@ -652,11 +652,11 @@ func stampEdgeGrokCLIIdentityHeaders(headers map[string]string) {
 	if headers == nil {
 		return
 	}
-	version := xai.ResolveCLIVersion()
+	// Do NOT stamp Central's runtime.GOOS/runtime.GOARCH User-Agent or
+	// x-grok-client-version here: Landing's edge/src/identity.rs converges both
+	// from the account's CageIdentity and applies Central headers last.
 	headers["X-XAI-Token-Auth"] = xai.CLITokenAuth
-	headers[xai.CLIClientVersionHeader] = version
 	headers["x-grok-client-identifier"] = xai.CLIClientIdentifier
 	headers["x-grok-client-mode"] = xai.CLIClientMode
 	headers["x-authenticateresponse"] = "authenticate-response"
-	headers["User-Agent"] = xai.CLIUserAgent(version)
 }

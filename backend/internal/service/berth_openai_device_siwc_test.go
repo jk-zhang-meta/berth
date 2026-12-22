@@ -475,11 +475,11 @@ func TestEdgeCredentials_SIWCAndGrokOAuthIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://cli-chat-proxy.grok.com/v1", credGrok.BaseURL)
 	require.Equal(t, xai.CLITokenAuth, credGrok.Headers["X-XAI-Token-Auth"])
-	require.Equal(t, xai.ResolveCLIVersion(), credGrok.Headers[xai.CLIClientVersionHeader])
+	require.NotContains(t, credGrok.Headers, xai.CLIClientVersionHeader, "Central must not overwrite Landing's Cage-converged Grok client version")
 	require.Equal(t, xai.CLIClientIdentifier, credGrok.Headers["x-grok-client-identifier"])
 	require.Equal(t, xai.CLIClientMode, credGrok.Headers["x-grok-client-mode"])
 	require.Equal(t, "authenticate-response", credGrok.Headers["x-authenticateresponse"])
-	require.NotEmpty(t, credGrok.Headers["User-Agent"])
+	require.NotContains(t, credGrok.Headers, "User-Agent", "Central must not stamp its host GOOS/GOARCH User-Agent over Landing's Cage identity")
 
 	// 2. Upgraded Edge node advertising `siwc_auth_mode: true` receives SIWC credential cleanly.
 	_, err = zones.RecordHeartbeat(ctx, landing.ID, EdgeHeartbeatUpdate{

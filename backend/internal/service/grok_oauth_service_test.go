@@ -363,3 +363,46 @@ func makeGrokOAuthJWT(claims map[string]any) string {
 	payload, _ := json.Marshal(claims)
 	return "header." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
 }
+
+func TestGrokOAuthService_PreDialErrorsWrapErrRefreshPreSendAndEnforceActiveProxy(t *testing.T) {
+	inactiveProxyID := int64(501)
+	inactiveRepo := &mockGeminiProxyRepo{
+		getByIDFunc: func(_ context.Context, _ int64) (*Proxy, error) {
+			return &Proxy{ID: inactiveProxyID, Protocol: "http", Host: "127.0.0.1", Port: 8080, Status: StatusDisabled}, nil
+		},
+	}
+
+	svc := NewGrokOAuthService(inactiveRepo, &grokOAuthClientStub{})
+	defer svc.Stop()
+
+	// 1. Inactive proxy rejected and wrapped as ErrRefreshPreSend in RefreshAccountToken.
+	_, err := svc.RefreshAccountToken(context.Background(), &Account{
+		ID:       1,
+		Platform: PlatformGrok,
+		Type:     AccountTypeOAuth,
+		ProxyID:  &inactiveProxyID,
+		Credentials: map[string]any{
+			"refresh_token": "rt-1",
+		},
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrRefreshPreSend)
+	require.Contains(t, err.Error(), "GROK_OAUTH_PROXY_INACTIVE")
+
+	// 2. Missing refresh_token wrapped as ErrRefreshPreSend.
+	_, err = svc.RefreshAccountToken(context.Background(), &Account{
+		ID:          2,
+		Platform:    PlatformGrok,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{},
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrRefreshPreSend)
+
+	// 3. Nil OAuth client wrapped as ErrRefreshPreSend.
+	svcNilClient := NewGrokOAuthService(nil, nil)
+	defer svcNilClient.Stop()
+	_, err = svcNilClient.RefreshToken(context.Background(), "rt-1", "", "")
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrRefreshPreSend)
+}

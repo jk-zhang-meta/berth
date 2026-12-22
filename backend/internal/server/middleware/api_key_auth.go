@@ -304,6 +304,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// Pre-dispatch marketplace quota reservation (R-1) for billable HTTP requests.
 		// WebSocket upgrades reserve per-turn inside the WS handler; read-only GET/HEAD/OPTIONS
 		// endpoints do not hold quota reservations.
+		if apiKey.MarketplaceUsage != nil {
+			c.Request = c.Request.WithContext(service.WithMarketplaceUsageRequest(c.Request.Context()))
+		}
 		releaseMarketplaceQuota := func() {}
 		if !skipBilling &&
 			isPrepaidMarketplaceQuotaKey(apiKey) &&
@@ -311,7 +314,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			c.Request.Method != http.MethodHead &&
 			c.Request.Method != http.MethodOptions &&
 			!strings.EqualFold(strings.TrimSpace(c.GetHeader("Upgrade")), "websocket") {
-			rel, qErr := apiKeyService.ReserveMarketplaceQuota(c.Request.Context(), apiKey)
+			qCtx, rel, qErr := apiKeyService.ReserveMarketplaceQuotaContext(c.Request.Context(), apiKey)
 			if qErr != nil {
 				if errors.Is(qErr, service.ErrMarketplaceQuotaInsufficient) {
 					AbortWithError(c, http.StatusPaymentRequired, "MARKETPLACE_QUOTA_INSUFFICIENT", "Insufficient remaining rental quota")
@@ -320,6 +323,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				AbortWithError(c, http.StatusForbidden, "MARKETPLACE_UNAVAILABLE", "Marketplace rental order is unavailable")
 				return
 			}
+			c.Request = c.Request.WithContext(qCtx)
 			releaseMarketplaceQuota = rel
 		}
 		defer releaseMarketplaceQuota()

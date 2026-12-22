@@ -94,3 +94,63 @@ func TestProxyConcurrencyHardLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, acquired)
 }
+
+func TestLiveLeasePrunesExpiredRegularAccountAndUserSlots(t *testing.T) {
+	redisServer := miniredis.RunT(t)
+	baseTime := time.Unix(1700000000, 0)
+	redisServer.SetTime(baseTime)
+	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	// slotTTLMinutes = 1 -> slotTTLSeconds = 60.
+	cache := NewConcurrencyCache(client, 1, 900)
+	live, ok := cache.(service.LiveConcurrencyCache)
+	require.True(t, ok)
+	ctx := context.Background()
+
+	// Seed slot-1 at t=0 on both account=10 and user=20.
+	okAcc, err := cache.AcquireAccountSlot(ctx, 10, 2, "stale-acc-1")
+	require.NoError(t, err)
+	require.True(t, okAcc)
+	okUser, err := cache.AcquireUserSlot(ctx, 20, 2, "stale-user-1")
+	require.NoError(t, err)
+	require.True(t, okUser)
+
+	// Advance 45s (both Redis TIME and key TTL) and acquire slot-2, refreshing the ZSET keys' EXPIRE to t=105s.
+	redisServer.SetTime(baseTime.Add(45 * time.Second))
+	redisServer.FastForward(45 * time.Second)
+	okAcc, err = cache.AcquireAccountSlot(ctx, 10, 2, "fresh-acc-2")
+	require.NoError(t, err)
+	require.True(t, okAcc)
+	okUser, err = cache.AcquireUserSlot(ctx, 20, 2, "fresh-user-2")
+	require.NoError(t, err)
+	require.True(t, okUser)
+
+	// Advance 20s to t=65s: keys are still alive (<105s), slot-1 is expired (0 <= 65-60),
+	// slot-2 is still active (45 > 5). Without ZREMRANGEBYSCORE on regular ZSETs,
+	// ZCARD would report 2 == max(2) and reject AcquireLiveLease.
+	redisServer.SetTime(baseTime.Add(65 * time.Second))
+	redisServer.FastForward(20 * time.Second)
+	acquired, err := live.AcquireLiveLease(ctx, 10, 2, 20, 2, 30, "live-after-prune", false)
+	require.NoError(t, err)
+	require.True(t, acquired, "AcquireLiveLease must prune expired regular account & user slots before ZCARD")
+
+	// Also verify AcquireLiveLeaseWithParent prunes expired userRegular slots before ZCARD.
+	cc, ok := cache.(*concurrencyCache)
+	require.True(t, ok)
+	t2 := baseTime.Add(65 * time.Second)
+	okUser, err = cache.AcquireUserSlot(ctx, 21, 2, "stale-parent-user-1")
+	require.NoError(t, err)
+	require.True(t, okUser)
+	redisServer.SetTime(t2.Add(45 * time.Second))
+	redisServer.FastForward(45 * time.Second)
+	okUser, err = cache.AcquireUserSlot(ctx, 21, 2, "fresh-parent-user-2")
+	require.NoError(t, err)
+	require.True(t, okUser)
+	redisServer.SetTime(t2.Add(65 * time.Second))
+	redisServer.FastForward(20 * time.Second)
+
+	acquiredWithParent, err := cc.AcquireLiveLeaseWithParent(ctx, 11, 2, 12, 2, 21, 2, 31, "live-parent-after-prune", false)
+	require.NoError(t, err)
+	require.True(t, acquiredWithParent, "AcquireLiveLeaseWithParent must prune expired regular user slots before ZCARD")
+}

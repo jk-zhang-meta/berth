@@ -27,14 +27,15 @@ const (
 )
 
 var (
-	// Claude models commonly use dash-separated major-minor versions upstream (claude-opus-4-6)
-	// while Dubias reference bank uses dotted minor versions (claude-opus-4.6).
-	fpClaudeDashVersionRe = regexp.MustCompile(`^(claude-[a-z]+-\d+)-(\d+)(.*)$`)
-	// Trailing 8-digit release date (e.g. -20260205) or @20260205 Vertex tag.
-	fpTrailingDate8Re = regexp.MustCompile(`[-@](20\d{6})$`)
+	// Claude models commonly use dash-separated major-minor versions upstream
+	// (claude-opus-4-6, claude-3-5-sonnet, claude-3-7-sonnet) while Dubias
+	// reference bank uses dotted minor versions (claude-opus-4.6, claude-3.5-sonnet).
+	fpClaudeDashVersionRe = regexp.MustCompile(`^(claude-(?:[a-z]+-)?\d+)-(\d{1,2})((?:[-:].*)?)$`)
+	// Trailing 8-digit release date (e.g. -20260205, @20260205) or hyphenated ISO date (-2025-08-07).
+	fpTrailingDate8Re = regexp.MustCompile(`[-@](?:20\d{6}|20\d{2}-\d{2}-\d{2})$`)
 	// Trailing 4-digit MMDD tag (e.g. -0813, -0902) stripped only when unambiguous.
 	fpTrailingDate4Re = regexp.MustCompile(`-(\d{4})$`)
-	fpDateSuffixRe    = regexp.MustCompile(`^(?:\d{4}|20\d{6})$`)
+	fpDateSuffixRe    = regexp.MustCompile(`^(?:\d{4}|20\d{6}|20\d{2}-\d{2}-\d{2})$`)
 	// Bedrock / Vertex vendor prefixes.
 	fpBedrockRegionPrefixRe = regexp.MustCompile(`^(?:us|eu|ap|global|au|ca|jp)\.(?:anthropic|amazon|meta|deepseek)\.`)
 	fpBedrockSuffixRe       = regexp.MustCompile(`-v\d+(?::\d+)?$`)
@@ -242,25 +243,29 @@ func normalizeModelCandidates(raw string) []string {
 	noBedrock := fpBedrockSuffixRe.ReplaceAllString(stripped, "")
 	add(noBedrock)
 
-	// Exact Claude dash -> dot conversion (e.g. claude-opus-4-6 -> claude-opus-4.6)
-	for _, base := range []string{stripped, noBedrock} {
-		if m := fpClaudeDashVersionRe.FindStringSubmatch(base); len(m) == 4 {
+	// Exact Claude dash -> dot conversion (e.g. claude-opus-4-6 -> claude-opus-4.6, claude-3-5-sonnet -> claude-3.5-sonnet)
+	addClaudeDotted := func(v string) {
+		if m := fpClaudeDashVersionRe.FindStringSubmatch(v); len(m) == 4 {
 			dotted := m[1] + "." + m[2] + m[3]
 			add(dotted)
 			add(fpTrailingDate8Re.ReplaceAllString(dotted, ""))
 		}
+	}
+	for _, base := range []string{stripped, noBedrock} {
+		addClaudeDotted(base)
 		noDate8 := fpTrailingDate8Re.ReplaceAllString(base, "")
 		add(noDate8)
-		if m := fpClaudeDashVersionRe.FindStringSubmatch(noDate8); len(m) == 4 {
-			add(m[1] + "." + m[2] + m[3])
-		}
-		// Handle :thinking / -thinking suffixes (Antigravity/Anthropic aliases)
-		for _, suffix := range []string{":thinking", "-thinking", ":high", ":medium", ":low"} {
-			if strings.HasSuffix(noDate8, suffix) {
-				trimmed := strings.TrimSuffix(noDate8, suffix)
-				add(trimmed)
-				if m := fpClaudeDashVersionRe.FindStringSubmatch(trimmed); len(m) == 4 {
-					add(m[1] + "." + m[2] + m[3])
+		addClaudeDotted(noDate8)
+		// Handle :thinking / -thinking / :high / :medium / :low suffixes (both before and after date tags).
+		for _, candidate := range []string{base, noDate8} {
+			for _, suffix := range []string{":thinking", "-thinking", ":high", ":medium", ":low"} {
+				if strings.HasSuffix(candidate, suffix) {
+					trimmed := strings.TrimSuffix(candidate, suffix)
+					add(trimmed)
+					addClaudeDotted(trimmed)
+					trimmedNoDate8 := fpTrailingDate8Re.ReplaceAllString(trimmed, "")
+					add(trimmedNoDate8)
+					addClaudeDotted(trimmedNoDate8)
 				}
 			}
 		}

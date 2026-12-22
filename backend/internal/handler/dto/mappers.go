@@ -479,7 +479,7 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		AutoPauseOnExpired: a.AutoPauseOnExpired, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		OwnerUserID: a.OwnerUserID, OwnerLabel: a.OwnerLabel, FirstTokenMs: a.FirstTokenMs, DurationMs: a.DurationMs,
 		LatestFingerprint: a.LatestFingerprint,
-		Schedulable: a.Schedulable, RateLimitedAt: a.RateLimitedAt, RateLimitResetAt: a.RateLimitResetAt,
+		Schedulable:       a.Schedulable, RateLimitedAt: a.RateLimitedAt, RateLimitResetAt: a.RateLimitResetAt,
 		OverloadUntil: a.OverloadUntil, TempUnschedulableUntil: a.TempUnschedulableUntil,
 		TempUnschedulableReason: a.TempUnschedulableReason, SessionWindowStart: a.SessionWindowStart,
 		SessionWindowEnd: a.SessionWindowEnd, SessionWindowStatus: a.SessionWindowStatus,
@@ -530,6 +530,7 @@ func AccountGroupFromService(ag *service.AccountGroup) *AccountGroup {
 func ProxyFromService(p *service.Proxy) *Proxy {
 	out := proxyFromServiceUnredacted(p)
 	if out != nil && service.ProxyNeedsRentalRedaction(p.ID) {
+		out.IsRental = true
 		out.Host = ""
 		out.Port = 0
 		out.Username = ""
@@ -561,12 +562,18 @@ func proxyFromServiceUnredacted(p *service.Proxy) *Proxy {
 		MaxRPM:         p.MaxRPM,
 		MaxConcurrency: p.MaxConcurrency,
 		ExitVerified:   p.HasVerifiedExitProfile(),
+		CountryCode:    p.ExitCountryCode,
+		IsEdgeLanding:  service.IsReservedEdgeInternalHost(p.Host),
 	}
 }
 
 func ProxyWithAccountCountFromService(p *service.ProxyWithAccountCount) *ProxyWithAccountCount {
 	if p == nil {
 		return nil
+	}
+	countryCode := p.CountryCode
+	if countryCode == "" {
+		countryCode = p.Proxy.ExitCountryCode
 	}
 	return &ProxyWithAccountCount{
 		Proxy:            *ProxyFromService(&p.Proxy),
@@ -576,7 +583,7 @@ func ProxyWithAccountCountFromService(p *service.ProxyWithAccountCount) *ProxyWi
 		LatencyMessage:   p.LatencyMessage,
 		IPAddress:        p.IPAddress,
 		Country:          p.Country,
-		CountryCode:      p.CountryCode,
+		CountryCode:      countryCode,
 		Region:           p.Region,
 		City:             p.City,
 		Timezone:         p.Timezone,
@@ -619,6 +626,10 @@ func ProxyWithAccountCountFromServiceAdmin(p *service.ProxyWithAccountCount) *Ad
 	if admin == nil {
 		return nil
 	}
+	countryCode := p.CountryCode
+	if countryCode == "" {
+		countryCode = p.Proxy.ExitCountryCode
+	}
 	return &AdminProxyWithAccountCount{
 		AdminProxy:       *admin,
 		AccountCount:     p.AccountCount,
@@ -627,7 +638,7 @@ func ProxyWithAccountCountFromServiceAdmin(p *service.ProxyWithAccountCount) *Ad
 		LatencyMessage:   p.LatencyMessage,
 		IPAddress:        p.IPAddress,
 		Country:          p.Country,
-		CountryCode:      p.CountryCode,
+		CountryCode:      countryCode,
 		Region:           p.Region,
 		City:             p.City,
 		Timezone:         p.Timezone,

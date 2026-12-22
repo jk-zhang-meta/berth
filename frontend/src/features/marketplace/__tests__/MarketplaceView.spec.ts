@@ -165,12 +165,12 @@ describe('Marketplace', () => {
     expect(wrapper.get('[role="alert"]').text()).toContain('network interrupted')
     await wrapper.get('[data-testid="confirm-checkout"]').trigger('click')
     await flushPromises()
-    expect(api.checkout.mock.calls).toEqual([[10, 'attempt-1'], [10, 'attempt-1']])
+    expect(api.checkout.mock.calls).toEqual([[10, 'attempt-1', 1250], [10, 'attempt-1', 1250]])
     await click(wrapper, '浏览市场')
     await click(wrapper, '租用此资源')
     await wrapper.get('[data-testid="confirm-checkout"]').trigger('click')
     await flushPromises()
-    expect(api.checkout).toHaveBeenLastCalledWith(10, 'attempt-2')
+    expect(api.checkout).toHaveBeenLastCalledWith(10, 'attempt-2', 1250)
     wrapper.unmount()
   })
 
@@ -187,7 +187,7 @@ describe('Marketplace', () => {
     await wrapper.get('[data-listing="11"] .btn-primary').trigger('click')
     await wrapper.get('[data-testid="confirm-checkout"]').trigger('click')
     await flushPromises()
-    expect(api.checkout.mock.calls).toEqual([[10, 'first'], [11, 'second']])
+    expect(api.checkout.mock.calls).toEqual([[10, 'first', 1250], [11, 'second', 1250]])
     wrapper.unmount()
   })
 
@@ -369,5 +369,59 @@ describe('Marketplace', () => {
     await flushPromises()
     expect(resumed.get('[data-testid="checkout-payment-dialog"]').attributes('data-intent')).toBe('88')
     resumed.unmount()
+
+    window.history.replaceState({}, '', '/marketplace')
+    window.sessionStorage.setItem('berth_marketplace_pending_intent_id', '91')
+    const resumedFromStorage = render()
+    await flushPromises()
+    expect(resumedFromStorage.get('[data-testid="checkout-payment-dialog"]').attributes('data-intent')).toBe('91')
+    resumedFromStorage.unmount()
+    window.sessionStorage.removeItem('berth_marketplace_pending_intent_id')
+  })
+
+  it('shows deferred termination message and disables duplicate terminate button when terminating_at is set', async () => {
+    const terminatingOrder: RentalOrder = {
+      ...order,
+      id: 51,
+      rental_mode: 'quota',
+      status: 'active',
+      terminating_at: '2026-09-13T12:00:00Z',
+      refund_cents: 0,
+    }
+    api.terminate.mockResolvedValueOnce(terminatingOrder)
+    api.orders.mockResolvedValueOnce([order]).mockResolvedValueOnce([terminatingOrder])
+
+    const wrapper = render()
+    await flushPromises()
+    await click(wrapper, '我的租赁')
+    await click(wrapper, '提前终止')
+    await click(wrapper, '确认终止')
+    expect(showSuccess).toHaveBeenCalledWith('已提交提前终止，等待在途请求结算完成')
+    expect(wrapper.get('[data-testid="terminating-badge"]').text()).toBe('终止结算中')
+    const termBtn = wrapper.findAll('button').find(b => b.text() === '终止结算中')
+    expect(termBtn?.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('filters admin proxy-binding accounts to own personal accounts and shows owner label', async () => {
+    auth.isAdmin = true
+    auth.user = { id: 1 }
+    const proxyOrder: RentalOrder = { ...order, id: 60, resource_type: 'proxy', rental_proxy_id: 77, buyer_id: 1 }
+    api.orders.mockResolvedValue([proxyOrder])
+    api.resources.mockResolvedValue({
+      accounts: [
+        { id: 5, name: '管理员账号', platform: 'openai', owner_user_id: 1, owner_label: 'admin@berth.local' },
+        { id: 6, name: '其他用户账号', platform: 'openai', owner_user_id: 2, owner_label: 'other@berth.local' },
+      ],
+      proxies: [],
+    })
+    const wrapper = render()
+    await flushPromises()
+    await click(wrapper, '租赁订单')
+    await click(wrapper, '绑定到我的账号')
+    const options = wrapper.get('[role="dialog"]').findAll('option').map(o => o.text())
+    expect(options).toContain('管理员账号 (admin@berth.local)')
+    expect(options.some(text => text.includes('其他用户账号'))).toBe(false)
+    wrapper.unmount()
   })
 })

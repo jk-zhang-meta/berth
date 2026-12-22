@@ -381,9 +381,20 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if s.accountDuplicateRepo == nil {
 		return nil, errors.New("account duplicate repository is not configured")
 	}
-	if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, duplicate, groups); err != nil {
-		return nil, fmt.Errorf("create duplicate account: %w", err)
+	if err := s.withProxyCapacityLockTx(ctx, proxyID, func(txCtx context.Context) error {
+		if proxyID != nil && *proxyID > 0 && (privateOwnerID > 0 || s.proxyRepo != nil) {
+			if err := s.validateProxyCapacityOnly(txCtx, proxyID, 1); err != nil {
+				return err
+			}
+		}
+		if err := s.accountDuplicateRepo.CreateWithAccountGroups(txCtx, duplicate, groups); err != nil {
+			return fmt.Errorf("create duplicate account: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
+	s.ensureAccountCage(ctx, duplicate)
 	for i := range groups {
 		groups[i].AccountID = duplicate.ID
 	}
@@ -786,17 +797,27 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.validatePrivateAccountGroupWrite(ctx, 0, groupIDs); err != nil {
 		return nil, err
 	}
-	if err := s.accountRepo.Create(ctx, account); err != nil {
+	if err := s.withProxyCapacityLockTx(ctx, input.ProxyID, func(txCtx context.Context) error {
+		if input.ProxyID != nil && *input.ProxyID > 0 {
+			if err := s.validateProxyCapacityOnly(txCtx, input.ProxyID, 1); err != nil {
+				return err
+			}
+		}
+		if err := s.accountRepo.Create(txCtx, account); err != nil {
+			return err
+		}
+
+		// 绑定分组
+		if len(groupIDs) > 0 {
+			if err := s.accountRepo.BindGroups(txCtx, account.ID, groupIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	s.ensureAccountCage(ctx, account)
-
-	// 绑定分组
-	if len(groupIDs) > 0 {
-		if err := s.accountRepo.BindGroups(ctx, account.ID, groupIDs); err != nil {
-			return nil, err
-		}
-	}
 
 	AfterAccountCommit(ctx, func(_ context.Context) {
 		s.invalidateOpenAIVideoOptInCache()
@@ -1241,67 +1262,98 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
-	billingSettingsAppliedAtomically := false
-	updater := s.accountBillingRepo
-	if updater == nil {
-		// Unit tests and narrow internal callers may construct adminServiceImpl
-		// directly; production wiring requires this capability through
-		// AdminAccountRepository.
-		updater, _ = s.accountRepo.(AccountBillingSettingsRepository)
+	var lockProxyID *int64
+	if input.ProxyID != nil && *input.ProxyID > 0 && !account.IsCredentialShadow() {
+		prevID := int64(0)
+		if prevProxyID != nil {
+			prevID = *prevProxyID
+		}
+		if *input.ProxyID != prevID {
+			lockProxyID = input.ProxyID
+		}
 	}
-	if updater != nil {
-		if err := updater.UpdateWithAccountBillingSettings(
-			ctx, account, AccountBillingSettingsUpdate{
-				ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
-				GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
-				SetName: input.Name != "", SetNotes: input.Notes != nil,
-			},
-		); err != nil {
-			return nil, err
-		}
-		billingSettingsAppliedAtomically = true
-	}
-	if !billingSettingsAppliedAtomically {
-		if err := s.accountRepo.Update(ctx, account); err != nil {
-			return nil, err
-		}
-		if (requestedProbeEnabledUpdate != nil || requestedRateSyncEnabledUpdate != nil || groupSyncUpdate != nil) &&
-			isUpstreamBillingProbeAccount(account) {
-			settings := make(map[string]any, 3)
-			if requestedProbeEnabledUpdate != nil {
-				settings[UpstreamBillingProbeEnabledExtraKey] = *requestedProbeEnabledUpdate
+	if err := s.withProxyCapacityLockTx(ctx, lockProxyID, func(txCtx context.Context) error {
+		if lockProxyID != nil {
+			additional, err := s.proxyBindingAdditionalAccounts(txCtx, []*Account{{ID: account.ID, ProxyID: prevProxyID}}, lockProxyID)
+			if err != nil {
+				return err
 			}
-			if requestedRateSyncEnabledUpdate != nil {
-				settings[UpstreamBillingRateSyncEnabledExtraKey] = *requestedRateSyncEnabledUpdate
-			}
-			if groupSyncUpdate != nil {
-				settings[UpstreamBillingGroupSyncEnabledExtraKey] = *groupSyncUpdate
-			}
-			if err := s.accountRepo.UpdateExtra(ctx, account.ID, settings); err != nil {
-				return nil, err
+			if err := s.validateProxyCapacityOnly(txCtx, lockProxyID, additional); err != nil {
+				return err
 			}
 		}
+
+		billingSettingsAppliedAtomically := false
+		updater := s.accountBillingRepo
+		if updater == nil {
+			// Unit tests and narrow internal callers may construct adminServiceImpl
+			// directly; production wiring requires this capability through
+			// AdminAccountRepository.
+			updater, _ = s.accountRepo.(AccountBillingSettingsRepository)
+		}
+		if updater != nil {
+			if err := updater.UpdateWithAccountBillingSettings(
+				txCtx, account, AccountBillingSettingsUpdate{
+					ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
+					GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
+					SetName: input.Name != "", SetNotes: input.Notes != nil,
+				},
+			); err != nil {
+				return err
+			}
+			billingSettingsAppliedAtomically = true
+		}
+		if !billingSettingsAppliedAtomically {
+			if err := s.accountRepo.Update(txCtx, account); err != nil {
+				return err
+			}
+			if (requestedProbeEnabledUpdate != nil || requestedRateSyncEnabledUpdate != nil || groupSyncUpdate != nil) &&
+				isUpstreamBillingProbeAccount(account) {
+				settings := make(map[string]any, 3)
+				if requestedProbeEnabledUpdate != nil {
+					settings[UpstreamBillingProbeEnabledExtraKey] = *requestedProbeEnabledUpdate
+				}
+				if requestedRateSyncEnabledUpdate != nil {
+					settings[UpstreamBillingRateSyncEnabledExtraKey] = *requestedRateSyncEnabledUpdate
+				}
+				if groupSyncUpdate != nil {
+					settings[UpstreamBillingGroupSyncEnabledExtraKey] = *groupSyncUpdate
+				}
+				if err := s.accountRepo.UpdateExtra(txCtx, account.ID, settings); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 将 proxy 变更传播到 spark 影子账号（同步；Update 内部已触发调度快照）。
+		// 影子自身 proxy 不可独立编辑(见上),故对影子的更新不触发传播。
+		if input.ProxyID != nil && !account.IsCredentialShadow() {
+			if err := s.propagateProxyToShadows(txCtx, id, account.ProxyID); err != nil {
+				return err
+			}
+		}
+
+		// 绑定分组
+		if input.GroupIDs != nil {
+			if err := s.accountRepo.BindGroups(txCtx, account.ID, *input.GroupIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
-	// 将 proxy 变更传播到 spark 影子账号（同步；Update 内部已触发调度快照）。
-	// 影子自身 proxy 不可独立编辑(见上),故对影子的更新不触发传播。
+	// AccountCage mutations run on independent *sql.DB connections whose trigger
+	// updates accounts.proxy_id; execute strictly AFTER withProxyCapacityLockTx
+	// commits to prevent cross-connection self-deadlock.
 	if input.ProxyID != nil && !account.IsCredentialShadow() {
 		if err := s.rebindAccountCage(ctx, id, account.Platform, prevProxyID, account.ProxyID, "admin_proxy_rebind"); err != nil {
-			return nil, err
-		}
-		if err := s.propagateProxyToShadows(ctx, id, account.ProxyID); err != nil {
 			return nil, err
 		}
 	}
 	if len(input.Credentials) > 0 && !account.IsCredentialShadow() {
 		s.bumpAccountCageCredentialVersion(ctx, id)
-	}
-
-	// 绑定分组
-	if input.GroupIDs != nil {
-		if err := s.accountRepo.BindGroups(ctx, account.ID, *input.GroupIDs); err != nil {
-			return nil, err
-		}
 	}
 
 	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象）
@@ -1653,12 +1705,43 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 
-	// Run bulk update for column/jsonb fields first.
-	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
+	var bulkLockProxyID *int64
+	if input.ProxyID != nil && *input.ProxyID > 0 {
+		bulkLockProxyID = input.ProxyID
+	}
+	if err := s.withProxyCapacityLockTx(ctx, bulkLockProxyID, func(txCtx context.Context) error {
+		if bulkLockProxyID != nil {
+			additional, err := s.proxyBindingAdditionalAccounts(txCtx, cachedTargets, bulkLockProxyID)
+			if err != nil {
+				return err
+			}
+			if err := s.validateProxyCapacityOnly(txCtx, bulkLockProxyID, additional); err != nil {
+				return err
+			}
+		}
+
+		// Run bulk update for column/jsonb fields first.
+		if _, err := s.accountRepo.BulkUpdate(txCtx, input.AccountIDs, repoUpdates); err != nil {
+			return err
+		}
+
+		// 将 proxy 变更传播到每个目标账号的 spark 影子账号
+		if repoUpdates.ProxyID != nil {
+			var effectiveProxyID *int64
+			if *repoUpdates.ProxyID != 0 {
+				effectiveProxyID = repoUpdates.ProxyID
+			}
+			for _, accountID := range input.AccountIDs {
+				if err := s.propagateProxyToShadows(txCtx, accountID, effectiveProxyID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-
-	// 将 proxy 变更传播到每个目标账号的 spark 影子账号，并同步重建/推进 AccountCage epoch
+	// Sync AccountCage proxy rebind strictly AFTER withProxyCapacityLockTx commits.
 	if repoUpdates.ProxyID != nil {
 		var effectiveProxyID *int64
 		if *repoUpdates.ProxyID != 0 {
@@ -1672,9 +1755,6 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 				platform = prevAcc.Platform
 			}
 			if err := s.rebindAccountCage(ctx, accountID, platform, prevProxyID, effectiveProxyID, "bulk_proxy_rebind"); err != nil {
-				return nil, err
-			}
-			if err := s.propagateProxyToShadows(ctx, accountID, effectiveProxyID); err != nil {
 				return nil, err
 			}
 		}
@@ -1955,15 +2035,32 @@ func (s *adminServiceImpl) RevertAccountProxyFallback(ctx context.Context, id in
 			return err
 		}
 	}
-	if err := s.accountRepo.RevertProxyFallback(ctx, id); err != nil {
+	var revertedAccount *Account
+	if err := s.withProxyCapacityLockTx(ctx, before.ProxyFallbackOriginID, func(txCtx context.Context) error {
+		if before.ProxyID == nil || *before.ProxyID != *before.ProxyFallbackOriginID {
+			if err := s.validateProxyCapacityOnly(txCtx, before.ProxyFallbackOriginID, 1); err != nil {
+				return err
+			}
+		}
+		if err := s.accountRepo.RevertProxyFallback(txCtx, id); err != nil {
+			return err
+		}
+		// 加载回退后的账号以获取实际 ProxyID，再传播到影子账号
+		account, err := s.accountRepo.GetByID(txCtx, id)
+		if err != nil {
+			return fmt.Errorf("get account after proxy revert: %w", err)
+		}
+		revertedAccount = account
+		return s.propagateProxyToShadows(txCtx, id, account.ProxyID)
+	}); err != nil {
 		return err
 	}
-	// 加载回退后的账号以获取实际 ProxyID，再传播到影子账号
-	account, err := s.accountRepo.GetByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("get account after proxy revert: %w", err)
+	if revertedAccount != nil && !revertedAccount.IsCredentialShadow() {
+		if err := s.rebindAccountCage(ctx, id, revertedAccount.Platform, before.ProxyID, revertedAccount.ProxyID, "proxy_fallback_revert"); err != nil {
+			return err
+		}
 	}
-	return s.propagateProxyToShadows(ctx, id, account.ProxyID)
+	return nil
 }
 
 // CreateShadow 为指定 OpenAI OAuth 母账号创建 spark 维度影子账号（一母一影）。

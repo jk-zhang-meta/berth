@@ -1,4 +1,5 @@
 import { apiClient, buildApiUrl } from '../client'
+import { refreshAuthTokens } from '../tokenRefresh'
 import { ADMIN_UI_REQUEST_HEADER, USER_UI_REQUEST_HEADER, shouldMarkAdminUIRequest, shouldMarkUserUIRequest } from '../adminUIRequest'
 import type {
   AccountFingerprintRecord,
@@ -47,28 +48,59 @@ export async function runAccountFingerprintStream(
   signal?: AbortSignal
 ): Promise<void> {
   const url = buildApiUrl(`/admin/accounts/${accountId}/fingerprint-tests`)
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream'
-  }
-  const token = localStorage.getItem('auth_token')
-  if (token) {
-    headers.Authorization = `Bearer ${token}`
-  }
-  if (shouldMarkAdminUIRequest(url)) {
-    headers[ADMIN_UI_REQUEST_HEADER] = '1'
-  }
-  if (shouldMarkUserUIRequest(url)) {
-    headers[USER_UI_REQUEST_HEADER] = '1'
+  const buildHeaders = (accessToken: string | null): Record<string, string> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream'
+    }
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`
+    }
+    if (shouldMarkAdminUIRequest(url)) {
+      headers[ADMIN_UI_REQUEST_HEADER] = '1'
+    }
+    if (shouldMarkUserUIRequest(url)) {
+      headers[USER_UI_REQUEST_HEADER] = '1'
+    }
+    return headers
   }
 
-  const response = await fetch(url, {
+  let token = localStorage.getItem('auth_token')
+  let response = await fetch(url, {
     method: 'POST',
-    headers,
+    headers: buildHeaders(token),
     credentials: 'include',
     body: JSON.stringify(payload),
     signal
   })
+
+  if (response.status === 401 && localStorage.getItem('refresh_token')) {
+    let refreshedToken: string | null = null
+    try {
+      const refreshed = await refreshAuthTokens({ failedAccessToken: token })
+      refreshedToken = refreshed.access_token
+    } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err
+      }
+      // Preserve the original 401 response handling if token refresh fails.
+    }
+    if (refreshedToken) {
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
+      token = refreshedToken
+      response = await fetch(url, {
+        method: 'POST',
+        headers: buildHeaders(token),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+        signal
+      })
+    }
+  }
 
   if (!response.ok) {
     let message = `HTTP ${response.status}`

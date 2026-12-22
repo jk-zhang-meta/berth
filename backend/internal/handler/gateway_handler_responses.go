@@ -600,7 +600,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			sessionID := service.ExtractClientSessionID(c)
 			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
 			channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
-			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+			usageTask := func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:             result,
 					QuotaPlatform:      quotaPlatform,
@@ -623,7 +623,12 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 						zap.Error(err),
 					)
 				}
-			})
+			}
+			if apiKey != nil && apiKey.MarketplaceUsage != nil {
+				h.submitMandatoryUsageRecordTask(c.Request.Context(), usageTask)
+			} else {
+				h.submitUsageRecordTask(c.Request.Context(), usageTask)
+			}
 		}
 
 		if err != nil {

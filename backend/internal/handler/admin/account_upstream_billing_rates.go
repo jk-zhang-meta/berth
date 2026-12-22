@@ -5,13 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/jk-zhang-meta/berth/internal/pkg/response"
 	"github.com/jk-zhang-meta/berth/internal/service"
-	"github.com/gin-gonic/gin"
 )
 
 // upstreamBillingRatesResponse is deliberately smaller than the regular
@@ -62,60 +62,27 @@ func (h *AccountHandler) GetUpstreamBillingRates(c *gin.Context) {
 		}
 	}
 
-	var accounts []service.Account
-	var total int64
-	var err error
+	ownerFilter, _ := strconv.ParseInt(c.Query("owner_user_id"), 10, 64)
 	if !isAdminCaller(c) {
 		ownerID, ok := requireValidNonAdminSubject(c, h.stewards)
 		if !ok {
 			return
 		}
-		ids := h.stewards.ListAccountIDs(c.Request.Context(), ownerID)
+		ownerFilter = ownerID
+		groupID = 0
+	}
+
+	var accounts []service.Account
+	var total int64
+	var err error
+	if ownerFilter > 0 && h.stewards != nil {
+		ids := h.stewards.ListAccountIDs(c.Request.Context(), ownerFilter)
 		fetched, fetchErr := h.adminService.GetAccountsByIDs(c.Request.Context(), ids)
 		if fetchErr != nil {
 			response.ErrorFrom(c, fetchErr)
 			return
 		}
-		searchLower := strings.ToLower(search)
-		owned := make([]service.Account, 0, len(fetched))
-		for _, acc := range fetched {
-			if acc == nil {
-				continue
-			}
-			if platform != "" && acc.Platform != platform {
-				continue
-			}
-			if accountType != "" && acc.Type != accountType {
-				continue
-			}
-			if status != "" && acc.Status != status {
-				continue
-			}
-			if searchLower != "" && !strings.Contains(strings.ToLower(acc.Name), searchLower) {
-				continue
-			}
-			owned = append(owned, *acc)
-		}
-		desc := strings.ToLower(sortOrder) == "desc"
-		sort.SliceStable(owned, func(i, j int) bool {
-			var less bool
-			switch sortBy {
-			case "name":
-				less = strings.ToLower(owned[i].Name) < strings.ToLower(owned[j].Name)
-			case "priority":
-				less = owned[i].Priority < owned[j].Priority
-			case "status":
-				less = owned[i].Status < owned[j].Status
-			case "created_at":
-				less = owned[i].CreatedAt.Before(owned[j].CreatedAt)
-			default:
-				less = owned[i].ID < owned[j].ID
-			}
-			if desc {
-				return !less
-			}
-			return less
-		})
+		owned := filterAndSortOwnedAccounts(fetched, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder, time.Now())
 		total = int64(len(owned))
 		start := (page - 1) * pageSize
 		if start < 0 {

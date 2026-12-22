@@ -144,9 +144,9 @@ func (s *MarketplaceService) ResourceOptions(ctx context.Context, userID int64, 
 	if userID <= 0 {
 		return nil, ErrMarketplaceForbidden
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT 'account',a.id,a.name,a.platform FROM accounts a LEFT JOIN account_stewards st ON st.account_id=a.id
+	rows, err := s.db.QueryContext(ctx, `SELECT 'account',a.id,a.name,a.platform,COALESCE(st.user_id,0),COALESCE(NULLIF(u.email,''),NULLIF(u.username,''),'') FROM accounts a LEFT JOIN account_stewards st ON st.account_id=a.id LEFT JOIN users u ON u.id=st.user_id
  WHERE a.deleted_at IS NULL AND a.status='active' AND a.schedulable=true AND (a.expires_at IS NULL OR a.expires_at>clock_timestamp()) AND ($2 OR st.user_id=$1)
- UNION ALL SELECT 'proxy',p.id,p.name,'' FROM proxies p LEFT JOIN proxy_stewards st ON st.proxy_id=p.id
+ UNION ALL SELECT 'proxy',p.id,p.name,'',COALESCE(st.user_id,0),COALESCE(NULLIF(u.email,''),NULLIF(u.username,''),'') FROM proxies p LEFT JOIN proxy_stewards st ON st.proxy_id=p.id LEFT JOIN users u ON u.id=st.user_id
  WHERE p.deleted_at IS NULL AND p.status='active' AND (p.expires_at IS NULL OR p.expires_at>clock_timestamp()) AND ($2 OR st.user_id=$1)
  AND NULLIF(p.exit_ip,'') IS NOT NULL AND NULLIF(p.exit_timezone,'') IS NOT NULL AND p.exit_checked_at IS NOT NULL
  AND COALESCE(p.source_type,'')<>'edge_landing_grant' AND LOWER(p.host) NOT LIKE '%.edge.internal'
@@ -159,7 +159,7 @@ func (s *MarketplaceService) ResourceOptions(ctx context.Context, userID int64, 
 	out := []MarketplaceResourceOption{}
 	for rows.Next() {
 		var v MarketplaceResourceOption
-		if err = rows.Scan(&v.ResourceType, &v.ID, &v.Name, &v.Platform); err != nil {
+		if err = rows.Scan(&v.ResourceType, &v.ID, &v.Name, &v.Platform, &v.OwnerUserID, &v.OwnerLabel); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

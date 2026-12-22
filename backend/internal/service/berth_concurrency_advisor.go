@@ -14,14 +14,14 @@ import (
 )
 
 const (
-	berthConcurrencyWindowDays       = 14
-	berthConcurrencyHalfLifeDays     = 5.0
-	berthConcurrencyMinEffSamples    = 200.0
-	berthConcurrencyFastDownSamples  = 100.0
-	berthConcurrencyMinAccounts      = 3
-	berthConcurrencyCredibilityN0    = 500.0
-	berthConcurrencyPriorPseudocount = 20.0
-	berthConcurrencyWilsonZ95        = 1.96
+	berthConcurrencyWindowDays          = 14
+	berthConcurrencyHalfLifeDays        = 5.0
+	berthConcurrencyMinEffSamples       = 200.0
+	berthConcurrencyFastDownSamples     = 100.0
+	berthConcurrencyMinAccounts         = 3
+	berthConcurrencyCredibilityN0       = 500.0
+	berthConcurrencyPriorPseudocount    = 20.0
+	berthConcurrencyWilsonZ95           = 1.96
 	berthConcurrencyTTFTMedianLimit     = 1.35
 	berthConcurrencyTTFTP90Limit        = 1.65
 	berthConcurrencyFingerprintMinN     = 15
@@ -48,21 +48,21 @@ type ConcurrencyPriorSpec struct {
 
 // ConcurrencyHourlyRow represents a single row in berth_concurrency_bucket_hourly.
 type ConcurrencyHourlyRow struct {
-	BucketHour        time.Time
-	Platform          string
-	AccountType       string
-	PlanTier          string
-	ConcurrencyLevel  int
-	TotalRequests     int
-	DistinctAccounts  int
-	Err429Count       int
-	Err403Count       int
-	Err529Count       int
-	Err5xxCount       int
-	StreamDisconnects int
-	TTFTSampleCount   int
-	TTFTRatioP50      *float64
-	TTFTRatioP90      *float64
+	BucketHour             time.Time
+	Platform               string
+	AccountType            string
+	PlanTier               string
+	ConcurrencyLevel       int
+	TotalRequests          int
+	DistinctAccounts       int
+	Err429Count            int
+	Err403Count            int
+	Err529Count            int
+	Err5xxCount            int
+	StreamDisconnects      int
+	TTFTSampleCount        int
+	TTFTRatioP50           *float64
+	TTFTRatioP90           *float64
 	AvgDurationMs          *float64
 	FingerprintTotal       int
 	FingerprintSubstituted int
@@ -124,6 +124,85 @@ type ConcurrencyRecommendation struct {
 	Rationale              string            `json:"rationale"`
 }
 
+// normalizeRawPlanTier maps a raw tier/plan label onto the canonical
+// concurrency bucket label used across NormalizeAccountPlanTier, hourly rollups,
+// and recommendation recomputation.
+func normalizeRawPlanTier(platform, accountType, raw string) string {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	t := strings.ToLower(strings.TrimSpace(accountType))
+	isOAuth := t == AccountTypeOAuth || t == AccountTypeSetupToken
+	raw = strings.ToLower(strings.TrimSpace(raw))
+
+	if raw == "" {
+		if isOAuth {
+			return "unknown"
+		}
+		return "default"
+	}
+
+	switch p {
+	case PlatformAnthropic:
+		if isOAuth {
+			switch {
+			case strings.Contains(raw, "20x"):
+				return "max_20x"
+			case strings.Contains(raw, "5x"):
+				return "max_5x"
+			case strings.Contains(raw, "enterprise"):
+				return "enterprise"
+			case strings.Contains(raw, "team"):
+				return "team"
+			case strings.Contains(raw, "pro"):
+				return "pro"
+			}
+		}
+	case PlatformOpenAI:
+		if isOAuth {
+			switch raw {
+			case "free", "plus", "team", "pro", "enterprise", "edu":
+				return raw
+			}
+		}
+	case PlatformGemini:
+		switch raw {
+		case "google_one_free", "free":
+			return "free"
+		case "google_ai_pro", "ai_pro":
+			return "ai_pro"
+		case "google_ai_ultra", "ai_ultra":
+			return "ai_ultra"
+		case "gcp_standard":
+			return "gcp_standard"
+		case "aistudio_free":
+			return "aistudio_free"
+		case "paid":
+			return "paid"
+		}
+	case PlatformAntigravity:
+		switch raw {
+		case "free", "pro", "ultra":
+			return raw
+		}
+	case PlatformGrok:
+		if isOAuth {
+			switch {
+			case strings.Contains(raw, "heavy"):
+				return "supergrok_heavy"
+			case strings.Contains(raw, "super"):
+				return "supergrok"
+			case raw == "free":
+				return "free"
+			}
+		}
+	case PlatformKimi, PlatformZhipu, "deepseek", PlatformMiniMax, PlatformOpenCodeGo, "opencode":
+		switch raw {
+		case "coding", "payg":
+			return raw
+		}
+	}
+	return raw
+}
+
 // NormalizeAccountPlanTier canonicalizes plan/tier metadata across platforms.
 func NormalizeAccountPlanTier(platform, accountType string, credentials, extra map[string]any) string {
 	p := strings.ToLower(strings.TrimSpace(platform))
@@ -152,82 +231,30 @@ func NormalizeAccountPlanTier(platform, accountType string, credentials, extra m
 	case PlatformAnthropic:
 		if isOAuth {
 			raw = first(getStr(credentials, "rate_limit_tier"), getStr(extra, "rate_limit_tier"), getStr(credentials, "subscription_type"), getStr(extra, "claude_plan_tier"), getStr(extra, "subscription_tier"))
-			switch {
-			case strings.Contains(raw, "20x"):
-				return "max_20x"
-			case strings.Contains(raw, "5x"):
-				return "max_5x"
-			case strings.Contains(raw, "enterprise"):
-				return "enterprise"
-			case strings.Contains(raw, "team"):
-				return "team"
-			case strings.Contains(raw, "pro"):
-				return "pro"
-			}
 		} else {
 			raw = first(getStr(extra, "api_tier"), getStr(credentials, "tier"))
 		}
 	case PlatformOpenAI:
 		if isOAuth {
 			raw = first(getStr(credentials, "chatgpt_plan_type"), getStr(credentials, "plan_type"), getStr(extra, "chatgpt_plan_type"), getStr(extra, "subscription_tier"))
-			switch raw {
-			case "free", "plus", "team", "pro", "enterprise", "edu":
-				return raw
-			}
 		} else {
 			raw = first(getStr(extra, "api_tier"), getStr(credentials, "tier"))
 		}
 	case PlatformGemini:
 		raw = first(getStr(credentials, "tier_id"), getStr(extra, "tier_id"))
-		switch raw {
-		case "google_one_free", "free":
-			return "free"
-		case "google_ai_pro", "ai_pro":
-			return "ai_pro"
-		case "google_ai_ultra", "ai_ultra":
-			return "ai_ultra"
-		case "gcp_standard":
-			return "gcp_standard"
-		case "aistudio_free":
-			return "aistudio_free"
-		case "paid":
-			return "paid"
-		}
 	case PlatformAntigravity:
 		raw = first(getStr(credentials, "plan_type"), getStr(extra, "plan_type"))
-		switch raw {
-		case "free", "pro", "ultra":
-			return raw
-		}
 	case PlatformGrok:
 		if isOAuth {
-			raw = first(getStr(credentials, "plan_type"), getStr(extra, "subscription_tier"))
-			switch {
-			case strings.Contains(raw, "heavy"):
-				return "supergrok_heavy"
-			case strings.Contains(raw, "super"):
-				return "supergrok"
-			case raw == "free":
-				return "free"
-			}
+			raw = first(getStr(credentials, "plan_type"), getStr(credentials, "subscription_tier"), getStr(extra, "subscription_tier"))
 		}
 	case PlatformKimi, PlatformZhipu, "deepseek", PlatformMiniMax, PlatformOpenCodeGo, "opencode":
 		raw = first(getStr(credentials, "account_mode"), getStr(extra, "account_mode"))
-		switch raw {
-		case "coding", "payg":
-			return raw
-		}
 	default:
 		raw = first(getStr(extra, "api_tier"), getStr(credentials, "tier"), getStr(credentials, "plan_type"))
 	}
 
-	if raw != "" {
-		return raw
-	}
-	if isOAuth {
-		return "unknown"
-	}
-	return "default"
+	return normalizeRawPlanTier(p, t, raw)
 }
 
 // ColdStartConcurrencyPrior returns the conservative anti-ban cold-start prior for a bucket.
@@ -347,15 +374,15 @@ func WilsonUCB95(weightedErrors, effectiveSamples, riskThreshold float64) float6
 }
 
 type levelAccum struct {
-	sumW           float64
-	sumW2          float64
-	weighted429    float64
-	weighted403    float64
-	weighted529    float64
-	maxAccounts    int
-	ttftWeightSum  float64
-	ttftP50Sum     float64
-	ttftP90Sum     float64
+	sumW                   float64
+	sumW2                  float64
+	weighted429            float64
+	weighted403            float64
+	weighted529            float64
+	maxAccounts            int
+	ttftWeightSum          float64
+	ttftP50Sum             float64
+	ttftP90Sum             float64
 	durWeightSum           float64
 	durMsSum               float64
 	fingerprintTotal       int
@@ -493,7 +520,10 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 		if acc.ttftWeightSum > 0 {
 			ttftP50 = acc.ttftP50Sum / acc.ttftWeightSum
 			ttftP90 = acc.ttftP90Sum / acc.ttftWeightSum
-			gate3 = ttftP50 <= berthConcurrencyTTFTMedianLimit && ttftP90 <= berthConcurrencyTTFTP90Limit
+			// c == 1 is the single-concurrency baseline; only c >= 2 can exhibit a concurrency TTFT knee.
+			if c >= 2 {
+				gate3 = ttftP50 <= berthConcurrencyTTFTMedianLimit && ttftP90 <= berthConcurrencyTTFTP90Limit
+			}
 		}
 
 		// Advisory-only fingerprint telemetry at exact observed concurrency level c.
@@ -566,6 +596,7 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 
 	// Fast-down guardrail: if empirical telemetry actively fails Gate 2/3 at c <= prior
 	// with N_eff >= 100, immediately cap downward without waiting for N_0=500.
+	// Skip Gate 3 (TTFT knee) at c == 1 because c == 1 is the baseline itself.
 	fastDownCap := prior.HardMax
 	fastDownReason := ""
 	for c := 1; c <= prior.Prior; c++ {
@@ -573,7 +604,8 @@ func EvaluateBucketTelemetry(bucket ConcurrencyBucket, prior ConcurrencyPriorSpe
 		if !ok {
 			continue
 		}
-		if st.EffectiveSamples >= berthConcurrencyFastDownSamples && (!st.Gate2RiskRates || !st.Gate3TTFTKnee) {
+		ttftKneeFailed := c >= 2 && !st.Gate3TTFTKnee
+		if st.EffectiveSamples >= berthConcurrencyFastDownSamples && (!st.Gate2RiskRates || ttftKneeFailed) {
 			fastDownCap = maxInt(1, c-1)
 			fastDownReason = st.FailReason
 			break
@@ -760,14 +792,7 @@ func (a *BerthConcurrencyAdvisor) RecommendForAccount(
 ) *ConcurrencyRecommendation {
 	p := strings.ToLower(strings.TrimSpace(platform))
 	t := strings.ToLower(strings.TrimSpace(accountType))
-	tier := strings.ToLower(strings.TrimSpace(planTier))
-	if tier == "" {
-		if t == AccountTypeOAuth || t == AccountTypeSetupToken {
-			tier = "unknown"
-		} else {
-			tier = "default"
-		}
-	}
+	tier := normalizeRawPlanTier(p, t, planTier)
 
 	prior := ColdStartConcurrencyPrior(p, t, tier)
 	rec := &ConcurrencyRecommendation{
@@ -849,8 +874,25 @@ func (a *BerthConcurrencyAdvisor) RollupHourlyWindow(ctx context.Context, from, 
 	if a == nil || a.db == nil {
 		return nil
 	}
-	_, err := a.db.ExecContext(ctx, berthConcurrencyHourlyRollupSQL, from.UTC(), to.UTC())
-	return err
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM berth_concurrency_bucket_hourly
+		WHERE bucket_hour >= date_trunc('hour', $1)
+		  AND bucket_hour < $2
+	`, fromUTC, toUTC); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, berthConcurrencyHourlyRollupSQL, fromUTC, toUTC); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecomputeAllRecommendations reads the trailing 14 days of hourly rows and
@@ -874,8 +916,20 @@ func (a *BerthConcurrencyAdvisor) RecomputeAllRecommendations(ctx context.Contex
 	}
 	defer func() { _ = rows.Close() }()
 
-	byBucket := make(map[ConcurrencyBucket][]ConcurrencyHourlyRow)
-	byParent := make(map[ConcurrencyBucket][]ConcurrencyHourlyRow)
+	type hourlySlotKey struct {
+		bucketHour       time.Time
+		platform         string
+		accountType      string
+		planTier         string
+		concurrencyLevel int
+	}
+	type dedupedHourlyRow struct {
+		row         ConcurrencyHourlyRow
+		isCanonical bool
+	}
+
+	deduped := make(map[hourlySlotKey]dedupedHourlyRow)
+	var slotOrder []hourlySlotKey
 	for rows.Next() {
 		var r ConcurrencyHourlyRow
 		var p50, p90, dur sql.NullFloat64
@@ -900,13 +954,49 @@ func (a *BerthConcurrencyAdvisor) RecomputeAllRecommendations(ctx context.Contex
 			v := dur.Float64
 			r.AvgDurationMs = &v
 		}
-		b := ConcurrencyBucket{Platform: r.Platform, AccountType: r.AccountType, PlanTier: r.PlanTier}
-		byBucket[b] = append(byBucket[b], r)
-		parent := ConcurrencyBucket{Platform: r.Platform, AccountType: r.AccountType, PlanTier: "*"}
-		byParent[parent] = append(byParent[parent], r)
+		rawTier := strings.ToLower(strings.TrimSpace(r.PlanTier))
+		r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
+		r.AccountType = strings.ToLower(strings.TrimSpace(r.AccountType))
+		r.PlanTier = normalizeRawPlanTier(r.Platform, r.AccountType, r.PlanTier)
+		isCanonical := rawTier == r.PlanTier
+
+		key := hourlySlotKey{
+			bucketHour:       r.BucketHour.UTC(),
+			platform:         r.Platform,
+			accountType:      r.AccountType,
+			planTier:         r.PlanTier,
+			concurrencyLevel: r.ConcurrencyLevel,
+		}
+		if existing, exists := deduped[key]; !exists {
+			deduped[key] = dedupedHourlyRow{row: r, isCanonical: isCanonical}
+			slotOrder = append(slotOrder, key)
+		} else if !existing.isCanonical && isCanonical {
+			// Transition-window deduplication: canonical row replaces old raw-tier duplicate.
+			deduped[key] = dedupedHourlyRow{row: r, isCanonical: true}
+		} else if !existing.isCanonical && !isCanonical && r.TotalRequests > existing.row.TotalRequests {
+			deduped[key] = dedupedHourlyRow{row: r, isCanonical: false}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+
+	byBucket := make(map[ConcurrencyBucket][]ConcurrencyHourlyRow)
+	byParent := make(map[ConcurrencyBucket][]ConcurrencyHourlyRow)
+	var bucketOrder []ConcurrencyBucket
+	var parentOrder []ConcurrencyBucket
+	for _, key := range slotOrder {
+		r := deduped[key].row
+		b := ConcurrencyBucket{Platform: r.Platform, AccountType: r.AccountType, PlanTier: r.PlanTier}
+		if _, seen := byBucket[b]; !seen {
+			bucketOrder = append(bucketOrder, b)
+		}
+		byBucket[b] = append(byBucket[b], r)
+		parent := ConcurrencyBucket{Platform: r.Platform, AccountType: r.AccountType, PlanTier: "*"}
+		if _, seen := byParent[parent]; !seen {
+			parentOrder = append(parentOrder, parent)
+		}
+		byParent[parent] = append(byParent[parent], r)
 	}
 
 	upsert := func(b ConcurrencyBucket, bucketRows []ConcurrencyHourlyRow) error {
@@ -947,13 +1037,13 @@ func (a *BerthConcurrencyAdvisor) RecomputeAllRecommendations(ctx context.Contex
 		return execErr
 	}
 
-	for b, bucketRows := range byBucket {
-		if err := upsert(b, bucketRows); err != nil {
+	for _, b := range bucketOrder {
+		if err := upsert(b, byBucket[b]); err != nil {
 			return err
 		}
 	}
-	for b, bucketRows := range byParent {
-		if err := upsert(b, bucketRows); err != nil {
+	for _, b := range parentOrder {
+		if err := upsert(b, byParent[b]); err != nil {
 			return err
 		}
 	}
@@ -993,30 +1083,98 @@ func clampInt(v, lo, hi int) int {
 }
 
 const berthConcurrencyHourlyRollupSQL = `
-WITH account_buckets AS (
+WITH account_raw_tiers AS (
     SELECT
         a.id AS account_id,
         LOWER(a.platform) AS platform,
         LOWER(a.type) AS account_type,
-        COALESCE(
-            NULLIF(LOWER(TRIM(
-                CASE
-                    WHEN a.platform = 'anthropic' AND a.type IN ('oauth', 'setup-token') THEN
-                        COALESCE(a.credentials->>'rate_limit_tier', a.extra->>'claude_plan_tier', a.extra->>'subscription_tier')
-                    WHEN a.platform IN ('openai', 'antigravity', 'grok') AND a.type IN ('oauth', 'setup-token') THEN
-                        COALESCE(a.credentials->>'plan_type', a.extra->>'subscription_tier')
-                    WHEN a.platform = 'gemini' THEN
-                        a.credentials->>'tier_id'
-                    WHEN a.platform IN ('kimi', 'zhipu', 'deepseek', 'minimax', 'opencode', 'opencode_go') THEN
-                        a.credentials->>'account_mode'
-                    ELSE
-                        COALESCE(a.extra->>'api_tier', a.credentials->>'tier')
-                END
-            )), ''),
-            CASE WHEN a.type IN ('oauth', 'setup-token') THEN 'unknown' ELSE 'default' END
-        ) AS plan_tier
+        LOWER(TRIM(COALESCE(
+            CASE
+                WHEN LOWER(a.platform) = 'anthropic' AND LOWER(a.type) IN ('oauth', 'setup-token') THEN
+                    COALESCE(
+                        NULLIF(BTRIM(a.credentials->>'rate_limit_tier'), ''),
+                        NULLIF(BTRIM(a.extra->>'rate_limit_tier'), ''),
+                        NULLIF(BTRIM(a.credentials->>'subscription_type'), ''),
+                        NULLIF(BTRIM(a.extra->>'claude_plan_tier'), ''),
+                        NULLIF(BTRIM(a.extra->>'subscription_tier'), '')
+                    )
+                WHEN LOWER(a.platform) = 'openai' AND LOWER(a.type) IN ('oauth', 'setup-token') THEN
+                    COALESCE(
+                        NULLIF(BTRIM(a.credentials->>'chatgpt_plan_type'), ''),
+                        NULLIF(BTRIM(a.credentials->>'plan_type'), ''),
+                        NULLIF(BTRIM(a.extra->>'chatgpt_plan_type'), ''),
+                        NULLIF(BTRIM(a.extra->>'subscription_tier'), '')
+                    )
+                WHEN LOWER(a.platform) = 'gemini' THEN
+                    COALESCE(
+                        NULLIF(BTRIM(a.credentials->>'tier_id'), ''),
+                        NULLIF(BTRIM(a.extra->>'tier_id'), '')
+                    )
+                WHEN LOWER(a.platform) = 'antigravity' THEN
+                    COALESCE(
+                        NULLIF(BTRIM(a.credentials->>'plan_type'), ''),
+                        NULLIF(BTRIM(a.extra->>'plan_type'), '')
+                    )
+                WHEN LOWER(a.platform) = 'grok' AND LOWER(a.type) IN ('oauth', 'setup-token') THEN
+                    COALESCE(
+                        NULLIF(BTRIM(a.credentials->>'plan_type'), ''),
+                        NULLIF(BTRIM(a.credentials->>'subscription_tier'), ''),
+                        NULLIF(BTRIM(a.extra->>'subscription_tier'), '')
+                    )
+                WHEN LOWER(a.platform) IN ('kimi', 'zhipu', 'deepseek', 'minimax', 'opencode', 'opencode_go') THEN
+                    COALESCE(
+                        NULLIF(BTRIM(a.credentials->>'account_mode'), ''),
+                        NULLIF(BTRIM(a.extra->>'account_mode'), '')
+                    )
+                ELSE
+                    COALESCE(
+                        NULLIF(BTRIM(a.extra->>'api_tier'), ''),
+                        NULLIF(BTRIM(a.credentials->>'tier'), ''),
+                        NULLIF(BTRIM(a.credentials->>'plan_type'), '')
+                    )
+            END,
+            ''
+        ))) AS raw_tier
     FROM accounts a
     WHERE a.deleted_at IS NULL
+),
+account_buckets AS (
+    SELECT
+        account_id,
+        platform,
+        account_type,
+        CASE
+            WHEN raw_tier = '' THEN
+                CASE WHEN account_type IN ('oauth', 'setup-token') THEN 'unknown' ELSE 'default' END
+            WHEN platform = 'anthropic' AND account_type IN ('oauth', 'setup-token') THEN
+                CASE
+                    WHEN raw_tier LIKE '%20x%' THEN 'max_20x'
+                    WHEN raw_tier LIKE '%5x%' THEN 'max_5x'
+                    WHEN raw_tier LIKE '%enterprise%' THEN 'enterprise'
+                    WHEN raw_tier LIKE '%team%' THEN 'team'
+                    WHEN raw_tier LIKE '%pro%' THEN 'pro'
+                    ELSE raw_tier
+                END
+            WHEN platform = 'gemini' THEN
+                CASE raw_tier
+                    WHEN 'google_one_free' THEN 'free'
+                    WHEN 'free' THEN 'free'
+                    WHEN 'google_ai_pro' THEN 'ai_pro'
+                    WHEN 'ai_pro' THEN 'ai_pro'
+                    WHEN 'google_ai_ultra' THEN 'ai_ultra'
+                    WHEN 'ai_ultra' THEN 'ai_ultra'
+                    ELSE raw_tier
+                END
+            WHEN platform = 'grok' AND account_type IN ('oauth', 'setup-token') THEN
+                CASE
+                    WHEN raw_tier LIKE '%heavy%' THEN 'supergrok_heavy'
+                    WHEN raw_tier LIKE '%super%' THEN 'supergrok'
+                    WHEN raw_tier = 'free' THEN 'free'
+                    ELSE raw_tier
+                END
+            ELSE raw_tier
+        END AS plan_tier
+    FROM account_raw_tiers
 ),
 raw_events AS (
     SELECT
@@ -1083,7 +1241,8 @@ events_with_conc AS (
 ttft_baseline AS (
     SELECT
         platform, account_type, plan_tier, model_key, tok_bucket,
-        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY first_token_ms) AS base_ttft_p50
+        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY first_token_ms) AS base_ttft_p50,
+        PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY first_token_ms) AS base_ttft_p90
     FROM events_with_conc
     WHERE c_obs = 1 AND first_token_ms > 0 AND is_429 = 0 AND is_403 = 0 AND is_529 = 0 AND is_5xx = 0
     GROUP BY 1, 2, 3, 4, 5
@@ -1119,8 +1278,8 @@ SELECT
     COUNT(*) FILTER (WHERE e.first_token_ms > 0 AND b.base_ttft_p50 > 0)::INT,
     PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY e.first_token_ms / NULLIF(b.base_ttft_p50, 0))
         FILTER (WHERE e.first_token_ms > 0 AND b.base_ttft_p50 > 0),
-    PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY e.first_token_ms / NULLIF(b.base_ttft_p50, 0))
-        FILTER (WHERE e.first_token_ms > 0 AND b.base_ttft_p50 > 0),
+    PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY e.first_token_ms / NULLIF(b.base_ttft_p90, 0))
+        FILTER (WHERE e.first_token_ms > 0 AND b.base_ttft_p90 > 0),
     AVG(e.duration_ms) FILTER (WHERE e.duration_ms > 0),
     COALESCE(MAX(fp.fingerprint_total), 0)::INT,
     COALESCE(MAX(fp.fingerprint_substituted), 0)::INT,

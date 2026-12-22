@@ -19,8 +19,14 @@
       </span>
       <span class="type-pill" :title="account.type">{{ typeLabel }}</span>
       <span class="plan-pill" :class="planTone">{{ plan }}</span>
-      <span v-if="privacyMode" class="privacy-pill" :title="'隐私模式: ' + privacyMode">
-        🔒 {{ privacyMode }}
+      <span
+        v-if="privacyBadge"
+        class="privacy-pill"
+        :class="'is-' + privacyBadge.tone"
+        :title="privacyBadge.title"
+        data-testid="card-privacy-pill"
+      >
+        {{ privacyBadge.icon }} {{ privacyBadge.label }}
       </span>
     </div>
 
@@ -28,10 +34,9 @@
       <div class="status-display">
         <AccountStatusIndicator :account="account" @show-temp-unsched="emit('show-temp-unsched', account)" />
       </div>
-      <div class="priority-widget" title="调度权值（数值越低越先调度）">
+      <div v-if="showPoolControls" class="priority-widget" title="调度权值（数值越低越先调度）">
         <span class="priority-value">P{{ account.priority }}</span>
         <button
-          v-if="showPoolControls"
           type="button"
           class="priority-edit-btn"
           title="修改调度权值"
@@ -95,7 +100,8 @@
           title="切换账号代理"
           @change="handleProxySelectChange"
         >
-          <option value="">直连 (无代理)</option>
+          <option v-if="showPoolControls" value="">直连 (无代理)</option>
+          <option v-else-if="currentProxyId === null" value="" disabled>未绑定代理</option>
           <option
             v-for="p in proxyOptions"
             :key="p.id"
@@ -111,12 +117,33 @@
           </svg>
         </span>
       </div>
+      <div v-if="activeProxyMeta && (activeProxyMeta.is_edge_landing || activeProxyMeta.is_rental || activeProxyMeta.exit_verified === false)" class="proxy-meta-badges">
+        <span v-if="activeProxyMeta.is_edge_landing" class="proxy-tag is-edge" data-testid="proxy-edge-badge" title="Berth Edge 落地节点代理">
+          Edge 落地
+        </span>
+        <span v-if="activeProxyMeta.is_rental" class="proxy-tag is-rental" data-testid="proxy-rental-badge" title="租赁代理">
+          租赁
+        </span>
+        <span v-if="activeProxyMeta.exit_verified === false" class="proxy-tag is-unverified" data-testid="proxy-unverified-badge" title="该代理尚未完成出口 IP 与时区校验">
+          出口未校验
+        </span>
+      </div>
       <span v-if="account.proxy?.expires_at" class="proxy-expires">
         到期: {{ formatDateTime(account.proxy.expires_at) }}
       </span>
-      <span v-if="account.proxy_fallback_origin_id" class="proxy-fallback-pill" :title="account.proxy_fallback_origin_name ? ('回退代理: ' + account.proxy_fallback_origin_name) : '当前处于回退代理状态'">
-        回退代理中
-      </span>
+      <div v-if="account.proxy_fallback_origin_id" class="proxy-fallback-group">
+        <span class="proxy-fallback-pill" :title="account.proxy_fallback_origin_name ? ('回退前原代理: ' + account.proxy_fallback_origin_name) : '当前处于回退代理状态'">
+          回退代理中
+        </span>
+        <button
+          type="button"
+          class="proxy-revert-btn"
+          data-testid="card-revert-fallback-btn"
+          @click="emit('revert-fallback', account)"
+        >
+          恢复原代理
+        </button>
+      </div>
     </div>
 
     <!-- 所属分组 -->
@@ -153,13 +180,23 @@
           <span class="title-text">今日统计</span>
           <span v-if="todayStatsLoading" class="loading-tag">刷新中…</span>
         </div>
-        <span
-          v-if="todayStats?.user_cost !== undefined && todayStats.user_cost > 0"
-          class="user-cost-tag"
-          title="今日用户侧实际扣费"
-        >
-          用户: {{ formatCostNumber(todayStats.user_cost) }}
-        </span>
+        <div class="stats-panel-badges">
+          <span
+            v-if="todayStats?.upstream_errors != null && todayStats.upstream_errors > 0"
+            class="upstream-errors-tag"
+            data-testid="card-upstream-errors"
+            title="今日上游错误次数"
+          >
+            上游错: {{ formatCompactCount(todayStats.upstream_errors) }}
+          </span>
+          <span
+            v-if="todayStats?.user_cost !== undefined && todayStats.user_cost > 0"
+            class="user-cost-tag"
+            title="今日用户侧实际扣费"
+          >
+            用户: {{ formatCostNumber(todayStats.user_cost) }}
+          </span>
+        </div>
       </div>
       <span v-if="todayStatsError" role="status" class="text-xs text-amber-700 dark:text-amber-400">
         {{ todayStats ? '刷新失败，显示上次数据' : '加载失败，今日统计暂不可用' }}
@@ -195,7 +232,7 @@
     <!-- 卡片底部：倍率、时间戳、操作按钮 -->
     <div class="card-footer">
       <div class="account-times">
-        <span>
+        <span v-if="showPoolControls" data-testid="card-rate-multiplier">
           <small>倍率</small>
           <strong class="multiplier-val inline-flex items-center gap-1 font-semibold text-gray-700 dark:text-gray-200">
             <span>{{ formatMultiplier(account.rate_multiplier ?? 1) }}×</span>
@@ -381,6 +418,7 @@ import AccountFingerprintBadge from '@/components/account/AccountFingerprintBadg
 import { adminAPI } from '@/api'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
+import { extractApiErrorMessage } from '@/utils/apiError'
 import { platformLabel } from '@/utils/platformColors'
 import { formatDateTime } from '@/utils/format'
 import { formatMultiplier } from '@/utils/formatters'
@@ -436,6 +474,8 @@ const emit = defineEmits<{
   fingerprint: [account: Account]
   'toggle-schedulable': [account: Account]
   'account-updated': [account: Account]
+  'proxy-updated': [account: Account]
+  'revert-fallback': [account: Account]
   'usage-loaded': [usage: AccountUsageInfo]
   'show-temp-unsched': [account: Account]
 }>()
@@ -485,6 +525,55 @@ const privacyMode = computed(() => {
   return (extra?.privacy_mode || (props.account as any).parent_privacy_mode || '') as string
 })
 
+const privacyBadge = computed(() => {
+  const mode = privacyMode.value.trim()
+  if (!mode) return null
+  switch (mode) {
+    case 'training_off':
+      return {
+        label: '隐私已开',
+        title: '已关闭模型训练 (training_off)',
+        tone: 'ok',
+        icon: '🔒'
+      }
+    case 'privacy_set':
+      return {
+        label: '隐私已开',
+        title: 'Antigravity 隐私已开启 (privacy_set)',
+        tone: 'ok',
+        icon: '🔒'
+      }
+    case 'training_set_cf_blocked':
+      return {
+        label: '隐私受阻 (CF)',
+        title: '隐私设置被 Cloudflare 拦截 (training_set_cf_blocked)',
+        tone: 'warn',
+        icon: '⚠'
+      }
+    case 'training_set_failed':
+      return {
+        label: '隐私失败',
+        title: '关闭模型训练失败 (training_set_failed)',
+        tone: 'error',
+        icon: '✕'
+      }
+    case 'privacy_set_failed':
+      return {
+        label: '隐私失败',
+        title: 'Antigravity 隐私设置失败 (privacy_set_failed)',
+        tone: 'error',
+        icon: '✕'
+      }
+    default:
+      return {
+        label: mode,
+        title: `隐私模式: ${mode}`,
+        tone: 'neutral',
+        icon: '🔒'
+      }
+  }
+})
+
 const displayGroups = computed(() => {
   if (props.groups && props.groups.length > 0) return props.groups
   if (props.account.groups && props.account.groups.length > 0) return props.account.groups
@@ -514,9 +603,9 @@ const handleSaveNotes = async () => {
     emit('account-updated', updated)
     showFeedback('success', '备注保存成功')
     closeNotesModal()
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Failed to save notes:', error)
-    showFeedback('error', error?.response?.data?.message || '保存备注失败')
+    showFeedback('error', extractApiErrorMessage(error, '保存备注失败'))
   } finally {
     savingNotes.value = false
   }
@@ -545,9 +634,9 @@ const handleSavePriority = async () => {
     emit('account-updated', updated)
     showFeedback('success', '调度权值修改成功')
     closePriorityModal()
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Failed to update priority:', error)
-    showFeedback('error', error?.response?.data?.message || '修改调度权值失败')
+    showFeedback('error', extractApiErrorMessage(error, '修改调度权值失败'))
   } finally {
     savingPriority.value = false
   }
@@ -562,15 +651,36 @@ interface MinimalProxyOption {
   account_count?: number
 }
 
+const resolveProxyCountryCode = (
+  proxy?: (Partial<AccountProxy> & { exit_country_code?: string }) | null
+): string | undefined => {
+  const raw = proxy?.country_code || proxy?.exit_country_code
+  return typeof raw === 'string' && raw.trim() ? raw.trim().toUpperCase() : undefined
+}
+
 const currentProxyId = computed<number | null>(() => {
   return props.account.proxy_id ?? props.account.proxy?.id ?? null
+})
+
+const activeProxyMeta = computed(() => {
+  const activeId = currentProxyId.value
+  const fromList = activeId ? (props.proxies || []).find(p => p.id === activeId) : undefined
+  const embedded = props.account.proxy
+  if (!fromList && !embedded) return null
+  return {
+    ...(embedded || {}),
+    ...(fromList || {}),
+    is_rental: fromList?.is_rental ?? embedded?.is_rental,
+    is_edge_landing: fromList?.is_edge_landing ?? embedded?.is_edge_landing,
+    exit_verified: fromList?.exit_verified ?? embedded?.exit_verified
+  }
 })
 
 const proxyOptions = computed<MinimalProxyOption[]>(() => {
   const list: MinimalProxyOption[] = (props.proxies || []).map(p => ({
     id: p.id,
     name: p.name,
-    country_code: p.country_code,
+    country_code: resolveProxyCountryCode(p as Partial<AccountProxy> & { exit_country_code?: string }),
     concurrency: p.concurrency ?? 0,
     account_count: p.account_count ?? 0
   }))
@@ -579,7 +689,7 @@ const proxyOptions = computed<MinimalProxyOption[]>(() => {
     list.unshift({
       id: activeId,
       name: props.account.proxy?.name || `代理 #${activeId}`,
-      country_code: props.account.proxy?.country_code,
+      country_code: resolveProxyCountryCode(props.account.proxy as (Partial<AccountProxy> & { exit_country_code?: string }) | undefined),
       concurrency: props.account.proxy?.concurrency ?? 0,
       account_count: props.account.proxy?.account_count ?? 1
     })
@@ -593,6 +703,10 @@ const handleProxySelectChange = async (event: Event) => {
   const target = event.target as HTMLSelectElement
   const val = target.value
   const newProxyId = val === '' ? null : Number(val)
+  if (!props.showPoolControls && newProxyId === null) {
+    target.value = currentProxyId.value !== null ? String(currentProxyId.value) : ''
+    return
+  }
   if (newProxyId === currentProxyId.value) return
 
   updatingProxy.value = true
@@ -601,10 +715,11 @@ const handleProxySelectChange = async (event: Event) => {
       proxy_id: newProxyId ?? 0
     })
     emit('account-updated', updated)
+    emit('proxy-updated', updated)
     showFeedback('success', newProxyId ? '代理已切换' : '已切换为直连 (无代理)')
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Failed to update proxy:', error)
-    showFeedback('error', error?.response?.data?.message || '切换代理失败')
+    showFeedback('error', extractApiErrorMessage(error, '切换代理失败'))
     target.value = currentProxyId.value !== null ? String(currentProxyId.value) : ''
   } finally {
     updatingProxy.value = false
@@ -758,20 +873,51 @@ const onMore = (event: MouseEvent) => {
 .privacy-pill {
   display: inline-flex;
   align-items: center;
+  gap: 3px;
   padding: 2px 7px;
-  border: 1px solid #fed7aa;
+  border: 1px solid #cbd5e1;
   border-radius: 6px;
-  background: #fff7ed;
-  color: #c2410c;
+  background: #f8fafc;
+  color: #475569;
   font-size: 11px;
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
 }
+.privacy-pill.is-ok {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #15803d;
+}
+.privacy-pill.is-warn {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+.privacy-pill.is-error {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
 :global(.dark) .privacy-pill {
-  border-color: #7c2d12;
-  background: #2d140a;
-  color: #fb923c;
+  border-color: #475569;
+  background: #1e293b;
+  color: #cbd5e1;
+}
+:global(.dark) .privacy-pill.is-ok {
+  border-color: #166534;
+  background: #052e16;
+  color: #86efac;
+}
+:global(.dark) .privacy-pill.is-warn {
+  border-color: #92400e;
+  background: #451a03;
+  color: #fcd34d;
+}
+:global(.dark) .privacy-pill.is-error {
+  border-color: #991b1b;
+  background: #450a0a;
+  color: #fca5a5;
 }
 
 .plan-pill {
@@ -1001,6 +1147,51 @@ const onMore = (event: MouseEvent) => {
   color: #64748b;
   font-size: 11px;
 }
+.proxy-meta-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.proxy-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.proxy-tag.is-edge {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+.proxy-tag.is-rental {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+.proxy-tag.is-unverified {
+  background: #fef3c7;
+  color: #b45309;
+}
+:global(.dark) .proxy-tag.is-edge {
+  background: #0c4a6e;
+  color: #7dd3fc;
+}
+:global(.dark) .proxy-tag.is-rental {
+  background: #4c1d95;
+  color: #c4b5fd;
+}
+:global(.dark) .proxy-tag.is-unverified {
+  background: #451a03;
+  color: #fcd34d;
+}
+.proxy-fallback-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .proxy-fallback-pill {
   display: inline-flex;
   padding: 1px 6px;
@@ -1009,6 +1200,46 @@ const onMore = (event: MouseEvent) => {
   color: #92400e;
   font-size: 11px;
   font-weight: 600;
+}
+.proxy-revert-btn {
+  padding: 1px 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.proxy-revert-btn:hover {
+  border-color: #0d9488;
+  color: #0f766e;
+}
+:global(.dark) .proxy-revert-btn {
+  border-color: #475569;
+  background: #1e293b;
+  color: #e2e8f0;
+}
+.stats-panel-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.upstream-errors-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 11px;
+  font-weight: 600;
+}
+:global(.dark) .upstream-errors-tag {
+  background: #450a0a;
+  border-color: #991b1b;
+  color: #fca5a5;
 }
 
 .today-stats-panel {

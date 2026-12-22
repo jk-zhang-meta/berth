@@ -186,10 +186,15 @@ func (h *ProxyHandler) List(c *gin.Context) {
 			if status != "" && !strings.EqualFold(p.Status, status) {
 				continue
 			}
-			if searchLower != "" &&
-				!strings.Contains(strings.ToLower(p.Name), searchLower) &&
-				!strings.Contains(strings.ToLower(p.Host), searchLower) {
-				continue
+			if searchLower != "" {
+				_, isRental := scoped.rentalByProxyID[p.ID]
+				_, isGrant := scoped.grantByProxyID[p.ID]
+				hostRedacted := !adminCaller && (isRental || isGrant || service.IsReservedEdgeInternalHost(p.Host))
+				nameMatch := strings.Contains(strings.ToLower(p.Name), searchLower)
+				hostMatch := !hostRedacted && strings.Contains(strings.ToLower(p.Host), searchLower)
+				if !nameMatch && !hostMatch {
+					continue
+				}
 			}
 			filtered = append(filtered, p)
 		}
@@ -227,11 +232,18 @@ func (h *ProxyHandler) List(c *gin.Context) {
 			}
 			filtered = filtered[start:end]
 		}
+		filteredIDs := make([]int64, 0, len(filtered))
+		for i := range filtered {
+			filteredIDs = append(filteredIDs, filtered[i].ID)
+		}
+		countsByProxy, countErr := h.stewards.CountAccountsByProxyIDs(c.Request.Context(), filteredIDs)
 		proxies = make([]service.ProxyWithAccountCount, 0, len(filtered))
 		for i := range filtered {
 			p := filtered[i]
 			var acctCount int64
-			if accounts, aErr := h.adminService.GetProxyAccounts(c.Request.Context(), p.ID); aErr == nil {
+			if countErr == nil {
+				acctCount = countsByProxy[p.ID]
+			} else if accounts, aErr := h.adminService.GetProxyAccounts(c.Request.Context(), p.ID); aErr == nil {
 				acctCount = int64(len(accounts))
 			}
 			item := service.ProxyWithAccountCount{
@@ -305,6 +317,12 @@ func (h *ProxyHandler) List(c *gin.Context) {
 		out[i].CurrentRPM = rpm[out[i].ID]
 	}
 	if h.stewards != nil {
+		sourceMeta := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), ids)
+		for i := range out {
+			if meta, ok := sourceMeta[out[i].ID]; ok {
+				applyProxySourceMetaToDTO(&out[i].Proxy, meta)
+			}
+		}
 		labels := h.stewards.LabelsForProxies(c.Request.Context(), ids)
 		for i := range out {
 			if lab, ok := labels[out[i].ID]; ok {
@@ -351,13 +369,19 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 			return
 		}
 		if withCount {
-			out := make([]dto.AdminProxyWithAccountCount, 0, len(fetched))
 			fetchIDs := make([]int64, 0, len(fetched))
 			for i := range fetched {
+				fetchIDs = append(fetchIDs, fetched[i].ID)
+			}
+			countsByProxy, countErr := h.stewards.CountAccountsByProxyIDs(c.Request.Context(), fetchIDs)
+			sourceMeta := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), fetchIDs)
+			out := make([]dto.AdminProxyWithAccountCount, 0, len(fetched))
+			for i := range fetched {
 				p := fetched[i]
-				fetchIDs = append(fetchIDs, p.ID)
 				var acctCount int64
-				if accounts, aErr := h.adminService.GetProxyAccounts(c.Request.Context(), p.ID); aErr == nil {
+				if countErr == nil {
+					acctCount = countsByProxy[p.ID]
+				} else if accounts, aErr := h.adminService.GetProxyAccounts(c.Request.Context(), p.ID); aErr == nil {
 					acctCount = int64(len(accounts))
 				}
 				pw := service.ProxyWithAccountCount{
@@ -379,6 +403,9 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 				}
 				item := *dto.ProxyWithAccountCountFromServiceAdmin(&pw)
 				item.Password = ""
+				if meta, ok := sourceMeta[p.ID]; ok {
+					applyProxySourceMetaToDTO(&item.Proxy, meta)
+				}
 				if rentalInfo, isRental := scoped.rentalByProxyID[p.ID]; isRental {
 					item.Host = ""
 					item.Port = 0
@@ -416,10 +443,16 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 		out := make([]dto.AdminProxy, 0, len(fetched))
 		fetchIDs := make([]int64, 0, len(fetched))
 		for i := range fetched {
+			fetchIDs = append(fetchIDs, fetched[i].ID)
+		}
+		sourceMeta := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), fetchIDs)
+		for i := range fetched {
 			p := fetched[i]
-			fetchIDs = append(fetchIDs, p.ID)
 			item := *dto.ProxyFromServiceAdmin(&p)
 			item.Password = ""
+			if meta, ok := sourceMeta[p.ID]; ok {
+				applyProxySourceMetaToDTO(&item.Proxy, meta)
+			}
 			if rentalInfo, isRental := scoped.rentalByProxyID[p.ID]; isRental {
 				item.Host = ""
 				item.Port = 0
@@ -471,6 +504,14 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 			out[i].Concurrency = cc[out[i].ID]
 			out[i].CurrentRPM = rpm[out[i].ID]
 		}
+		if h.stewards != nil {
+			sourceMeta := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), ids)
+			for i := range out {
+				if meta, ok := sourceMeta[out[i].ID]; ok {
+					applyProxySourceMetaToDTO(&out[i].Proxy, meta)
+				}
+			}
+		}
 		response.Success(c, out)
 		return
 	}
@@ -492,7 +533,31 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 		out[i].Concurrency = cc[out[i].ID]
 		out[i].CurrentRPM = rpm[out[i].ID]
 	}
+	if h.stewards != nil {
+		sourceMeta := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), ids)
+		for i := range out {
+			if meta, ok := sourceMeta[out[i].ID]; ok {
+				applyProxySourceMetaToDTO(&out[i].Proxy, meta)
+			}
+		}
+	}
 	response.Success(c, out)
+}
+
+func applyProxySourceMetaToDTO(dst *dto.Proxy, meta service.ProxySourceMeta) {
+	if dst == nil {
+		return
+	}
+	if meta.SourceType == service.ProxySourceTypeMarketplaceRental || meta.RentalOrderID > 0 {
+		dst.IsRental = true
+		if dst.RentalOrderID == nil && meta.RentalOrderID > 0 {
+			oid := meta.RentalOrderID
+			dst.RentalOrderID = &oid
+		}
+	}
+	if meta.SourceType == service.ProxySourceTypeEdgeLandingGrant {
+		dst.IsEdgeLanding = true
+	}
 }
 
 // GetByID handles getting a proxy by ID
@@ -518,6 +583,11 @@ func (h *ProxyHandler) GetByID(c *gin.Context) {
 
 	resp := dto.ProxyFromServiceAdmin(proxy)
 	if resp != nil {
+		if h.stewards != nil {
+			if meta, ok := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), []int64{proxyID})[proxyID]; ok {
+				applyProxySourceMetaToDTO(&resp.Proxy, meta)
+			}
+		}
 		if service.IsReservedEdgeInternalHost(proxy.Host) {
 			resp.IsEdgeLanding = true
 		}
@@ -658,8 +728,15 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 	}
 
 	resp := dto.ProxyFromServiceAdmin(proxy)
-	if resp != nil && !adminCaller {
-		resp.Password = ""
+	if resp != nil {
+		if h.stewards != nil {
+			if meta, ok := h.stewards.ProxySourceMetaForIDs(c.Request.Context(), []int64{proxyID})[proxyID]; ok {
+				applyProxySourceMetaToDTO(&resp.Proxy, meta)
+			}
+		}
+		if !adminCaller {
+			resp.Password = ""
+		}
 	}
 	response.Success(c, resp)
 }

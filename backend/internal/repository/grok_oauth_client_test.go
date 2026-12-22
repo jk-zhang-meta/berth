@@ -5,12 +5,17 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/xai"
+	"github.com/jk-zhang-meta/berth/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,3 +139,116 @@ func TestNewGrokOAuthClient_UnvalidatedTokenURLFallsBackToDefault(t *testing.T) 
 	client := NewGrokOAuthClient().(*grokOAuthClient)
 	require.Equal(t, xai.DefaultTokenURL, client.tokenURL)
 }
+
+func TestGrokOAuthClientSingleUseTransportNoRedirectsAndEdgeRouting(t *testing.T) {
+	// Single-use HTTP clients must create distinct transports with DisableKeepAlives=true.
+	c1, cleanup1, err := createGrokOAuthHTTPClient("", 10*time.Second)
+	require.NoError(t, err)
+	defer cleanup1()
+	c2, cleanup2, err := createGrokOAuthHTTPClient("", 10*time.Second)
+	require.NoError(t, err)
+	defer cleanup2()
+
+	tr1, ok := c1.Transport.(*http.Transport)
+	require.True(t, ok)
+	tr2, ok := c2.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.True(t, tr1.DisableKeepAlives)
+	require.True(t, tr2.DisableKeepAlives)
+	require.NotSame(t, tr1, tr2)
+
+	// Edge landing proxy URL must use the Edge landing RoundTripper rather than direct *http.Transport.
+	edgeClient, edgeCleanup, err := createGrokOAuthHTTPClient("https://node-1.edge.internal:443", 10*time.Second)
+	require.NoError(t, err)
+	defer edgeCleanup()
+	_, isDirectTransport := edgeClient.Transport.(*http.Transport)
+	require.False(t, isDirectTransport, "edge.internal proxy must route via Edge landing RoundTripper")
+
+	// Redirects must NOT be followed (preventing token/verifier leakage).
+	var trapHits atomic.Int32
+	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trap.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trap.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
+	t.Setenv(xai.EnvTokenURL, redirector.URL)
+
+	client := NewGrokOAuthClient()
+	_, err = client.RefreshToken(context.Background(), "rt-secret", "", "client-id")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "status 302")
+	require.Equal(t, int32(0), trapHits.Load(), "OAuth refresh must never follow HTTP redirects")
+
+	_, err = client.ExchangeCode(context.Background(), "code", "verifier", "http://127.0.0.1:56121/callback", "", "client-id")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "status 302")
+	require.Equal(t, int32(0), trapHits.Load(), "OAuth exchange must never follow HTTP redirects")
+}
+
+func TestGrokOAuthClientPreSendErrorsAndBoundedBody(t *testing.T) {
+	// Invalid proxy URL must wrap service.ErrRefreshPreSend.
+	client := NewGrokOAuthClient()
+	_, err := client.RefreshToken(context.Background(), "rt", "://bad-proxy", "client-id")
+	require.Error(t, err)
+	require.True(t, errors.Is(err, service.ErrRefreshPreSend), "expected ErrRefreshPreSend, got %v", err)
+
+	// Strict edge data plane with empty proxy must wrap ErrRefreshPreSend + ErrCentralDirectEgressBlocked.
+	t.Setenv(service.EnvEdgeDataPlaneStrict, "true")
+	_, err = client.RefreshToken(context.Background(), "rt", "", "client-id")
+	require.Error(t, err)
+	require.True(t, errors.Is(err, service.ErrRefreshPreSend))
+	require.True(t, errors.Is(err, service.ErrCentralDirectEgressBlocked))
+	t.Setenv(service.EnvEdgeDataPlaneStrict, "")
+
+	// Oversized response (> 2 MiB) must be rejected cleanly by bounded reader.
+	oversized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		chunk := strings.Repeat("a", 64*1024)
+		for i := 0; i < 40; i++ { // 2.5 MiB
+			_, _ = w.Write([]byte(chunk))
+		}
+	}))
+	defer oversized.Close()
+	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
+	t.Setenv(xai.EnvTokenURL, oversized.URL)
+
+	oversizedClient := NewGrokOAuthClient()
+	_, err = oversizedClient.RefreshToken(context.Background(), "rt", "", "client-id")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds")
+}
+
+func TestNewGrokCaptchaTransport_HonorsEnvironmentProxyAndDisablesKeepAlives(t *testing.T) {
+	tr := newGrokCaptchaTransport()
+	require.NotNil(t, tr)
+	require.True(t, tr.DisableKeepAlives)
+	require.NotNil(t, tr.Proxy)
+	require.Equal(t, reflect.ValueOf(http.ProxyFromEnvironment).Pointer(), reflect.ValueOf(tr.Proxy).Pointer())
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		require.NotSame(t, base, tr)
+	}
+
+	// Fallback path when http.DefaultTransport is replaced by a non-*http.Transport RoundTripper.
+	origDefault := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("unused")
+	})
+	t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+	fallbackTr := newGrokCaptchaTransport()
+	require.NotNil(t, fallbackTr)
+	require.True(t, fallbackTr.DisableKeepAlives)
+	require.NotNil(t, fallbackTr.Proxy)
+	require.Equal(t, reflect.ValueOf(http.ProxyFromEnvironment).Pointer(), reflect.ValueOf(fallbackTr.Proxy).Pointer())
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

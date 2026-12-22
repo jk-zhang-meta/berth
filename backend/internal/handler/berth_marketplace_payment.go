@@ -7,13 +7,14 @@ import (
 )
 
 type marketplaceCheckoutPaymentBody struct {
-	IdempotencyKey    string `json:"idempotency_key" binding:"required"`
-	PaymentType       string `json:"payment_type" binding:"required"`
-	ReturnURL         string `json:"return_url"`
-	OpenID            string `json:"openid"`
-	WechatResumeToken string `json:"wechat_resume_token"`
-	PaymentSource     string `json:"payment_source"`
-	IsMobile          *bool  `json:"is_mobile,omitempty"`
+	IdempotencyKey     string `json:"idempotency_key" binding:"required"`
+	ExpectedPriceCents *int64 `json:"expected_price_cents,omitempty"`
+	PaymentType        string `json:"payment_type" binding:"required"`
+	ReturnURL          string `json:"return_url"`
+	OpenID             string `json:"openid"`
+	WechatResumeToken  string `json:"wechat_resume_token"`
+	PaymentSource      string `json:"payment_source"`
+	IsMobile           *bool  `json:"is_mobile,omitempty"`
 }
 
 // DeclineListing allows a targeted buyer to decline an active private offer.
@@ -81,18 +82,19 @@ func (h *MarketplaceHandler) CheckoutPayment(c *gin.Context) {
 		mobile = *body.IsMobile
 	}
 	res, err := h.payment.CreateCheckoutPaymentIntent(c.Request.Context(), u, listingID, service.MarketplaceCheckoutPaymentRequest{
-		IdempotencyKey:    body.IdempotencyKey,
-		PaymentType:       body.PaymentType,
-		ReturnURL:         body.ReturnURL,
-		OpenID:            body.OpenID,
-		WechatResumeToken: body.WechatResumeToken,
-		ClientIP:          c.ClientIP(),
-		IsMobile:          mobile,
-		IsWeChatBrowser:   isWeChatBrowser(c),
-		SrcHost:           c.Request.Host,
-		SrcURL:            c.Request.Referer(),
-		PaymentSource:     body.PaymentSource,
-		Locale:            c.GetHeader("Accept-Language"),
+		IdempotencyKey:     body.IdempotencyKey,
+		ExpectedPriceCents: body.ExpectedPriceCents,
+		PaymentType:        body.PaymentType,
+		ReturnURL:          body.ReturnURL,
+		OpenID:             body.OpenID,
+		WechatResumeToken:  body.WechatResumeToken,
+		ClientIP:           c.ClientIP(),
+		IsMobile:           mobile,
+		IsWeChatBrowser:    isWeChatBrowser(c),
+		SrcHost:            c.Request.Host,
+		SrcURL:             c.Request.Referer(),
+		PaymentSource:      body.PaymentSource,
+		Locale:             c.GetHeader("Accept-Language"),
 	})
 	if err != nil {
 		marketError(c, err)

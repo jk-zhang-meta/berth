@@ -108,8 +108,10 @@ describe('MarketplaceCheckoutDialog', () => {
     await flushPromises()
     expect(marketAPI.checkoutPayment).toHaveBeenCalledWith(10, expect.objectContaining({
       idempotency_key: 'idem-1',
+      expected_price_cents: 1250,
       payment_type: 'alipay',
     }))
+    expect(window.sessionStorage.getItem('berth_marketplace_pending_intent_id')).toBe('55')
 
     await vi.advanceTimersByTimeAsync(2500)
     await flushPromises()
@@ -119,6 +121,7 @@ describe('MarketplaceCheckoutDialog', () => {
     await vi.advanceTimersByTimeAsync(2500)
     await flushPromises()
     expect(wrapper.emitted('completed')?.[0]?.[0]).toMatchObject({ id: 301 })
+    expect(window.sessionStorage.getItem('berth_marketplace_pending_intent_id')).toBeNull()
     wrapper.unmount()
   })
 

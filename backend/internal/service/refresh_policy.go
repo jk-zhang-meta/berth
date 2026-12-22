@@ -48,7 +48,7 @@ func OpenAIProviderRefreshPolicy() ProviderRefreshPolicy {
 func GeminiProviderRefreshPolicy() ProviderRefreshPolicy {
 	return ProviderRefreshPolicy{
 		OnRefreshError: ProviderRefreshErrorReturn,
-		OnLockHeld:     ProviderLockHeldUseExistingToken,
+		OnLockHeld:     ProviderLockHeldWaitForCache,
 		FailureTTL:     0,
 	}
 }
@@ -56,7 +56,7 @@ func GeminiProviderRefreshPolicy() ProviderRefreshPolicy {
 func AntigravityProviderRefreshPolicy() ProviderRefreshPolicy {
 	return ProviderRefreshPolicy{
 		OnRefreshError: ProviderRefreshErrorReturn,
-		OnLockHeld:     ProviderLockHeldUseExistingToken,
+		OnLockHeld:     ProviderLockHeldWaitForCache,
 		FailureTTL:     0,
 	}
 }

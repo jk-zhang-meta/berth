@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -37,18 +39,19 @@ type MarketplacePaymentHook interface {
 }
 
 type MarketplaceCheckoutPaymentRequest struct {
-	IdempotencyKey    string
-	PaymentType       string
-	ReturnURL         string
-	OpenID            string
-	WechatResumeToken string
-	ClientIP          string
-	IsMobile          bool
-	IsWeChatBrowser   bool
-	SrcHost           string
-	SrcURL            string
-	PaymentSource     string
-	Locale            string
+	IdempotencyKey     string
+	ExpectedPriceCents *int64
+	PaymentType        string
+	ReturnURL          string
+	OpenID             string
+	WechatResumeToken  string
+	ClientIP           string
+	IsMobile           bool
+	IsWeChatBrowser    bool
+	SrcHost            string
+	SrcURL             string
+	PaymentSource      string
+	Locale             string
 }
 
 type MarketplaceCheckoutPaymentResponse struct {
@@ -81,11 +84,45 @@ type MarketplacePaymentIntentView struct {
 	CompletedAt        *time.Time        `json:"completed_at,omitempty"`
 }
 
+type marketplaceIntentLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type MarketplacePaymentService struct {
 	db            *sql.DB
 	market        *MarketplaceService
 	payment       *PaymentService
 	paymentConfig *PaymentConfigService
+
+	intentLocksMu sync.Mutex
+	intentLocks   map[string]*marketplaceIntentLockEntry
+}
+
+func (s *MarketplacePaymentService) lockPaymentIntentKey(buyerID int64, key string) func() {
+	lockKey := fmt.Sprintf("%d:%s", buyerID, key)
+	s.intentLocksMu.Lock()
+	if s.intentLocks == nil {
+		s.intentLocks = make(map[string]*marketplaceIntentLockEntry)
+	}
+	entry := s.intentLocks[lockKey]
+	if entry == nil {
+		entry = &marketplaceIntentLockEntry{}
+		s.intentLocks[lockKey] = entry
+	}
+	entry.refs++
+	s.intentLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.intentLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.intentLocks[lockKey] == entry {
+			delete(s.intentLocks, lockKey)
+		}
+		s.intentLocksMu.Unlock()
+	}
 }
 
 func NewMarketplacePaymentService(
@@ -224,9 +261,12 @@ func (s *MarketplacePaymentService) CreateCheckoutPaymentIntent(
 	}
 	req.PaymentType = paymentType
 
+	unlockIntent := s.lockPaymentIntentKey(buyerID, key)
+	defer unlockIntent()
+
 	// 1. Check for an existing intent under (buyer_id, checkout_idempotency_key).
 	var replaceExistingIntentID int64
-	if existingResp, supersedeID, err := s.handleExistingPaymentIntent(ctx, buyerID, listingID, key, paymentType); err != nil {
+	if existingResp, supersedeID, err := s.handleExistingPaymentIntent(ctx, buyerID, listingID, key, paymentType, req.ExpectedPriceCents); err != nil {
 		return nil, err
 	} else if existingResp != nil {
 		return existingResp, nil
@@ -240,10 +280,13 @@ func (s *MarketplacePaymentService) CreateCheckoutPaymentIntent(
 	if err != nil {
 		return nil, err
 	}
+	if req.ExpectedPriceCents != nil && priceCents != *req.ExpectedPriceCents {
+		return nil, ErrMarketplacePriceChanged
+	}
 
 	// If buyer's balance is already sufficient, complete checkout directly.
 	if shortfallCents <= 0 {
-		order, err := s.market.Checkout(ctx, buyerID, listingID, key)
+		order, err := s.market.CheckoutWithExpectedPrice(ctx, buyerID, listingID, key, req.ExpectedPriceCents)
 		if err != nil {
 			return nil, err
 		}
@@ -324,18 +367,20 @@ func (s *MarketplacePaymentService) handleExistingPaymentIntent(
 	ctx context.Context,
 	buyerID, listingID int64,
 	key, paymentType string,
+	expectedPriceCents *int64,
 ) (resp *MarketplaceCheckoutPaymentResponse, supersedeIntentID int64, err error) {
 	var (
 		intentID           int64
 		paymentOrderID     int64
 		existingListingID  int64
+		listingPriceCents  int64
 		shortfallCents     int64
 		status             string
 		marketplaceOrderID sql.NullInt64
 	)
-	err = s.db.QueryRowContext(ctx, `SELECT id,payment_order_id,listing_id,shortfall_cents,status,marketplace_order_id
+	err = s.db.QueryRowContext(ctx, `SELECT id,payment_order_id,listing_id,listing_price_cents,shortfall_cents,status,marketplace_order_id
  FROM berth_marketplace_payment_intents WHERE buyer_id=$1 AND checkout_idempotency_key=$2`, buyerID, key).Scan(
-		&intentID, &paymentOrderID, &existingListingID, &shortfallCents, &status, &marketplaceOrderID,
+		&intentID, &paymentOrderID, &existingListingID, &listingPriceCents, &shortfallCents, &status, &marketplaceOrderID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
@@ -377,33 +422,21 @@ func (s *MarketplacePaymentService) handleExistingPaymentIntent(
 		if poErr != nil {
 			return nil, 0, poErr
 		}
-		// If payment already succeeded, run Phase 2 idempotently now.
-		if po.Status == OrderStatusPaid || po.Status == OrderStatusRecharging || po.Status == OrderStatusCompleted {
-			if po.Status == OrderStatusPaid {
-				_ = s.payment.ExecuteBalanceFulfillment(ctx, po.ID)
-			}
-			if cErr := s.CompletePaymentIntent(ctx, po.ID); cErr != nil {
-				return nil, 0, cErr
-			}
-			view, vErr := s.GetPaymentIntent(ctx, buyerID, false, intentID)
-			if vErr != nil {
-				return nil, 0, vErr
-			}
-			if view.Status == MarketplacePaymentIntentStatusCompleted && view.MarketplaceOrder != nil {
-				return &MarketplaceCheckoutPaymentResponse{
-					Mode:     MarketplaceCheckoutPaymentModeBalanceCompleted,
-					IntentID: &intentID,
-					Order:    view.MarketplaceOrder,
-				}, 0, nil
-			}
-			return nil, 0, ErrMarketplaceConflict
+		// Never supersede a payment order that has already been paid or entered
+		// FAILED/RECHARGING/COMPLETED/refunded recovery.
+		if isPaidOrRecoveringPaymentOrder(po) {
+			return s.recoverExistingPaidPaymentIntent(ctx, buyerID, intentID, po)
 		}
-		// Reuse active unexpired pending order for the same payment method.
+		// Reuse active unexpired pending order for the same payment method,
+		// unless caller supplied an expected price that no longer matches the pending intent.
 		existingMethod := NormalizeVisibleMethod(po.PaymentType)
 		if existingMethod == "" {
 			existingMethod = po.PaymentType
 		}
 		if po.Status == OrderStatusPending && po.ExpiresAt.After(time.Now()) && existingMethod == paymentType {
+			if expectedPriceCents != nil && listingPriceCents != *expectedPriceCents {
+				return nil, 0, ErrMarketplacePriceChanged
+			}
 			return &MarketplaceCheckoutPaymentResponse{
 				Mode:           MarketplaceCheckoutPaymentModePaymentRequired,
 				IntentID:       &intentID,
@@ -419,6 +452,9 @@ func (s *MarketplacePaymentService) handleExistingPaymentIntent(
 				return nil, 0, cancelErr
 			}
 			if outcome == checkPaidResultAlreadyPaid {
+				if latest, lErr := s.payment.GetOrder(ctx, po.ID, buyerID); lErr == nil && latest != nil {
+					return s.recoverExistingPaidPaymentIntent(ctx, buyerID, intentID, latest)
+				}
 				if cErr := s.CompletePaymentIntent(ctx, po.ID); cErr != nil {
 					return nil, 0, cErr
 				}
@@ -439,11 +475,69 @@ func (s *MarketplacePaymentService) handleExistingPaymentIntent(
 		return nil, intentID, nil
 
 	case MarketplacePaymentIntentStatusCancelled, MarketplacePaymentIntentStatusExpired:
+		if s.payment != nil && paymentOrderID > 0 {
+			po, poErr := s.payment.GetOrder(ctx, paymentOrderID, buyerID)
+			if poErr != nil {
+				return nil, 0, poErr
+			}
+			if isPaidOrRecoveringPaymentOrder(po) {
+				return s.recoverExistingPaidPaymentIntent(ctx, buyerID, intentID, po)
+			}
+		}
 		return nil, intentID, nil
 
 	default:
 		return nil, 0, ErrMarketplaceConflict
 	}
+}
+
+func isPaidOrRecoveringPaymentOrder(po *dbent.PaymentOrder) bool {
+	if po == nil {
+		return false
+	}
+	return po.PaidAt != nil ||
+		po.Status == OrderStatusPaid ||
+		po.Status == OrderStatusRecharging ||
+		po.Status == OrderStatusCompleted ||
+		po.Status == OrderStatusFailed
+}
+
+func (s *MarketplacePaymentService) recoverExistingPaidPaymentIntent(
+	ctx context.Context,
+	buyerID, intentID int64,
+	po *dbent.PaymentOrder,
+) (*MarketplaceCheckoutPaymentResponse, int64, error) {
+	if po == nil {
+		return nil, 0, ErrMarketplaceConflict
+	}
+	if psIsRefundStatus(po.Status) {
+		return nil, 0, ErrMarketplaceConflict
+	}
+	if po.Status == OrderStatusPaid || po.Status == OrderStatusRecharging || (po.Status == OrderStatusFailed && po.PaidAt != nil) {
+		if fErr := s.payment.ExecuteBalanceFulfillment(ctx, po.ID); fErr != nil {
+			return nil, 0, fErr
+		}
+	} else if po.Status == OrderStatusFailed {
+		// Never supersede a FAILED payment order into a duplicate order.
+		return nil, 0, ErrMarketplaceConflict
+	}
+	if po.Status == OrderStatusCompleted || po.Status == OrderStatusPaid || po.Status == OrderStatusRecharging || (po.Status == OrderStatusFailed && po.PaidAt != nil) {
+		if cErr := s.CompletePaymentIntent(ctx, po.ID); cErr != nil {
+			return nil, 0, cErr
+		}
+	}
+	view, vErr := s.GetPaymentIntent(ctx, buyerID, false, intentID)
+	if vErr != nil {
+		return nil, 0, vErr
+	}
+	if view.Status == MarketplacePaymentIntentStatusCompleted && view.MarketplaceOrder != nil {
+		return &MarketplaceCheckoutPaymentResponse{
+			Mode:     MarketplaceCheckoutPaymentModeBalanceCompleted,
+			IntentID: &intentID,
+			Order:    view.MarketplaceOrder,
+		}, 0, nil
+	}
+	return nil, 0, ErrMarketplaceConflict
 }
 
 func rebuildCreateOrderResponseFromOrder(po *dbent.PaymentOrder) *CreateOrderResponse {
@@ -599,15 +693,16 @@ func (s *MarketplacePaymentService) CompletePaymentIntent(ctx context.Context, p
 		return nil
 	}
 	var (
-		intentID       int64
-		buyerID        int64
-		listingID      int64
-		idempotencyKey string
-		status         string
+		intentID          int64
+		buyerID           int64
+		listingID         int64
+		idempotencyKey    string
+		listingPriceCents int64
+		status            string
 	)
-	err := s.db.QueryRowContext(ctx, `SELECT id,buyer_id,listing_id,checkout_idempotency_key,status
+	err := s.db.QueryRowContext(ctx, `SELECT id,buyer_id,listing_id,checkout_idempotency_key,listing_price_cents,status
  FROM berth_marketplace_payment_intents WHERE payment_order_id=$1`, paymentOrderID).Scan(
-		&intentID, &buyerID, &listingID, &idempotencyKey, &status,
+		&intentID, &buyerID, &listingID, &idempotencyKey, &listingPriceCents, &status,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -626,7 +721,11 @@ func (s *MarketplacePaymentService) CompletePaymentIntent(ctx context.Context, p
 		return nil
 	}
 
-	order, checkoutErr := s.market.Checkout(ctx, buyerID, listingID, idempotencyKey)
+	var expectedPrice *int64
+	if listingPriceCents > 0 {
+		expectedPrice = &listingPriceCents
+	}
+	order, checkoutErr := s.market.CheckoutWithExpectedPrice(ctx, buyerID, listingID, idempotencyKey, expectedPrice)
 	if checkoutErr == nil {
 		_, err = s.db.ExecContext(ctx, `UPDATE berth_marketplace_payment_intents
  SET status='completed',marketplace_order_id=$2,failure_code=NULL,failure_message=NULL,
@@ -653,22 +752,35 @@ func (s *MarketplacePaymentService) CompletePaymentIntent(ctx context.Context, p
 	return checkoutErr
 }
 
+func isExactSentinelError(err, target error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if cur == target {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyTerminalMarketplaceCheckoutError(err error) (code, msg string, terminal bool) {
 	switch {
-	case errors.Is(err, ErrMarketplaceCapacity):
+	case isExactSentinelError(err, ErrMarketplacePriceChanged):
+		return "MARKETPLACE_PRICE_CHANGED", "listing price changed before checkout completed; your payment was safely credited to your account balance", true
+	case isExactSentinelError(err, ErrMarketplaceCapacity):
 		return "MARKETPLACE_CAPACITY", "all simultaneous rental slots are occupied; your payment was safely credited to your account balance", true
-	case errors.Is(err, ErrMarketplaceUnavailable):
+	case isExactSentinelError(err, ErrMarketplaceUnavailable):
 		return "MARKETPLACE_UNAVAILABLE", "listing or resource is no longer available; your payment was safely credited to your account balance", true
+	case isExactSentinelError(err, ErrMarketplaceIdempotency):
+		return "MARKETPLACE_IDEMPOTENCY", "checkout key conflicts with another listing; your payment was safely credited to your account balance", true
 	case errors.Is(err, ErrMarketplaceForbidden):
 		return "MARKETPLACE_FORBIDDEN", "not permitted to check out this listing; your payment was safely credited to your account balance", true
 	case errors.Is(err, ErrMarketplaceNotFound):
 		return "MARKETPLACE_NOT_FOUND", "listing not found; your payment was safely credited to your account balance", true
-	case errors.Is(err, ErrMarketplaceIdempotency):
-		return "MARKETPLACE_IDEMPOTENCY", "checkout key conflicts with another listing; your payment was safely credited to your account balance", true
 	case errors.Is(err, ErrMarketplaceInvalid):
 		return "MARKETPLACE_INVALID", "invalid marketplace checkout request; your payment was safely credited to your account balance", true
 	case errors.Is(err, ErrMarketplaceBalance):
 		return "MARKETPLACE_BALANCE", "available balance still insufficient after top-up (e.g. concurrent spend or price change); your payment was safely credited to your account balance", true
+	case errors.Is(err, ErrMarketplaceConflict):
+		return "MARKETPLACE_PRICE_CHANGED", "listing price or availability changed before checkout completed; your payment was safely credited to your account balance", true
 	default:
 		return "", "", false
 	}
@@ -676,9 +788,10 @@ func classifyTerminalMarketplaceCheckoutError(err error) (code, msg string, term
 
 // ReconcilePaidMarketplaceIntents is the background crash-recovery worker wired
 // into the 15-second marketplace ticker. It scans intents still in
-// pending/expired/cancelled whose linked payment_orders are already PAID or
-// COMPLETED and drives Phase 2 to completion so a mid-fulfillment crash never
-// strands a paid buyer.
+// pending/expired/cancelled whose linked payment_orders are already PAID,
+// FAILED (with paid_at set, e.g. after a transient Phase 2 failure), stale
+// RECHARGING (>=5m lease expiry), or COMPLETED and drives Phase 2 to completion
+// so a mid-fulfillment crash never strands a paid buyer.
 func (s *MarketplacePaymentService) ReconcilePaidMarketplaceIntents(ctx context.Context) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, nil
@@ -687,7 +800,11 @@ func (s *MarketplacePaymentService) ReconcilePaidMarketplaceIntents(ctx context.
  FROM berth_marketplace_payment_intents i
  JOIN payment_orders po ON po.id=i.payment_order_id
  WHERE i.status IN ('pending','expired','cancelled')
-   AND po.status IN ('PAID','COMPLETED')
+   AND (
+     po.status IN ('PAID','COMPLETED')
+     OR (po.status='FAILED' AND po.paid_at IS NOT NULL)
+     OR (po.status='RECHARGING' AND po.updated_at<=clock_timestamp()-INTERVAL '5 minutes')
+   )
  ORDER BY i.id ASC
  LIMIT 100`)
 	if err != nil {
@@ -716,7 +833,7 @@ func (s *MarketplacePaymentService) ReconcilePaidMarketplaceIntents(ctx context.
 	var firstErr error
 	for _, item := range items {
 		var stepErr error
-		if item.poStatus == OrderStatusPaid && s.payment != nil {
+		if (item.poStatus == OrderStatusPaid || item.poStatus == OrderStatusFailed || item.poStatus == OrderStatusRecharging) && s.payment != nil {
 			stepErr = s.payment.ExecuteBalanceFulfillment(ctx, item.paymentOrderID)
 		} else {
 			stepErr = s.CompletePaymentIntent(ctx, item.paymentOrderID)
@@ -778,11 +895,11 @@ func (s *MarketplacePaymentService) GetPaymentIntent(ctx context.Context, caller
 		return nil, ErrMarketplaceForbidden
 	}
 	var (
-		v               MarketplacePaymentIntentView
-		marketOrderID   sql.NullInt64
-		failureCode     sql.NullString
-		failureMessage  sql.NullString
-		completedAt     sql.NullTime
+		v              MarketplacePaymentIntentView
+		marketOrderID  sql.NullInt64
+		failureCode    sql.NullString
+		failureMessage sql.NullString
+		completedAt    sql.NullTime
 	)
 	err := s.db.QueryRowContext(ctx, `SELECT
  i.id,i.payment_order_id,COALESCE(po.out_trade_no,''),COALESCE(po.status,''),COALESCE(po.payment_type,''),COALESCE(po.pay_amount,0),
@@ -838,9 +955,13 @@ func (s *MarketplacePaymentService) VerifyPaymentIntent(ctx context.Context, cal
 			return nil, vErr
 		}
 		if po != nil {
-			if po.Status == OrderStatusPaid {
+			if po.Status == OrderStatusPaid || po.Status == OrderStatusRecharging || (po.Status == OrderStatusFailed && po.PaidAt != nil) {
 				if fErr := s.payment.ExecuteBalanceFulfillment(ctx, po.ID); fErr != nil {
-					return nil, fErr
+					// If another worker currently holds a fresh RECHARGING lease (<5m),
+					// let the caller keep polling the intent instead of failing with 409.
+					if !(po.Status == OrderStatusRecharging && infraerrors.Code(fErr) == http.StatusConflict) {
+						return nil, fErr
+					}
 				}
 			} else if po.Status == OrderStatusCompleted {
 				if cErr := s.CompletePaymentIntent(ctx, po.ID); cErr != nil {

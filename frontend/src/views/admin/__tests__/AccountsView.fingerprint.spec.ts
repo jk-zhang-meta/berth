@@ -114,7 +114,7 @@ function mountAccountsView() {
         DataTable: DataTableStub,
         AccountFingerprintModal: AccountFingerprintModalStub,
         AccountTableFilters: true,
-        AccountTableActions: true,
+        AccountTableActions: { template: '<div><slot name="before" /><slot name="after" /></div>' },
         AccountBulkActionsBar: true,
         HelpTooltip: true,
         Pagination: true,
@@ -250,6 +250,72 @@ describe('AccountsView per-account model fingerprint integration', () => {
 
     expect(listWithEtag).toHaveBeenCalled()
     expect(wrapper.find('[data-row-id="31"]').attributes('data-verdict')).toBe('suspected_substitution')
+    wrapper.unmount()
+  })
+
+  it('preserves latest_fingerprint across inline account-updated patches and refreshes row when latency rolls over to null', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+
+    const initialWithFP: AccountListItem = {
+      ...baseAccount,
+      first_token_ms: 420,
+      duration_ms: 1500,
+      last_used_at: '2026-12-18T23:59:00Z',
+      latest_fingerprint: {
+        id: 905,
+        status: 'completed',
+        requested_model: 'claude-opus-4-6',
+        predicted_display_name: 'claude-opus-4.6',
+        verdict: 'matched',
+        confidence: 0.98,
+        model_in_bank: true,
+        used_outputs: 3,
+        total_outputs: 3,
+        duration_ms: 3000,
+        created_at: '2026-12-18T08:00:00Z',
+        updated_at: '2026-12-18T08:00:03Z'
+      }
+    }
+    listAccounts.mockResolvedValue({ items: [initialWithFP], total: 1, page: 1, page_size: 20, pages: 1 })
+    listWithEtag.mockResolvedValue({
+      notModified: false,
+      etag: '"e3"',
+      data: {
+        items: [
+          {
+            ...initialWithFP,
+            updated_at: initialWithFP.updated_at,
+            first_token_ms: null,
+            duration_ms: null,
+            last_used_at: null
+          }
+        ],
+        total: 1,
+        page: 1,
+        page_size: 20,
+        pages: 1
+      }
+    })
+
+    const wrapper = mountAccountsView()
+    await flushPromises()
+    expect(wrapper.find('[data-row-id="31"]').attributes('data-verdict')).toBe('matched')
+
+    // Switch to card view and emit an inline update missing latest_fingerprint -> must preserve matched badge.
+    await wrapper.findAll('button').find((b) => b.text() === '卡片')!.trigger('click')
+    await flushPromises()
+    const card = wrapper.findComponent({ name: 'AccountPoolCard' })
+    card.vm.$emit('account-updated', { ...baseAccount, notes: 'edited inline', latest_fingerprint: undefined })
+    await flushPromises()
+    expect((wrapper.findComponent({ name: 'AccountPoolCard' }).props('account') as AccountListItem).latest_fingerprint?.verdict).toBe('matched')
+
+    // Advance past silent window (15s) + refresh interval (5s) -> rollover to null first_token_ms replaces row.
+    await vi.advanceTimersByTimeAsync(22000)
+    await flushPromises()
+    const refreshedAcc = wrapper.findComponent({ name: 'AccountPoolCard' }).props('account') as AccountListItem
+    expect(refreshedAcc.first_token_ms).toBeNull()
+    expect(refreshedAcc.duration_ms).toBeNull()
     wrapper.unmount()
   })
 })

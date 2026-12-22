@@ -646,7 +646,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 			sessionID := service.ExtractClientSessionID(c)
 			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
-			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+			usageTask := func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:             result,
 					QuotaPlatform:      quotaPlatform,
@@ -674,7 +674,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 					).Error("gateway.record_usage_failed", zap.Error(err))
 				}
-			})
+			}
+			if apiKey != nil && apiKey.MarketplaceUsage != nil {
+				h.submitMandatoryUsageRecordTask(c.Request.Context(), usageTask)
+			} else {
+				h.submitUsageRecordTask(c.Request.Context(), usageTask)
+			}
 			return
 		}
 	}
@@ -1234,7 +1239,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				sessionID := service.ExtractClientSessionID(c)
 				channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
-				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				usageTask := func(ctx context.Context) {
 					if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 						Result:             result,
 						QuotaPlatform:      quotaPlatform,
@@ -1262,7 +1267,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							zap.Int64("account_id", account.ID),
 						).Error("gateway.record_usage_failed", zap.Error(err))
 					}
-				})
+				}
+				if currentAPIKey != nil && currentAPIKey.MarketplaceUsage != nil {
+					h.submitMandatoryUsageRecordTask(c.Request.Context(), usageTask)
+				} else {
+					h.submitUsageRecordTask(c.Request.Context(), usageTask)
+				}
 			}
 
 			if err != nil {
@@ -2900,6 +2910,10 @@ func (h *GatewayHandler) maybeLogCompatibilityFallbackMetrics(reqLog *zap.Logger
 
 func (h *GatewayHandler) submitUsageRecordTask(parent context.Context, task service.UsageRecordTask) {
 	if task == nil {
+		return
+	}
+	if service.IsMarketplaceUsageRequest(parent) || service.MarketplaceQuotaReservationFromContext(parent) != nil {
+		h.submitMandatoryUsageRecordTask(parent, task)
 		return
 	}
 	task, abandon := wrapUsageRecordTaskContext(parent, task)

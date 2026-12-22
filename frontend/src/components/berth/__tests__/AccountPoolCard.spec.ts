@@ -93,8 +93,12 @@ describe('AccountPoolCard', () => {
     await wrapper.setProps({ account: makeAccount({ duration_ms: null }) })
     expect(wrapper.get('.response-duration strong').text()).toBe('--')
   })
-  it.each([true, false])('persists cleared notes and proxy for pool controls=%s', async (showPoolControls) => {
+  it.each([true, false])('persists cleared notes and updates proxy per pool controls=%s', async (showPoolControls) => {
     let stored = makeAccount({ notes: 'old note', proxy_id: 10 })
+    const proxies = [
+      { id: 10, name: '节点A', country_code: 'JP', protocol: 'http', host: '1.1.1.1', port: 8080, status: 'active' } as any,
+      { id: 12, name: '节点B', country_code: 'US', protocol: 'http', host: '2.2.2.2', port: 8080, status: 'active' } as any
+    ]
     // Go pointer update semantics: null means omitted; zero clears the proxy.
     vi.mocked(adminAPI.accounts.update).mockImplementationOnce(async (_id, updates) => {
       if (updates.proxy_id != null) stored = { ...stored, proxy_id: updates.proxy_id || null, proxy: null }
@@ -104,14 +108,24 @@ describe('AccountPoolCard', () => {
       return stored
     })
     const wrapper = mount(AccountPoolCard, {
-      props: { account: stored, showPoolControls },
+      props: { account: stored, proxies, showPoolControls },
       global: { stubs: { AccountUsageCell: UsageStub, AccountStatusIndicator: StatusStub } }
     })
-    await wrapper.get('select.proxy-select').setValue('')
-    await flushPromises()
-    expect(stored.proxy_id).toBeNull()
-    await wrapper.setProps({ account: stored })
-    expect((wrapper.get('select.proxy-select').element as HTMLSelectElement).value).toBe('')
+    const directOption = wrapper.find('select.proxy-select option[value=""]')
+    if (showPoolControls) {
+      expect(directOption.exists()).toBe(true)
+      await wrapper.get('select.proxy-select').setValue('')
+      await flushPromises()
+      expect(stored.proxy_id).toBeNull()
+      await wrapper.setProps({ account: stored })
+      expect((wrapper.get('select.proxy-select').element as HTMLSelectElement).value).toBe('')
+    } else {
+      expect(directOption.exists()).toBe(false)
+      await wrapper.get('select.proxy-select').setValue('12')
+      await flushPromises()
+      expect(stored.proxy_id).toBe(12)
+      expect(wrapper.emitted('proxy-updated')).toBeTruthy()
+    }
     await wrapper.get('.notes-btn').trigger('click')
     const textarea = new DOMWrapper(document.body.querySelector('.notes-textarea') as HTMLTextAreaElement)
     expect(textarea.element.readOnly).toBe(false)
@@ -274,11 +288,15 @@ describe('AccountPoolCard', () => {
     expect(document.body.querySelector('.priority-modal-content')?.textContent).toContain('修改调度权值')
   })
 
-  it('hides priority editing but permits owned proxy editing without pool controls', () => {
-    const account = makeAccount({ priority: 3 })
+  it('hides priority, rate multiplier, and direct-proxy option without pool controls while permitting owned proxy editing', () => {
+    const account = makeAccount({ priority: 3, proxy_id: 10 })
+    const proxies = [
+      { id: 10, name: '自有代理', country_code: 'SG', protocol: 'http', host: '1.1.1.1', port: 8080, status: 'active' } as any
+    ]
     const wrapper = mount(AccountPoolCard, {
       props: {
         account,
+        proxies,
         showPoolControls: false
       },
       global: {
@@ -289,10 +307,59 @@ describe('AccountPoolCard', () => {
       }
     })
 
-    expect(wrapper.get('.priority-value').text()).toBe('P3')
-    expect(wrapper.find('.priority-edit-btn').exists()).toBe(false)
+    expect(wrapper.find('.priority-widget').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="card-rate-multiplier"]').exists()).toBe(false)
+    expect(wrapper.find('select.proxy-select option[value=""]').exists()).toBe(false)
     const select = wrapper.get('select.proxy-select')
     expect((select.element as HTMLSelectElement).disabled).toBe(false)
+  })
+
+  it('renders readable severity privacy badges, proxy indicators, revert fallback button, and upstream_errors badge', async () => {
+    const account = makeAccount({
+      extra: { email: 'plus@example.com', privacy_mode: 'training_set_failed' },
+      proxy_id: 25,
+      proxy_fallback_origin_id: 12,
+      proxy_fallback_origin_name: '原东京节点',
+      proxy: {
+        id: 25,
+        name: 'Edge备选',
+        exit_country_code: 'jp',
+        is_edge_landing: true,
+        is_rental: true,
+        exit_verified: false,
+        status: 'active',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z'
+      } as any
+    })
+    const wrapper = mount(AccountPoolCard, {
+      props: {
+        account,
+        todayStats: { requests: 10, tokens: 1000, cost: 0.5, upstream_errors: 4 },
+        showPoolControls: true
+      },
+      global: {
+        stubs: {
+          AccountUsageCell: UsageStub,
+          AccountStatusIndicator: StatusStub
+        }
+      }
+    })
+
+    const privacyPill = wrapper.get('[data-testid="card-privacy-pill"]')
+    expect(privacyPill.classes()).toContain('is-error')
+    expect(privacyPill.text()).toContain('隐私失败')
+    expect(privacyPill.text()).not.toContain('training_set_failed')
+
+    expect(wrapper.get('select.proxy-select').text()).toContain('(JP)')
+    expect(wrapper.get('[data-testid="proxy-edge-badge"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="proxy-rental-badge"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="proxy-unverified-badge"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="card-upstream-errors"]').text()).toContain('4')
+
+    await wrapper.get('[data-testid="card-revert-fallback-btn"]').trigger('click')
+    expect(wrapper.emitted('revert-fallback')?.[0]?.[0]).toEqual(account)
+    wrapper.unmount()
   })
 
   it('renders today stats panel with user_cost and live indicator', () => {

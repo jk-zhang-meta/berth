@@ -18,6 +18,8 @@ pub struct ProbeTarget {
     #[serde(default)]
     pub node_name: String,
     pub addr: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +97,7 @@ impl PeerProber {
                 node_id: t.node_id,
                 node_name: t.node_name,
                 addr,
+                roles: t.roles,
             });
         }
 

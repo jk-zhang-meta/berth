@@ -29,8 +29,8 @@ func TestGrokTokenRefreshWindowWithJitter_StableAndBounded(t *testing.T) {
 
 func TestGrokTokenRefresher_NeedsRefresh_UsesSkewFloor(t *testing.T) {
 	refresher := NewGrokTokenRefresher(nil)
-	// Expires in 50 minutes — within 1h skew, should need refresh.
-	expires := time.Now().Add(50 * time.Minute).UTC().Format(time.RFC3339)
+	// Expires in 10 minutes — within 15m skew (even after max 2m jitter -> >=13m), should need refresh.
+	expires := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 	account := &Account{
 		ID:       7,
 		Platform: PlatformGrok,
@@ -41,8 +41,12 @@ func TestGrokTokenRefresher_NeedsRefresh_UsesSkewFloor(t *testing.T) {
 			"expires_at":    expires,
 		},
 	}
-	// Pass a tiny window; NeedsRefresh raises it to grokTokenRefreshSkew then jitter.
+	// Pass a tiny window; NeedsRefresh raises it to grokTokenRefreshSkew (15m) then jitter.
 	require.True(t, refresher.NeedsRefresh(account, time.Minute))
+
+	// Expires in 45 minutes (fresh 1h Grok token) — must NOT refresh even if global window is 2h!
+	account.Credentials["expires_at"] = time.Now().Add(45 * time.Minute).UTC().Format(time.RFC3339)
+	require.False(t, refresher.NeedsRefresh(account, 2*time.Hour))
 
 	// Far future — no refresh.
 	account.Credentials["expires_at"] = time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)

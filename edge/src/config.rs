@@ -49,6 +49,8 @@ pub struct Config {
     #[serde(default)]
     pub reverse_tunnel_dial_addr: String,
     #[serde(default)]
+    pub reverse_tunnel_hub_node_ids: Vec<i64>,
+    #[serde(default)]
     pub wal_dir: String,
     #[serde(default, deserialize_with = "deserialize_go_duration_opt")]
     pub heartbeat_interval: Option<Duration>,

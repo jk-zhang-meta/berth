@@ -203,6 +203,8 @@
               @fingerprint="handleFingerprint"
               @toggle-schedulable="handleToggleSchedulable"
               @account-updated="handleAccountUpdated"
+              @proxy-updated="handleProxyUpdated"
+              @revert-fallback="onRevertFallback"
               @usage-loaded="handleAccountUsageLoaded(row.id, $event)"
               @show-temp-unsched="handleShowTempUnsched"
             />
@@ -534,6 +536,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
+import { apiClient } from '@/api/client'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
@@ -598,6 +601,22 @@ const isPersonalScope = computed(() => !isAdminView.value)
 const personalOwnerUserId = computed(() =>
   isPersonalScope.value && authStore.user?.id ? String(authStore.user.id) : undefined
 )
+
+const PERSONAL_SCOPE_MUTATION_URL_RE = /(?:^|\/)(?:admin\/)?(?:accounts|openai|gemini|antigravity|grok)(?:\/|$|\?)/
+let personalScopeInterceptorId: number | null = null
+if (apiClient?.interceptors?.request?.use) {
+  personalScopeInterceptorId = apiClient.interceptors.request.use((config) => {
+    const method = typeof config.method === 'string' ? config.method.toLowerCase() : ''
+    if (
+      isPersonalScope.value &&
+      (method === 'post' || method === 'put') &&
+      PERSONAL_SCOPE_MUTATION_URL_RE.test(String(config.url || ''))
+    ) {
+      config.params = { ...(config.params || {}), scope: 'personal' }
+    }
+    return config
+  })
+}
 
 const proxies = ref<AccountProxy[]>([])
 const groups = ref<AdminGroup[]>([])
@@ -841,6 +860,8 @@ const autoRefreshIntervalSeconds = ref<(typeof autoRefreshIntervals)[number]>(30
 const autoRefreshCountdown = ref(0)
 const autoRefreshETag = ref<string | null>(null)
 const autoRefreshFetching = ref(false)
+let listViewGeneration = 0
+let autoRefreshAbortController: AbortController | null = null
 const AUTO_REFRESH_SILENT_WINDOW_MS = 15000
 const autoRefreshSilentUntil = ref(0)
 const hasPendingListSync = ref(false)
@@ -1267,7 +1288,30 @@ useSwipeSelect(accountTableRef, {
   batchUpdate
 }, swipeVirtualContext)
 
+const buildAutoRefreshContextKey = () => {
+  const rawParams = toRaw(params) as Record<string, unknown>
+  return JSON.stringify({
+    isAdminView: isAdminView.value,
+    page: pagination.page,
+    pageSize: pagination.page_size,
+    platform: rawParams.platform ?? '',
+    type: rawParams.type ?? '',
+    status: rawParams.status ?? '',
+    privacy_mode: rawParams.privacy_mode ?? '',
+    group: rawParams.group ?? '',
+    owner_user_id: rawParams.owner_user_id ?? '',
+    search: rawParams.search ?? '',
+    sort_by: rawParams.sort_by ?? sortState.sort_by,
+    sort_order: rawParams.sort_order ?? sortState.sort_order
+  })
+}
+
 const resetAutoRefreshCache = () => {
+  listViewGeneration += 1
+  if (autoRefreshAbortController) {
+    autoRefreshAbortController.abort()
+    autoRefreshAbortController = null
+  }
   autoRefreshETag.value = null
   upstreamBillingRateETag.value = null
 }
@@ -1533,6 +1577,9 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
+    (current.first_token_ms ?? null) !== (next.first_token_ms ?? null) ||
+    (current.duration_ms ?? null) !== (next.duration_ms ?? null) ||
+    (current.last_used_at ?? null) !== (next.last_used_at ?? null) ||
     buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next) ||
     buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next) ||
     current.latest_fingerprint?.id !== next.latest_fingerprint?.id ||
@@ -1584,6 +1631,10 @@ const mergeAccountsIncrementally = (nextRows: Account[]) => {
 const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
   syncAccountListDerivedParams()
+  const requestGeneration = listViewGeneration
+  const requestContextKey = buildAutoRefreshContextKey()
+  const controller = new AbortController()
+  autoRefreshAbortController = controller
   autoRefreshFetching.value = true
   try {
     const result = await adminAPI.accounts.listWithEtag(
@@ -1601,8 +1652,16 @@ const refreshAccountsIncrementally = async () => {
         sort_order?: AccountSortOrder
 
       },
-      { etag: autoRefreshETag.value }
+      { etag: autoRefreshETag.value, signal: controller.signal }
     )
+
+    if (
+      controller.signal.aborted ||
+      requestGeneration !== listViewGeneration ||
+      requestContextKey !== buildAutoRefreshContextKey()
+    ) {
+      return
+    }
 
     if (result.etag) {
       autoRefreshETag.value = result.etag
@@ -1615,10 +1674,22 @@ const refreshAccountsIncrementally = async () => {
     }
     upstreamBillingNow.value = Date.now()
 
+    if (
+      requestGeneration !== listViewGeneration ||
+      requestContextKey !== buildAutoRefreshContextKey()
+    ) {
+      return
+    }
     await refreshTodayStatsBatch()
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.name === 'AbortError' || error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') {
+      return
+    }
     console.error('Auto refresh failed:', error)
   } finally {
+    if (autoRefreshAbortController === controller) {
+      autoRefreshAbortController = null
+    }
     autoRefreshFetching.value = false
   }
 }
@@ -2341,7 +2412,8 @@ const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Accou
   first_token_ms: updatedAccount.first_token_ms ?? oldAccount.first_token_ms,
   duration_ms: updatedAccount.duration_ms ?? oldAccount.duration_ms,
   owner_user_id: updatedAccount.owner_user_id ?? oldAccount.owner_user_id,
-  owner_label: updatedAccount.owner_label ?? oldAccount.owner_label
+  owner_label: updatedAccount.owner_label ?? oldAccount.owner_label,
+  latest_fingerprint: updatedAccount.latest_fingerprint ?? oldAccount.latest_fingerprint
 })
 
 const syncPaginationAfterLocalRemoval = () => {
@@ -2411,6 +2483,9 @@ const handleProbeUpstreamBilling = async (account: Account) => {
 const handleAccountUpdated = (updatedAccount: Account) => {
   patchAccountInList(updatedAccount)
   enterAutoRefreshSilentWindow()
+}
+const handleProxyUpdated = () => {
+  void loadProxies()
 }
 const syncUpstreamGroup = async (account: AccountListItem) => {
   if (syncingUpstreamGroup.has(account.id)) return
@@ -2631,7 +2706,8 @@ const onRevertFallback = async (a: Account) => {
   try {
     await adminAPI.accounts.revertProxyFallback(a.id)
     appStore.showSuccess(t('admin.accounts.revertProxySuccess'))
-    reload()
+    void reload()
+    void loadProxies()
   } catch (error: any) {
     console.error('Failed to revert proxy fallback:', error)
     appStore.showError(extractApiErrorMessage(error, t('admin.accounts.revertProxyFailed')))
@@ -2662,7 +2738,8 @@ const confirmDelete = async () => {
     await adminAPI.accounts.delete(deletingAcc.value.id)
     showDeleteDialog.value = false
     deletingAcc.value = null
-    reload()
+    void reload()
+    void loadProxies()
   } catch (error) {
     console.error('Failed to delete account:', error)
     appStore.showError(extractApiErrorMessage(error, t('common.error')))
@@ -2766,6 +2843,7 @@ const loadAdminMetadata = async (): Promise<void> => {
 
 watch([isAdminView, personalOwnerUserId], ([nextIsAdmin], [prevIsAdmin]) => {
   const requestParams = params as any
+  resetAutoRefreshCache()
   if (nextIsAdmin !== prevIsAdmin) {
     clearSelection()
     requestParams.group = ''
@@ -2809,6 +2887,12 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (personalScopeInterceptorId !== null && apiClient?.interceptors?.request?.eject) {
+    apiClient.interceptors.request.eject(personalScopeInterceptorId)
+    personalScopeInterceptorId = null
+  }
+  autoRefreshAbortController?.abort()
+  autoRefreshAbortController = null
   upstreamBillingRateAbortController?.abort()
   if (usageBatchFlushTimer !== null) {
     clearTimeout(usageBatchFlushTimer)

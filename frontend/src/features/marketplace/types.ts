@@ -63,6 +63,7 @@ export interface RentalOrder {
   completion_reason?: CompletionReason | null
   starts_at: string
   ends_at?: string | null
+  terminating_at?: string | null
   group_id?: number
   rental_proxy_id?: number
   seller_earned_cents: number
@@ -72,7 +73,7 @@ export interface RentalOrder {
 }
 
 export interface OwnedResources {
-  accounts: { id: number; name: string; platform: string }[]
+  accounts: { id: number; name: string; platform: string; owner_user_id?: number; owner_label?: string }[]
   proxies: { id: number; name: string }[]
 }
 
@@ -132,6 +133,7 @@ export interface CheckoutShortfallMetadata {
 
 export interface CheckoutPaymentPayload {
   idempotency_key: string
+  expected_price_cents?: number
   payment_type: string
   return_url?: string
   openid?: string

@@ -1404,13 +1404,13 @@ func TestOpenAIProviderRefreshPolicy(t *testing.T) {
 func TestGeminiProviderRefreshPolicy(t *testing.T) {
 	p := GeminiProviderRefreshPolicy()
 	require.Equal(t, ProviderRefreshErrorReturn, p.OnRefreshError)
-	require.Equal(t, ProviderLockHeldUseExistingToken, p.OnLockHeld)
+	require.Equal(t, ProviderLockHeldWaitForCache, p.OnLockHeld)
 	require.Equal(t, time.Duration(0), p.FailureTTL)
 }
 
 func TestAntigravityProviderRefreshPolicy(t *testing.T) {
 	p := AntigravityProviderRefreshPolicy()
 	require.Equal(t, ProviderRefreshErrorReturn, p.OnRefreshError)
-	require.Equal(t, ProviderLockHeldUseExistingToken, p.OnLockHeld)
+	require.Equal(t, ProviderLockHeldWaitForCache, p.OnLockHeld)
 	require.Equal(t, time.Duration(0), p.FailureTTL)
 }

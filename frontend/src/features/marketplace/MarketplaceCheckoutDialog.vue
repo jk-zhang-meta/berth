@@ -157,7 +157,7 @@ import { getPaymentPopupFeatures } from '@/components/payment/providerConfig'
 import { paymentAPI } from '@/api/payment'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import type { CheckoutInfoResponse, CreateOrderResult } from '@/types/payment'
-import { marketplaceAPI } from './api'
+import { MARKETPLACE_PENDING_INTENT_STORAGE_KEY, marketplaceAPI } from './api'
 import type { CheckoutShortfallMetadata, Listing, MarketplacePaymentIntent, RentalOrder } from './types'
 
 const props = defineProps<{
@@ -231,8 +231,26 @@ function stopPolling() {
   pollTicks = 0
 }
 
+function savePendingIntentId(id: number | undefined | null) {
+  if (!id || id <= 0) return
+  try {
+    window.sessionStorage.setItem(MARKETPLACE_PENDING_INTENT_STORAGE_KEY, String(id))
+  } catch {
+    // Ignore storage failures in restricted browser environments.
+  }
+}
+
+function clearPendingIntentId() {
+  try {
+    window.sessionStorage.removeItem(MARKETPLACE_PENDING_INTENT_STORAGE_KEY)
+  } catch {
+    // Ignore storage failures in restricted browser environments.
+  }
+}
+
 function resetToSelect() {
   stopPolling()
+  clearPendingIntentId()
   phase.value = 'select'
   errorMessage.value = ''
   paymentOrder.value = null
@@ -281,13 +299,16 @@ function handleIntentUpdate(intent: MarketplacePaymentIntent) {
   intentState.value = intent
   if (intent.status === 'completed') {
     stopPolling()
+    clearPendingIntentId()
     emit('completed', intent.marketplace_order ?? null)
   } else if (intent.status === 'checkout_failed') {
     stopPolling()
+    clearPendingIntentId()
     phase.value = 'checkout_failed'
     emit('balanceCredited', intent)
   } else if (intent.status === 'cancelled' || intent.status === 'expired') {
     stopPolling()
+    clearPendingIntentId()
     phase.value = 'expired'
   }
 }
@@ -341,14 +362,20 @@ async function startPayment() {
     const isWechat = /micromessenger/i.test(navigator.userAgent || '')
     const result = await marketplaceAPI.checkoutPayment(props.listing.id, {
       idempotency_key: props.idempotencyKey,
+      expected_price_cents: props.listing.price_cents,
       payment_type: selectedMethod.value,
       return_url: `${window.location.origin}/marketplace`,
       is_mobile: isMobileDevice,
     })
 
     if (result.mode === 'balance_completed') {
+      clearPendingIntentId()
       emit('completed', result.order ?? null)
       return
+    }
+
+    if (result.intent_id) {
+      savePendingIntentId(result.intent_id)
     }
 
     if (!result.payment) {

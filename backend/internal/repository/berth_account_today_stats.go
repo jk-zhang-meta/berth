@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jk-zhang-meta/berth/internal/pkg/logger"
 	"github.com/jk-zhang-meta/berth/internal/pkg/usagestats"
 	"github.com/lib/pq"
 )
@@ -54,8 +55,8 @@ func (r *usageLogRepository) mergeEdgeGrantWindowStats(ctx context.Context, acco
 		&edge.StandardCost,
 		&edge.UserCost,
 	); err != nil {
-		if isEdgeGrantTelemetrySchemaUnavailable(err) {
-			return
+		if !isEdgeGrantTelemetrySchemaUnavailable(err) {
+			logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantWindowStats failed: account_id=%d err=%v", accountID, err)
 		}
 		return
 	}
@@ -90,8 +91,8 @@ func (r *usageLogRepository) mergeEdgeGrantWindowStatsBatch(ctx context.Context,
 	`
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(accountIDs), startTime)
 	if err != nil {
-		if isEdgeGrantTelemetrySchemaUnavailable(err) {
-			return
+		if !isEdgeGrantTelemetrySchemaUnavailable(err) {
+			logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantWindowStatsBatch failed: err=%v", err)
 		}
 		return
 	}
@@ -108,6 +109,7 @@ func (r *usageLogRepository) mergeEdgeGrantWindowStatsBatch(ctx context.Context,
 			&edge.StandardCost,
 			&edge.UserCost,
 		); err != nil {
+			logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantWindowStatsBatch scan failed: err=%v", err)
 			return
 		}
 		cur := result[accountID]
@@ -120,5 +122,47 @@ func (r *usageLogRepository) mergeEdgeGrantWindowStatsBatch(ctx context.Context,
 		cur.Cost += edge.Cost
 		cur.StandardCost += edge.StandardCost
 		cur.UserCost += edge.UserCost
+	}
+	if err := rows.Err(); err != nil {
+		logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantWindowStatsBatch rows error: err=%v", err)
+	}
+}
+
+// mergeEdgeGrantUpstreamErrorCountsBatch adds Berth Edge landing receipts whose upstream
+// returned HTTP >= 400 into the per-account upstream error count map so Account Pool cards
+// and tables reflect Edge-plane failures alongside ops_error_logs.
+func (r *usageLogRepository) mergeEdgeGrantUpstreamErrorCountsBatch(ctx context.Context, accountIDs []int64, startTime time.Time, result map[int64]int64) {
+	if r == nil || r.sql == nil || len(accountIDs) == 0 || result == nil {
+		return
+	}
+	query := `
+		SELECT
+			g.account_id,
+			COALESCE(SUM(GREATEST(g.request_count, 1)), 0) AS error_count
+		FROM berth_landing_node_grant_usage g
+		WHERE g.account_id = ANY($1)
+		  AND g.created_at >= $2
+		  AND g.status_code >= 400
+		GROUP BY g.account_id
+	`
+	rows, err := r.sql.QueryContext(ctx, query, pq.Array(accountIDs), startTime)
+	if err != nil {
+		if !isEdgeGrantTelemetrySchemaUnavailable(err) {
+			logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantUpstreamErrorCountsBatch failed: err=%v", err)
+		}
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var accountID, count int64
+		if err := rows.Scan(&accountID, &count); err != nil {
+			logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantUpstreamErrorCountsBatch scan failed: err=%v", err)
+			return
+		}
+		result[accountID] += count
+	}
+	if err := rows.Err(); err != nil {
+		logger.LegacyPrintf("repository.usage_log", "[BerthEdge] mergeEdgeGrantUpstreamErrorCountsBatch rows error: err=%v", err)
 	}
 }

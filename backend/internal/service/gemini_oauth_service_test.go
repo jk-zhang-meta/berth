@@ -4,9 +4,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -888,35 +891,125 @@ func TestGeminiOAuthService_RefreshToken_NonRetryableError(t *testing.T) {
 	}
 }
 
-func TestGeminiOAuthService_RefreshToken_RetryableError(t *testing.T) {
+func TestGeminiOAuthService_RefreshToken_SingleAttemptNoHiddenRetry(t *testing.T) {
 	t.Parallel()
 
 	callCount := 0
 	client := &mockGeminiOAuthClient{
 		refreshTokenFunc: func(ctx context.Context, oauthType, refreshToken, proxyURL string) (*geminicli.TokenResponse, error) {
 			callCount++
-			if callCount <= 2 {
-				return nil, fmt.Errorf("temporary network error")
-			}
-			return &geminicli.TokenResponse{
-				AccessToken: "recovered",
-				ExpiresIn:   3600,
-			}, nil
+			return nil, fmt.Errorf("temporary network error")
 		},
 	}
 
 	svc := NewGeminiOAuthService(nil, client, nil, nil, &config.Config{})
 	defer svc.Stop()
 
-	info, err := svc.RefreshToken(context.Background(), "code_assist", "rt", "")
-	if err != nil {
-		t.Fatalf("RefreshToken 应在重试后成功: %v", err)
+	start := time.Now()
+	_, err := svc.RefreshToken(context.Background(), "code_assist", "rt", "")
+	if err == nil {
+		t.Fatal("RefreshToken 应立即返回瞬态错误交由 WAL/TokenRefreshService 控制重试")
 	}
-	if info.AccessToken != "recovered" {
-		t.Fatalf("AccessToken 不匹配: got=%q", info.AccessToken)
+	if callCount != 1 {
+		t.Fatalf("RefreshToken 不应执行隐藏内部重试循环: got=%d want=1", callCount)
 	}
-	if callCount < 3 {
-		t.Fatalf("应至少调用 3 次（2 次失败 + 1 次成功）: got=%d", callCount)
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("RefreshToken 不应阻塞在 time.Sleep 上: elapsed=%v", time.Since(start))
+	}
+}
+
+func TestGeminiOAuthService_RefreshAccountToken_PreDialErrorsWrapErrRefreshPreSend(t *testing.T) {
+	t.Parallel()
+
+	failingProxyRepo := &mockGeminiProxyRepo{
+		getByIDFunc: func(ctx context.Context, id int64) (*Proxy, error) {
+			return nil, fmt.Errorf("proxy lookup failed")
+		},
+	}
+	svc := NewGeminiOAuthService(failingProxyRepo, &mockGeminiOAuthClient{}, nil, nil, &config.Config{})
+	defer svc.Stop()
+
+	pid := int64(42)
+	_, err := svc.RefreshAccountToken(context.Background(), &Account{
+		Platform: PlatformGemini,
+		Type:     AccountTypeOAuth,
+		ProxyID:  &pid,
+		Credentials: map[string]any{
+			"refresh_token": "rt-1",
+		},
+	})
+	if err == nil || !errors.Is(err, ErrRefreshPreSend) {
+		t.Fatalf("proxy lookup failure must wrap ErrRefreshPreSend, got: %v", err)
+	}
+
+	_, err = svc.RefreshAccountToken(context.Background(), &Account{
+		Platform:    PlatformGemini,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{},
+	})
+	if err == nil || !errors.Is(err, ErrRefreshPreSend) {
+		t.Fatalf("missing refresh_token must wrap ErrRefreshPreSend, got: %v", err)
+	}
+}
+
+func TestGeminiOAuthService_ExchangeCode_AtomicSingleUseConsumeUnderConcurrency(t *testing.T) {
+	t.Parallel()
+
+	var exchangeCalls atomic.Int32
+	client := &mockGeminiOAuthClient{
+		exchangeCodeFunc: func(ctx context.Context, oauthType, code, codeVerifier, redirectURI, proxyURL string) (*geminicli.TokenResponse, error) {
+			exchangeCalls.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			return &geminicli.TokenResponse{
+				AccessToken:  "at-once",
+				RefreshToken: "rt-once",
+				ExpiresIn:    3600,
+			}, nil
+		},
+	}
+	cfg := &config.Config{
+		Gemini: config.GeminiConfig{
+			OAuth: config.GeminiOAuthConfig{
+				ClientID:     "custom-id",
+				ClientSecret: "custom-secret",
+			},
+		},
+	}
+	svc := NewGeminiOAuthService(nil, client, nil, nil, cfg)
+	defer svc.Stop()
+
+	svc.sessionStore.Set("sid-atomic", &geminicli.OAuthSession{
+		State:        "state-secret-xyz",
+		CodeVerifier: "pkce-verifier",
+		OAuthType:    "ai_studio",
+		RedirectURI:  geminicli.AIStudioOAuthRedirectURI,
+		CreatedAt:    time.Now(),
+	})
+
+	const workers = 16
+	var succeeded atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			info, err := svc.ExchangeCode(context.Background(), &GeminiExchangeCodeInput{
+				SessionID: "sid-atomic",
+				State:     "state-secret-xyz",
+				Code:      "auth-code",
+			})
+			if err == nil && info != nil {
+				succeeded.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || exchangeCalls.Load() != 1 {
+		t.Fatalf("ExchangeCode must atomically consume PKCE session once: succeeded=%d exchangeCalls=%d", succeeded.Load(), exchangeCalls.Load())
 	}
 }
 
@@ -1384,6 +1477,84 @@ func TestGeminiOAuthService_RefreshAccountToken_UnauthorizedClient_NoFallback(t 
 	}
 	if !strings.Contains(err.Error(), "OAuth client mismatch") {
 		t.Fatalf("错误应包含 OAuth client mismatch: got=%q", err.Error())
+	}
+}
+
+func TestGeminiOAuthService_RefreshAccountToken_FallbackFailureReturnsAltErr(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		Gemini: config.GeminiConfig{
+			OAuth: config.GeminiOAuthConfig{
+				ClientID:     "custom-id",
+				ClientSecret: "custom-secret",
+			},
+		},
+	}
+
+	cases := []struct {
+		name        string
+		primaryType string
+		altType     string
+		altErr      error
+	}{
+		{
+			name:        "code_assist_fallback_timeout_returns_altErr",
+			primaryType: "code_assist",
+			altType:     "ai_studio",
+			altErr:      fmt.Errorf("post-connect upstream timeout: %w", context.DeadlineExceeded),
+		},
+		{
+			name:        "google_one_fallback_5xx_returns_altErr",
+			primaryType: "google_one",
+			altType:     "code_assist",
+			altErr:      fmt.Errorf("token refresh failed: HTTP 503 service unavailable"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var calls []string
+			client := &mockGeminiOAuthClient{
+				refreshTokenFunc: func(ctx context.Context, oauthType, refreshToken, proxyURL string) (*geminicli.TokenResponse, error) {
+					calls = append(calls, oauthType)
+					if oauthType == tc.primaryType {
+						return nil, fmt.Errorf("unauthorized_client: client mismatch")
+					}
+					return nil, tc.altErr
+				},
+			}
+
+			svc := NewGeminiOAuthService(&mockGeminiProxyRepo{}, client, nil, nil, cfg)
+			defer svc.Stop()
+
+			_, err := svc.RefreshAccountToken(context.Background(), &Account{
+				Platform: PlatformGemini,
+				Type:     AccountTypeOAuth,
+				Credentials: map[string]any{
+					"refresh_token": "rt",
+					"oauth_type":    tc.primaryType,
+					"project_id":    "proj",
+				},
+			})
+			if err == nil {
+				t.Fatal("expected error from failed fallback")
+			}
+			if len(calls) != 2 || calls[0] != tc.primaryType || calls[1] != tc.altType {
+				t.Fatalf("unexpected oauth refresh call sequence: got=%v want=[%s %s]", calls, tc.primaryType, tc.altType)
+			}
+			if !errors.Is(err, tc.altErr) && err.Error() != tc.altErr.Error() {
+				t.Fatalf("expected altErr %q to be returned, got %q", tc.altErr, err)
+			}
+			if strings.Contains(err.Error(), "unauthorized_client") {
+				t.Fatalf("must not discard altErr in favor of primary unauthorized_client: got=%q", err.Error())
+			}
+			if isSharedProviderRefreshError(err) {
+				t.Fatalf("ambiguous alternate-client error must NOT be classified as shared provider_config error: got=%q", err.Error())
+			}
+		})
 	}
 }
 

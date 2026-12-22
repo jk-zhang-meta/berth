@@ -121,7 +121,7 @@ func TestBerthLandingGrantService_CreateSliceSettleAndRevoke(t *testing.T) {
 	gotGrant, err := grantSvc.GetGrant(ctx, grant.ID)
 	require.NoError(t, err)
 	require.Equal(t, GrantStatusRevoked, gotGrant.Status)
-	require.Equal(t, "disabled", grantStore.Proxies()[0].Status)
+	require.Equal(t, "inactive", grantStore.Proxies()[0].Status)
 }
 
 func TestBerthLandingGrantService_SQLMockAtomicSliceReservation(t *testing.T) {

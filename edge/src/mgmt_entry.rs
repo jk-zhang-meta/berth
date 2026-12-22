@@ -93,10 +93,18 @@ impl MgmtEntryProxy {
     pub async fn listen_and_serve(
         self: Arc<Self>,
         listen_addr: &str,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let bind_addr = normalize_listen_addr(listen_addr);
         let listener = TcpListener::bind(&bind_addr).await?;
+        self.serve_listener(listener, shutdown).await
+    }
+
+    pub async fn serve_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
         info!(
             "mgmt_entry BHE1 listening on {} -> {}",
             listener.local_addr()?,
@@ -116,7 +124,10 @@ impl MgmtEntryProxy {
                                 me.handle_conn(conn, peer.ip(), stop).await;
                             });
                         }
-                        Err(e) => warn!("mgmt_entry accept error: {e}"),
+                        Err(e) => {
+                            warn!("mgmt_entry accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }

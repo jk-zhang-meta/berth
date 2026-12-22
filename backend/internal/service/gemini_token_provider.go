@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"strconv"
@@ -11,9 +12,13 @@ import (
 )
 
 const (
-	geminiTokenRefreshSkew = 3 * time.Minute
-	geminiTokenCacheSkew   = 5 * time.Minute
+	geminiTokenRefreshSkew     = 3 * time.Minute
+	geminiTokenCacheSkew       = 5 * time.Minute
+	geminiTokenDefaultCacheTTL = 30 * time.Minute
+	geminiLockWaitMax          = 4 * time.Second
 )
+
+var errGeminiOAuthAccessTokenExpired = errors.New("gemini oauth access token is expired")
 
 // GeminiTokenProvider manages access_token for Gemini OAuth and Vertex service account accounts.
 type GeminiTokenProvider struct {
@@ -61,17 +66,22 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	}
 
 	cacheKey := GeminiTokenCacheKey(account)
+	initialToken := strings.TrimSpace(account.GetCredential("access_token"))
+	expiresAt := effectiveOAuthTokenExpiry(account.GetCredentialAsTime("expires_at"), initialToken)
 
-	// 1) Try cache first.
+	// 1) Try cache first, validating expiry before returning.
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && strings.TrimSpace(token) != "" {
-			return token, nil
+			if validToken, ok := validateCachedOAuthToken(ctx, account, p.accountRepo, token, geminiTokenRefreshSkew, false); ok {
+				return validToken, nil
+			}
+			slog.Debug("gemini_token_cache_entry_expired_or_stale", "account_id", account.ID)
 		}
 	}
 
 	// 2) Refresh if needed (pre-expiry skew).
-	expiresAt := account.GetCredentialAsTime("expires_at")
 	needsRefresh := expiresAt == nil || time.Until(*expiresAt) <= geminiTokenRefreshSkew
+	var refreshErr error
 
 	if needsRefresh && p.refreshAPI != nil && p.executor != nil {
 		result, err := p.refreshAPI.RefreshIfNeeded(ctx, account, p.executor, geminiTokenRefreshSkew)
@@ -79,16 +89,20 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			if p.refreshPolicy.OnRefreshError == ProviderRefreshErrorReturn {
 				return "", err
 			}
+			refreshErr = err
 		} else if result.LockHeld {
 			if p.refreshPolicy.OnLockHeld == ProviderLockHeldWaitForCache && p.tokenCache != nil {
-				if token, waitErr := waitForRefreshedTokenWithJitter(ctx, p.tokenCache, cacheKey, 4*time.Second); waitErr == nil && strings.TrimSpace(token) != "" {
-					return token, nil
+				if token, waitErr := waitForRefreshedTokenWithJitter(ctx, p.tokenCache, cacheKey, geminiLockWaitMax); waitErr == nil && strings.TrimSpace(token) != "" {
+					if validToken, ok := validateLockWaitOAuthToken(ctx, account, p.accountRepo, token, initialToken, expiresAt); ok {
+						return validToken, nil
+					}
+					slog.Warn("gemini_token_cache_after_wait_expired", "account_id", account.ID)
 				}
 			}
-			slog.Debug("gemini_token_lock_held_use_old", "account_id", account.ID)
-		} else {
+			slog.Debug("gemini_token_lock_held_fallback", "account_id", account.ID)
+		} else if result != nil && result.Account != nil {
 			account = result.Account
-			expiresAt = account.GetCredentialAsTime("expires_at")
+			expiresAt = effectiveOAuthTokenExpiry(account.GetCredentialAsTime("expires_at"), account.GetCredential("access_token"))
 		}
 	} else if needsRefresh && p.tokenCache != nil {
 		// Backward-compatible test path when refreshAPI is not injected.
@@ -97,12 +111,43 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			defer func() { _ = p.tokenCache.ReleaseRefreshLock(ctx, cacheKey) }()
 		} else if lockErr != nil {
 			slog.Warn("gemini_token_lock_failed", "account_id", account.ID, "error", lockErr)
+		} else if p.refreshPolicy.OnLockHeld == ProviderLockHeldWaitForCache {
+			if token, waitErr := waitForRefreshedTokenWithJitter(ctx, p.tokenCache, cacheKey, geminiLockWaitMax); waitErr == nil && strings.TrimSpace(token) != "" {
+				if validToken, ok := validateLockWaitOAuthToken(ctx, account, p.accountRepo, token, initialToken, expiresAt); ok {
+					return validToken, nil
+				}
+				slog.Warn("gemini_token_cache_after_wait_expired", "account_id", account.ID)
+			}
 		}
 	}
 
-	accessToken := account.GetCredential("access_token")
-	if strings.TrimSpace(accessToken) == "" {
+	// 3) Check DB version staleness before evaluating expiry and populating cache.
+	versionStale := false
+	if p.accountRepo != nil {
+		if latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo); isStale && latestAccount != nil {
+			versionStale = true
+			slog.Debug("gemini_token_version_stale_use_latest", "account_id", account.ID)
+			account = latestAccount
+		}
+	}
+
+	accessToken := strings.TrimSpace(account.GetCredential("access_token"))
+	if accessToken == "" {
+		if versionStale {
+			return "", errors.New("access_token not found after version check")
+		}
 		return "", errors.New("access_token not found in credentials")
+	}
+	expiresAt = effectiveOAuthTokenExpiry(account.GetCredentialAsTime("expires_at"), accessToken)
+	// Never return or cache an already-expired access_token.
+	if expiresAt != nil && !time.Now().Before(*expiresAt) {
+		if p.tokenCache != nil {
+			_ = p.tokenCache.DeleteAccessToken(ctx, cacheKey)
+		}
+		if refreshErr != nil {
+			return "", fmt.Errorf("%w: %w", errGeminiOAuthAccessTokenExpired, refreshErr)
+		}
+		return "", errGeminiOAuthAccessTokenExpired
 	}
 
 	// project_id is optional now:
@@ -141,28 +186,9 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		}
 	}
 
-	// 3) Populate cache with TTL.
-	if p.tokenCache != nil {
-		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
-		if isStale && latestAccount != nil {
-			slog.Debug("gemini_token_version_stale_use_latest", "account_id", account.ID)
-			accessToken = latestAccount.GetCredential("access_token")
-			if strings.TrimSpace(accessToken) == "" {
-				return "", errors.New("access_token not found after version check")
-			}
-		} else {
-			ttl := 30 * time.Minute
-			if expiresAt != nil {
-				until := time.Until(*expiresAt)
-				switch {
-				case until > geminiTokenCacheSkew:
-					ttl = until - geminiTokenCacheSkew
-				case until > 0:
-					ttl = until
-				default:
-					ttl = time.Minute
-				}
-			}
+	// 4) Populate cache with capped TTL (never cache expired or inside-skew tokens).
+	if p.tokenCache != nil && !versionStale {
+		if ttl := computeCappedTokenCacheTTL(geminiTokenDefaultCacheTTL, expiresAt, geminiTokenCacheSkew); ttl > 0 {
 			_ = p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl)
 		}
 	}

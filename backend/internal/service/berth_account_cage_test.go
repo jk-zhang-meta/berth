@@ -10,7 +10,10 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
+	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 	"github.com/jk-zhang-meta/berth/internal/pkg/cage"
+	"github.com/jk-zhang-meta/berth/internal/pkg/claude"
+	"github.com/jk-zhang-meta/berth/internal/pkg/xai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -228,5 +231,79 @@ func TestBerthAccountCageService_ProvisionAnchorAndQuarantineOnDrift(t *testing.
 	require.Equal(t, "exit_ip_drifted:198.51.100.20->203.0.113.99", reason)
 	require.Equal(t, cage.GateQuarantined, svc.LiveGate(77).Snapshot().State)
 	require.Equal(t, prevEpoch+1, svc.LiveGate(77).Snapshot().Epoch)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBerthAccountCageService_SyncStaleAppVersions(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	svc := NewBerthAccountCageService(db, cage.NewCageTransportPool())
+
+	wantClaudeVer := strings.TrimSpace(claude.CLIVersion())
+	if wantClaudeVer == "" {
+		wantClaudeVer = claude.CLICurrentVersion
+	}
+	wantCodexVer := maxNonEmptySemver(CodexCanonicalClientVersion(), codexUpstreamMinVersion)
+	wantAGVer := strings.TrimSpace(antigravity.GetDefaultUserAgentVersion())
+	if wantAGVer == "" {
+		wantAGVer = antigravity.DefaultUserAgentVersion
+	}
+	wantGrokVer := strings.TrimSpace(xai.ResolveCLIVersion())
+	if wantGrokVer == "" {
+		wantGrokVer = xai.CLIClientVersion
+	}
+
+	cols := []string{"id", "platform", "client_app_version", "client_os", "client_os_version", "client_arch"}
+	mock.ExpectQuery(`SELECT c\.id, LOWER\(a\.platform\), COALESCE\(c\.client_app_version, ''\)`).
+		WillReturnRows(sqlmock.NewRows(cols).
+			AddRow(int64(1), "anthropic", "2.1.220", "MacOS", "15.3.1", "arm64").
+			AddRow(int64(2), "openai", "0.110.0", "MacOS", "15.3.1", "arm64").
+			AddRow(int64(3), "antigravity", "1.19.0", "Linux", "6.8", "x86_64").
+			AddRow(int64(4), "grok", "0.0.1", "Windows", "11", "x86_64").
+			AddRow(int64(5), "anthropic", wantClaudeVer, "MacOS", "15.3.1", "arm64").
+			AddRow(int64(6), "openai", "99.0.0", "Linux", "6.8", "x86_64").
+			AddRow(int64(7), "anthropic", "", "Linux", "6.8", "x86_64").
+			AddRow(int64(8), "openai", "0.109.0", "Linux", "6.8", "x86_64"))
+
+	// 1. Anthropic: updates ONLY client_app_version + user_agent_inference with CAS on observed version.
+	mock.ExpectExec(`UPDATE account_cages\s+SET client_app_version = \$2,\s+user_agent_inference = \$3,\s+updated_at = NOW\(\)\s+WHERE id = \$1\s+AND deleted_at IS NULL\s+AND COALESCE\(client_app_version, ''\) = \$4`).
+		WithArgs(int64(1), wantClaudeVer, "claude-cli/"+wantClaudeVer+" (external, cli)", "2.1.220").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// 2. OpenAI: updates client_app_version + inference UA + OAuth UA preserving MacOS/15.3.1/arm64 with CAS.
+	wantCodexUA := "codex_cli_rs/" + wantCodexVer + " (Mac OS 15.3.1; arm64)"
+	mock.ExpectExec(`UPDATE account_cages\s+SET client_app_version = \$2,\s+user_agent_inference = \$3,\s+user_agent_oauth = \$4,\s+updated_at = NOW\(\)\s+WHERE id = \$1\s+AND deleted_at IS NULL\s+AND COALESCE\(client_app_version, ''\) = \$5`).
+		WithArgs(int64(2), wantCodexVer, wantCodexUA, wantCodexUA, "0.110.0").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// 3. Antigravity: preserves Linux/x86_64 -> linux/amd64 with CAS.
+	wantAGUA := "antigravity/hub/" + wantAGVer + " linux/amd64"
+	mock.ExpectExec(`UPDATE account_cages\s+SET client_app_version = \$2,\s+user_agent_inference = \$3,\s+user_agent_oauth = \$4,\s+updated_at = NOW\(\)\s+WHERE id = \$1\s+AND deleted_at IS NULL\s+AND COALESCE\(client_app_version, ''\) = \$5`).
+		WithArgs(int64(3), wantAGVer, wantAGUA, wantAGUA, "1.19.0").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// 4. Grok: preserves Windows/x86_64 -> windows; x86_64 with CAS.
+	wantGrokUA := "grok-pager/" + wantGrokVer + " grok-shell/" + wantGrokVer + " (windows; x86_64)"
+	mock.ExpectExec(`UPDATE account_cages\s+SET client_app_version = \$2,\s+user_agent_inference = \$3,\s+user_agent_oauth = \$4,\s+updated_at = NOW\(\)\s+WHERE id = \$1\s+AND deleted_at IS NULL\s+AND COALESCE\(client_app_version, ''\) = \$5`).
+		WithArgs(int64(4), wantGrokVer, wantGrokUA, wantGrokUA, "0.0.1").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// 5 & 6 skipped (equal and strictly newer).
+	// 7. Empty client_app_version gets populated upward with CAS matching ''.
+	mock.ExpectExec(`UPDATE account_cages\s+SET client_app_version = \$2,\s+user_agent_inference = \$3,\s+updated_at = NOW\(\)\s+WHERE id = \$1\s+AND deleted_at IS NULL\s+AND COALESCE\(client_app_version, ''\) = \$4`).
+		WithArgs(int64(7), wantClaudeVer, "claude-cli/"+wantClaudeVer+" (external, cli)", "").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// 8. Concurrent newer process already bumped version -> CAS predicate matches 0 rows (no downgrade).
+	wantCodexLinuxUA := "codex_cli_rs/" + wantCodexVer + " (Ubuntu 24.04; x86_64)"
+	mock.ExpectExec(`UPDATE account_cages\s+SET client_app_version = \$2,\s+user_agent_inference = \$3,\s+user_agent_oauth = \$4,\s+updated_at = NOW\(\)\s+WHERE id = \$1\s+AND deleted_at IS NULL\s+AND COALESCE\(client_app_version, ''\) = \$5`).
+		WithArgs(int64(8), wantCodexVer, wantCodexLinuxUA, wantCodexLinuxUA, "0.109.0").
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	updated, err := svc.SyncStaleAppVersions(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 5, updated)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

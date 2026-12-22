@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
+	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
 )
 
@@ -23,6 +24,7 @@ var (
 	ErrMarketplaceConflict            = infraerrors.New(http.StatusConflict, "MARKETPLACE_CONFLICT", "The marketplace request conflicts with current availability")
 	ErrMarketplaceUnavailable         = fmt.Errorf("%w: resource unavailable", ErrMarketplaceConflict)
 	ErrMarketplaceCapacity            = fmt.Errorf("%w: all simultaneous rental slots are occupied", ErrMarketplaceConflict)
+	ErrMarketplacePriceChanged        = fmt.Errorf("%w: listing price changed", ErrMarketplaceConflict)
 	ErrMarketplaceBalance             = infraerrors.New(http.StatusPaymentRequired, "MARKETPLACE_BALANCE", "Insufficient available balance")
 	ErrMarketplaceInsufficientBalance = ErrMarketplaceBalance
 	ErrMarketplaceIdempotency         = fmt.Errorf("%w: checkout key belongs to another listing", ErrMarketplaceConflict)
@@ -130,6 +132,8 @@ type MarketplaceResourceOption struct {
 	ID           int64  `json:"id"`
 	Name         string `json:"name"`
 	Platform     string `json:"platform"`
+	OwnerUserID  int64  `json:"owner_user_id,omitempty"`
+	OwnerLabel   string `json:"owner_label,omitempty"`
 }
 
 type marketplaceScanner interface{ Scan(...any) error }
@@ -139,17 +143,17 @@ const marketplaceListingColumns = `l.id,l.resource_type,l.resource_id,l.seller_i
  COALESCE((SELECT u.username FROM users u WHERE u.id=l.target_buyer_id),''),
  (SELECT count(*) FROM berth_marketplace_orders o WHERE o.listing_id=l.id AND o.status='active' AND (o.expires_at IS NULL OR o.expires_at>clock_timestamp()) AND (o.quota_limit_usd IS NULL OR o.quota_used_usd<o.quota_limit_usd))`
 
-const marketplaceOrderColumns = `id,listing_id,buyer_id,seller_id,title,resource_type,resource_id,rental_mode,duration_hours,quota_limit_usd,quota_used_usd,quota_reserved_usd,price_cents,group_id,rental_proxy_id,starts_at,expires_at,status,completion_reason,seller_earned_cents,refund_cents,settled_at,created_at,rent_commission_bps,platform_commission_cents`
+const marketplaceOrderColumns = `id,listing_id,buyer_id,seller_id,title,resource_type,resource_id,rental_mode,duration_hours,quota_limit_usd,quota_used_usd,quota_reserved_usd,price_cents,group_id,rental_proxy_id,starts_at,expires_at,terminating_at,status,completion_reason,seller_earned_cents,refund_cents,settled_at,created_at,rent_commission_bps,platform_commission_cents`
 
 func scanMarketplaceListing(row marketplaceScanner) (*MarketplaceListing, error) {
 	var (
-		v            MarketplaceListing
-		dur          sql.NullInt64
-		quota        sql.NullFloat64
-		targetID     sql.NullInt64
-		declinedAt   sql.NullTime
-		targetEmail  string
-		targetUser   string
+		v           MarketplaceListing
+		dur         sql.NullInt64
+		quota       sql.NullFloat64
+		targetID    sql.NullInt64
+		declinedAt  sql.NullTime
+		targetEmail string
+		targetUser  string
 	)
 	err := row.Scan(
 		&v.ID, &v.ResourceType, &v.ResourceID, &v.SellerID, &v.Title, &v.Description,
@@ -186,12 +190,13 @@ func scanMarketplaceOrder(row marketplaceScanner) (*MarketplaceOrder, error) {
 		dur              sql.NullInt64
 		quotaLimit       sql.NullFloat64
 		expiresAt        sql.NullTime
+		terminatingAt    sql.NullTime
 		completionReason sql.NullString
 	)
 	err := row.Scan(
 		&v.ID, &v.ListingID, &v.BuyerID, &v.SellerID, &v.Title, &v.ResourceType, &v.ResourceID,
 		&v.RentalMode, &dur, &quotaLimit, &v.QuotaUsedUSD, &v.QuotaReservedUSD,
-		&v.PriceCents, &v.GroupID, &v.RentalProxyID, &v.StartsAt, &expiresAt,
+		&v.PriceCents, &v.GroupID, &v.RentalProxyID, &v.StartsAt, &expiresAt, &terminatingAt,
 		&v.Status, &completionReason, &v.SellerEarnedCents, &v.RefundCents, &v.SettledAt,
 		&v.CreatedAt, &v.RentCommissionBPS, &v.PlatformCommissionCents,
 	)
@@ -209,6 +214,10 @@ func scanMarketplaceOrder(row marketplaceScanner) (*MarketplaceOrder, error) {
 	if expiresAt.Valid {
 		t := expiresAt.Time
 		v.ExpiresAt = &t
+	}
+	if terminatingAt.Valid {
+		t := terminatingAt.Time
+		v.TerminatingAt = &t
 	}
 	if completionReason.Valid {
 		r := completionReason.String
@@ -537,6 +546,34 @@ func (s *MarketplaceService) Orders(ctx context.Context, userID int64, isAdmin b
 	return out, rows.Err()
 }
 
+func (s *MarketplaceService) GetOrder(ctx context.Context, userID int64, isAdmin bool, orderID int64) (*MarketplaceOrder, error) {
+	if userID <= 0 {
+		return nil, ErrMarketplaceForbidden
+	}
+	if orderID <= 0 {
+		return nil, ErrMarketplaceNotFound
+	}
+	return scanMarketplaceOrder(s.db.QueryRowContext(ctx,
+		"SELECT "+marketplaceOrderColumns+" FROM berth_marketplace_orders WHERE id=$1 AND ($2 OR buyer_id=$3 OR seller_id=$3)",
+		orderID, isAdmin, userID,
+	))
+}
+
+func isUniqueViolationPGError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return string(pqErr.Code) == "23505"
+	}
+	var sqlStateErr interface{ SQLState() string }
+	if errors.As(err, &sqlStateErr) {
+		return sqlStateErr.SQLState() == "23505"
+	}
+	return false
+}
+
 func (s *MarketplaceService) SetListingStatus(ctx context.Context, userID int64, isAdmin bool, listingID int64, status string) (*MarketplaceListing, error) {
 	if userID <= 0 {
 		return nil, ErrMarketplaceForbidden
@@ -552,8 +589,11 @@ func (s *MarketplaceService) SetListingStatus(ctx context.Context, userID int64,
 	var id int64
 	err = tx.QueryRowContext(ctx, `UPDATE berth_marketplace_listings SET status=$1,
  admin_suspended=CASE WHEN $3 THEN $1<>'active' ELSE admin_suspended END,updated_at=clock_timestamp()
- WHERE id=$2 AND ($3 OR seller_id=$4) AND ($3 OR $1<>'active' OR NOT admin_suspended) RETURNING id`, status, listingID, isAdmin, userID).Scan(&id)
+ WHERE id=$2 AND status<>'removed' AND ($3 OR seller_id=$4) AND ($3 OR $1<>'active' OR NOT admin_suspended) RETURNING id`, status, listingID, isAdmin, userID).Scan(&id)
 	if err != nil {
+		if isUniqueViolationPGError(err) {
+			return nil, ErrMarketplaceConflict
+		}
 		return nil, marketplaceNotFound(err)
 	}
 	v, err := scanMarketplaceListing(tx.QueryRowContext(ctx, "SELECT "+marketplaceListingColumns+" FROM berth_marketplace_listings l WHERE id=$1", id))
@@ -561,6 +601,9 @@ func (s *MarketplaceService) SetListingStatus(ctx context.Context, userID int64,
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
+		if isUniqueViolationPGError(err) {
+			return nil, ErrMarketplaceConflict
+		}
 		return nil, err
 	}
 	sanitizeListingForCaller(v, userID, isAdmin)
@@ -568,6 +611,10 @@ func (s *MarketplaceService) SetListingStatus(ctx context.Context, userID int64,
 }
 
 func (s *MarketplaceService) Checkout(ctx context.Context, userID, listingID int64, key string) (*MarketplaceOrder, error) {
+	return s.CheckoutWithExpectedPrice(ctx, userID, listingID, key, nil)
+}
+
+func (s *MarketplaceService) CheckoutWithExpectedPrice(ctx context.Context, userID, listingID int64, key string, expectedPriceCents *int64) (*MarketplaceOrder, error) {
 	if userID <= 0 || listingID <= 0 || key == "" || len(key) > 128 || strings.TrimSpace(key) != key || !utf8.ValidString(key) || strings.ContainsRune(key, 0) {
 		return nil, ErrMarketplaceInvalid
 	}
@@ -622,6 +669,9 @@ func (s *MarketplaceService) Checkout(ctx context.Context, userID, listingID int
 		}
 		if listing.Status != "active" || owner != listing.SellerID {
 			return ErrMarketplaceUnavailable
+		}
+		if expectedPriceCents != nil && listing.PriceCents != *expectedPriceCents {
+			return ErrMarketplacePriceChanged
 		}
 		if listing.ActiveRentals >= listing.Capacity {
 			return ErrMarketplaceCapacity
@@ -817,12 +867,16 @@ func (s *MarketplaceService) Terminate(ctx context.Context, userID int64, isAdmi
 
 func (s *MarketplaceService) settleOrder(ctx context.Context, orderID, userID int64, isAdmin, dueOnly bool) (*MarketplaceOrder, error) {
 	var (
-		settledOrder *MarketplaceOrder
-		shouldNotify bool
+		settledOrder       *MarketplaceOrder
+		shouldNotify       bool
+		transitioned       bool
+		shouldRevokeLeases bool
 	)
 	err := withMarketplaceTxRetry(ctx, func() error {
 		settledOrder = nil
 		shouldNotify = false
+		transitioned = false
+		shouldRevokeLeases = false
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -836,6 +890,19 @@ func (s *MarketplaceService) settleOrder(ctx context.Context, orderID, userID in
 			return ErrMarketplaceForbidden
 		}
 		if order.Status != "active" {
+			if order.GroupID != nil && *order.GroupID > 0 {
+				var noOtherActive bool
+				if err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(
+ SELECT 1 FROM berth_marketplace_orders
+ WHERE buyer_id=$1 AND group_id=$2 AND status='active'
+   AND terminating_at IS NULL
+   AND (expires_at IS NULL OR expires_at>clock_timestamp())
+   AND (quota_limit_usd IS NULL OR quota_used_usd<quota_limit_usd))`,
+					order.BuyerID, *order.GroupID).Scan(&noOtherActive); err != nil {
+					return err
+				}
+				shouldRevokeLeases = noOtherActive
+			}
 			_ = tx.Rollback()
 			settledOrder = order
 			shouldNotify = true
@@ -866,7 +933,15 @@ func (s *MarketplaceService) settleOrder(ctx context.Context, orderID, userID in
 			}
 		}
 
-		timeExpired := order.ExpiresAt != nil && !now.Before(*order.ExpiresAt)
+		// When deferred termination was previously requested, anchor time-based
+		// settlement and expiry classification to terminating_at so an in-flight
+		// request finishing past expires_at never overcharges the buyer.
+		effectiveAt := now
+		if terminatingAt.Valid {
+			effectiveAt = terminatingAt.Time
+		}
+
+		timeExpired := order.ExpiresAt != nil && !effectiveAt.Before(*order.ExpiresAt)
 		quotaExhausted := quotaLimitDec.IsPositive() && quotaUsedDec.GreaterThanOrEqual(quotaLimitDec)
 		if dueOnly && !timeExpired && !quotaExhausted && !terminatingAt.Valid {
 			settledOrder = order
@@ -923,6 +998,7 @@ func (s *MarketplaceService) settleOrder(ctx context.Context, orderID, userID in
 			order.TerminatingAt = &effectiveTermAt
 			order.CompletionReason = &completionReason
 			settledOrder = order
+			transitioned = !terminatingAt.Valid
 			return nil
 		}
 
@@ -932,7 +1008,7 @@ func (s *MarketplaceService) settleOrder(ctx context.Context, orderID, userID in
 			order.RentCommissionBPS,
 			order.StartsAt,
 			order.ExpiresAt,
-			now,
+			effectiveAt,
 			quotaUsedDec,
 			quotaLimitDec,
 		)
@@ -975,13 +1051,13 @@ func (s *MarketplaceService) settleOrder(ctx context.Context, orderID, userID in
 		}
 		settledOrder = order
 		shouldNotify = true
+		transitioned = true
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if settledOrder != nil && settledOrder.GroupID != nil && *settledOrder.GroupID > 0 &&
-		(settledOrder.Status != "active" || settledOrder.TerminatingAt != nil) {
+	if (transitioned || shouldRevokeLeases) && settledOrder != nil && settledOrder.GroupID != nil && *settledOrder.GroupID > 0 {
 		revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		_, _ = RevokeActiveEdgeLeasesForUserGroup(revCtx, settledOrder.BuyerID, *settledOrder.GroupID)
 		cancel()
@@ -1037,5 +1113,6 @@ func (s *MarketplaceService) SettleDue(ctx context.Context) (int, error) {
 			count++
 		}
 	}
+	_, _ = expireDueLandingGrantsSQL(ctx, s.db, time.Now())
 	return count, nil
 }

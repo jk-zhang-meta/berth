@@ -6,11 +6,11 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/gin-gonic/gin"
 	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/jk-zhang-meta/berth/internal/pkg/response"
 	"github.com/jk-zhang-meta/berth/internal/server/middleware"
 	"github.com/jk-zhang-meta/berth/internal/service"
-	"github.com/gin-gonic/gin"
 )
 
 type MarketplaceHandler struct {
@@ -184,13 +184,14 @@ func (h *MarketplaceHandler) Checkout(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Key string `json:"idempotency_key"`
+		Key                string `json:"idempotency_key"`
+		ExpectedPriceCents *int64 `json:"expected_price_cents,omitempty"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		response.BadRequest(c, "Invalid request body")
 		return
 	}
-	item, err := h.market.Checkout(c.Request.Context(), u, id, input.Key)
+	item, err := h.market.CheckoutWithExpectedPrice(c.Request.Context(), u, id, input.Key, input.ExpectedPriceCents)
 	if err != nil {
 		if errors.Is(err, service.ErrMarketplaceInsufficientBalance) {
 			h.respondInsufficientBalance(c, u, id)
@@ -258,9 +259,6 @@ func (h *MarketplaceHandler) Terminate(c *gin.Context) {
 	}
 	h.invalidate(c, item.BuyerID)
 	h.invalidate(c, item.SellerID)
-	if item.GroupID != nil && *item.GroupID > 0 {
-		_, _ = service.RevokeActiveEdgeLeasesForUserGroup(c.Request.Context(), item.BuyerID, *item.GroupID)
-	}
 	response.Success(c, item)
 }
 func (h *MarketplaceHandler) invalidate(c *gin.Context, userID int64) {
@@ -283,29 +281,18 @@ func (h *MarketplaceHandler) ServiceDetails(c *gin.Context) {
 	if !ok {
 		return
 	}
-	orders, err := h.market.Orders(c.Request.Context(), u, a)
+	order, err := h.market.GetOrder(c.Request.Context(), u, a, id)
 	if err != nil {
-		marketError(c, err)
-		return
-	}
-	var order *service.MarketplaceOrder
-	for i := range orders {
-		if orders[i].ID == id {
-			order = &orders[i]
-			break
+		if errors.Is(err, service.ErrMarketplaceNotFound) {
+			response.Error(c, 404, "租赁订单不存在")
+			return
 		}
-	}
-	if order == nil {
-		response.Error(c, 404, "租赁订单不存在")
+		marketError(c, err)
 		return
 	}
 	var groupID int64
-	// The order's group is resolved through the immutable listing resource,
-	// avoiding assumptions about the optional group_id representation in DTOs.
-	err = h.db.QueryRowContext(c.Request.Context(), `SELECT COALESCE(group_id,0) FROM berth_marketplace_orders WHERE id=$1`, id).Scan(&groupID)
-	if err != nil {
-		marketError(c, err)
-		return
+	if order.GroupID != nil {
+		groupID = *order.GroupID
 	}
 	accounts := []gin.H{}
 	reports := []gin.H{}

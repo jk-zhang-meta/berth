@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
+	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 )
 
 var (
@@ -115,26 +115,27 @@ type WorkSessionLeaseRecord struct {
 	Platform           string               `json:"platform"`
 	AccountID          int64                `json:"account_id"`
 	MarketplaceOrderID int64                `json:"marketplace_order_id,omitempty"`
-	CageID            int64                `json:"cage_id"`
-	CageEpoch         int64                `json:"cage_epoch"`
-	GrantID           int64                `json:"grant_id"`
-	LandingNodeID     int64                `json:"landing_node_id"`
-	IngressNodeID     int64                `json:"ingress_node_id"`
-	RouteChain        []edgeproto.RouteHop `json:"route_chain"`
-	CohortTimezone    string               `json:"cohort_timezone"`
-	CohortCountryCode string               `json:"cohort_country_code"`
-	CohortLocale      string               `json:"cohort_locale"`
-	LeaseEpoch        int64                `json:"lease_epoch"`
-	RevSeq            int64                `json:"rev_seq"`
-	ExpiresAt         time.Time            `json:"expires_at"`
-	RevokedAt         *time.Time           `json:"revoked_at,omitempty"`
-	CreatedAt         time.Time            `json:"created_at"`
+	CageID             int64                `json:"cage_id"`
+	CageEpoch          int64                `json:"cage_epoch"`
+	GrantID            int64                `json:"grant_id"`
+	LandingNodeID      int64                `json:"landing_node_id"`
+	IngressNodeID      int64                `json:"ingress_node_id"`
+	RouteChain         []edgeproto.RouteHop `json:"route_chain"`
+	CohortTimezone     string               `json:"cohort_timezone"`
+	CohortCountryCode  string               `json:"cohort_country_code"`
+	CohortLocale       string               `json:"cohort_locale"`
+	LeaseEpoch         int64                `json:"lease_epoch"`
+	RevSeq             int64                `json:"rev_seq"`
+	ExpiresAt          time.Time            `json:"expires_at"`
+	RevokedAt          *time.Time           `json:"revoked_at,omitempty"`
+	CreatedAt          time.Time            `json:"created_at"`
 }
 
 // MintLeaseInput describes the AGS v2 POST /api/v1/ags/leases request.
 type MintLeaseInput struct {
 	UserID             int64          `json:"-"`
 	APIKeyID           int64          `json:"-"`
+	IsAdmin            bool           `json:"-"`
 	WorkSessionID      int64          `json:"work_session_id"`
 	Agent              string         `json:"agent,omitempty"`
 	Platform           string         `json:"platform"`
@@ -281,6 +282,7 @@ type EdgeOAuthTask struct {
 	AcceptLanguage  string              `json:"accept_language,omitempty"`
 	TLSProfile      string              `json:"tls_profile,omitempty"`
 	HeaderOrder     []string            `json:"header_order,omitempty"`
+	TimeoutMs       int64               `json:"timeout_ms,omitempty"`
 	Kind            string              `json:"kind"` // oauth_exchange | token_refresh | health_probe
 	TargetURL       string              `json:"target_url"`
 	Method          string              `json:"method"`
@@ -635,6 +637,9 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 				if nErr != nil || node == nil || node.Status != EdgeNodeStatusActive {
 					continue
 				}
+				if !node.HasRole(EdgeRoleLanding) && !node.HasRole(EdgeRoleCompat) {
+					continue
+				}
 				if pinnedProxyID > 0 && g.ProxyID != nil && *g.ProxyID == pinnedProxyID {
 					pinnedGrant = g
 					break
@@ -702,6 +707,9 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 	if landingNode.Status != EdgeNodeStatusActive {
 		return nil, fmt.Errorf("%w: landing node %s is not active", ErrNoRouteAvailable, landingNode.Name)
 	}
+	if !landingNode.HasRole(EdgeRoleLanding) && !landingNode.HasRole(EdgeRoleCompat) {
+		return nil, fmt.Errorf("%w: node %s does not have landing role", ErrEdgeLeaseInvalid, landingNode.Name)
+	}
 
 	// Validate landing grant. When an account is pinned to a Berth Edge Landing proxy,
 	// enforce a positive active grant even if the caller supplied landing_node_id directly.
@@ -715,6 +723,37 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		if in.GrantID <= 0 {
 			return nil, fmt.Errorf("%w: active landing grant required for account %d pinned to landing node %d",
 				ErrLandingGrantForbidden, in.AccountID, pinnedEdgeNodeID)
+		}
+	}
+	// For non-admin callers with landing grant enforcement enabled, require an active grant
+	// authorizing (in.UserID, in.LandingNodeID) even when landing_node_id was supplied explicitly.
+	if in.GrantID <= 0 && !in.IsAdmin && s.grants != nil {
+		userGrants, gErr := s.grants.ListUserGrants(ctx, in.UserID)
+		if gErr != nil {
+			return nil, fmt.Errorf("list user grants: %w", gErr)
+		}
+		for i := range userGrants {
+			g := &userGrants[i]
+			if g.NodeID != in.LandingNodeID || g.Status != GrantStatusActive {
+				continue
+			}
+			if g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
+				continue
+			}
+			if g.MaxBytes > 0 && g.RemainingBytes <= 0 {
+				continue
+			}
+			if pinnedProxyID > 0 && g.ProxyID != nil && *g.ProxyID == pinnedProxyID {
+				in.GrantID = g.ID
+				break
+			}
+			if in.GrantID <= 0 {
+				in.GrantID = g.ID
+			}
+		}
+		if in.GrantID <= 0 {
+			return nil, fmt.Errorf("%w: active landing grant required for landing node %d",
+				ErrLandingGrantForbidden, in.LandingNodeID)
 		}
 	}
 	var grantExpiry *time.Time
@@ -1215,6 +1254,11 @@ func (s *BerthEdgeLeaseService) BuildRevocationSnapshot(ctx context.Context, now
 	}
 	var revokedGrants []int64
 	if s.grants != nil {
+		// Sweep due active grants periodically so idle expired grants release reserved_bytes promptly.
+		_, _ = s.grants.SweepExpiredGrantsIfDue(ctx, now, 30*time.Second)
+		if latestSeq, seqErr := s.store.CurrentRevSeq(ctx); seqErr == nil && latestSeq > revSeq {
+			revSeq = latestSeq
+		}
 		revokedGrants, err = s.grants.ListRevokedGrantIDs(ctx)
 		if err != nil {
 			return nil, err
@@ -1335,6 +1379,13 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 		candidates = req.Candidates
 	}
 
+	callerIsAdmin := false
+	if adminResolver, ok := s.store.(edgeLeaseUserAdminResolver); ok && cur.UserID > 0 {
+		if isAdm, aErr := adminResolver.IsUserAdmin(ctx, cur.UserID); aErr == nil {
+			callerIsAdmin = isAdm
+		}
+	}
+
 	var crossCohortOffer *CageRebindOffer
 	for _, cand := range candidates {
 		if cand.AccountID <= 0 || cand.AccountID == failedAccountID || cand.LandingNodeID <= 0 {
@@ -1346,6 +1397,7 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 			minted, mintErr := s.MintLease(ctx, MintLeaseInput{
 				UserID:            cur.UserID,
 				APIKeyID:          cur.APIKeyID,
+				IsAdmin:           callerIsAdmin,
 				WorkSessionID:     cur.WorkSessionID,
 				Platform:          platform,
 				AccountID:         cand.AccountID,
@@ -1386,6 +1438,10 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 
 type edgeLeaseAccountPlatformResolver interface {
 	ResolveAccountPlatform(ctx context.Context, accountID int64) (string, error)
+}
+
+type edgeLeaseUserAdminResolver interface {
+	IsUserAdmin(ctx context.Context, userID int64) (bool, error)
 }
 
 // IngestUsageOutbox idempotently commits a batch of Landing usage receipts and returns ACKed receipt IDs.
@@ -2497,6 +2553,13 @@ func (s *sqlEdgeLeaseStore) ResolveAccountPlatform(ctx context.Context, accountI
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL`, accountID).Scan(&platform)
 	return platform, err
+}
+
+func (s *sqlEdgeLeaseStore) IsUserAdmin(ctx context.Context, userID int64) (bool, error) {
+	var isAdmin bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL AND role = 'admin')`, userID).Scan(&isAdmin)
+	return isAdmin, err
 }
 
 func (s *sqlEdgeLeaseStore) ResolveActiveMarketplaceOrderForLease(

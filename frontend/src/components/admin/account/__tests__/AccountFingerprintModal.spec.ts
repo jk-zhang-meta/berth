@@ -716,4 +716,52 @@ describe('AccountFingerprintModal', () => {
     expect(wrapper.findAll('li')).toHaveLength(5) // 2 candidates + 3 history items (#889, #888, #501)
     wrapper.unmount()
   })
+
+  it('marks unfinished samples cancelled and reconciles persisted history when stopping the first active run', async () => {
+    let emitEvent: ((ev: FingerprintProgressEvent) => void) | null = null
+    runAccountFingerprintStream.mockImplementationOnce(
+      async (_accountId: number, _payload: unknown, onEvent: (ev: FingerprintProgressEvent) => void, signal?: AbortSignal) => {
+        emitEvent = onEvent
+        await new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            const abortErr = new Error('Aborted')
+            abortErr.name = 'AbortError'
+            reject(abortErr)
+          })
+        })
+      }
+    )
+
+    const wrapper = mountModal(accountA)
+    await flushPromises()
+
+    void wrapper.find('[data-testid="start-fingerprint-btn"]').trigger('click')
+    await flushPromises()
+    emitEvent?.({
+      type: 'sample_started',
+      test_id: 950,
+      model: 'claude-opus-4-6',
+      sample: {
+        index: 0,
+        state: 'running',
+        parsed_numbers: 0,
+        expected_count: 312,
+        minimum_numbers: 172,
+        accepted: false,
+        raw_out_of_range_count: 0,
+        duration_ms: 0
+      }
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.fingerprint.sampleStates.running')
+
+    const callsBeforeStop = listByAccount.mock.calls.length
+    await wrapper.find('[data-testid="cancel-fingerprint-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('admin.accounts.fingerprint.sampleStates.running')
+    expect(wrapper.text()).toContain('admin.accounts.fingerprint.sampleStates.cancelled')
+    expect(listByAccount.mock.calls.length).toBeGreaterThan(callsBeforeStop)
+    wrapper.unmount()
+  })
 })

@@ -100,4 +100,61 @@ describe('runBrowserDirectEdgeProbe', () => {
     expect(res?.message).toContain('gstatic 204')
     expect(res?.message).toContain('hyonix-la')
   })
+
+  it('routes non-admin direct probe through POST /user/landing-nodes/probe-plan', async () => {
+    postMock.mockResolvedValueOnce({
+      data: {
+        targets: [
+          {
+            mode: 'edge_direct',
+            proxy_id: 77,
+            landing_node_id: 10,
+            landing_node_name: 'houston(zongze)',
+            exit_ip: '',
+            exit_country_code: 'US',
+            exit_timezone: 'America/Chicago',
+            entries: [
+              {
+                ingress_node_id: 8,
+                ingress_node_name: 'hyonix-la',
+                zone_slug: 'overseas',
+                browser_probe_base: 'https://hyonix-la.itachi.fans',
+                route_hops: ['hyonix-la', 'houston(zongze)'],
+                estimated_rtt_ms: 35,
+                probe_token: 'tok-user',
+                expires_at: 1800000000
+              }
+            ]
+          }
+        ]
+      }
+    })
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/edge/v1/probe/ping')) {
+        return new Response(null, { status: 204 })
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          ingress_node_name: 'hyonix-la',
+          landing_node_name: 'houston(zongze)',
+          route_hops: ['hyonix-la', 'houston(zongze)'],
+          upstream_status: 204,
+          tunnel_ms: 20,
+          upstream_ms: 10,
+          edge_total_ms: 30
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    })
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    const res = await runBrowserDirectEdgeProbe(77, { isAdmin: false })
+    expect(postMock).toHaveBeenCalledWith('/user/landing-nodes/probe-plan', { proxy_id: 77 })
+    expect(res).not.toBeNull()
+    expect(res?.success).toBe(true)
+    expect(res?.ip_address).toBe('')
+  })
 })

@@ -210,8 +210,14 @@ var (
 		local ttl = tonumber(ARGV[3])
 		local leaseID = ARGV[4]
 		local replacing = tonumber(ARGV[5])
+		local regTTL = tonumber(ARGV[6])
 		local now = tonumber(redis.call('TIME')[1])
 		local liveExpireBefore = now - ttl
+		if regTTL and regTTL > 0 then
+			local regExpireBefore = now - regTTL
+			redis.call('ZREMRANGEBYSCORE', accountRegular, '-inf', regExpireBefore)
+			redis.call('ZREMRANGEBYSCORE', userRegular, '-inf', regExpireBefore)
+		end
 		redis.call('ZREMRANGEBYSCORE', accountLive, '-inf', liveExpireBefore)
 		redis.call('ZREMRANGEBYSCORE', userLive, '-inf', liveExpireBefore)
 		redis.call('ZREMRANGEBYSCORE', apiLive, '-inf', liveExpireBefore)
@@ -276,6 +282,7 @@ var (
 		redis.call('ZREMRANGEBYSCORE', accountLive, '-inf', liveExpireBefore)
 		redis.call('ZREMRANGEBYSCORE', parentRegular, '-inf', regExpireBefore)
 		redis.call('ZREMRANGEBYSCORE', parentLive, '-inf', liveExpireBefore)
+		redis.call('ZREMRANGEBYSCORE', userRegular, '-inf', regExpireBefore)
 		redis.call('ZREMRANGEBYSCORE', userLive, '-inf', liveExpireBefore)
 		redis.call('ZREMRANGEBYSCORE', apiLive, '-inf', liveExpireBefore)
 		if redis.call('ZSCORE', accountLive, leaseID) ~= false and redis.call('ZSCORE', parentLive, leaseID) ~= false then
@@ -1148,7 +1155,7 @@ func (c *concurrencyCache) AcquireLiveLease(
 		userSlotKey(userID),
 		liveUserSlotKey(userID),
 		liveAPIKeySlotKey(apiKeyID),
-	}, accountMax, userMax, liveLeaseTTLSeconds, leaseID, replacing).Int()
+	}, accountMax, userMax, liveLeaseTTLSeconds, leaseID, replacing, c.slotTTLSeconds).Int()
 	return result == 1, err
 }
 

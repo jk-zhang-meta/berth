@@ -31,21 +31,65 @@ export function isFingerprintTextModel(modelId: string): boolean {
   return !NON_TEXT_MODEL_PATTERNS.some((p) => lower.includes(p))
 }
 
+const CLAUDE_DASH_VERSION_RE = /^(claude-(?:[a-z]+-)?\d+)-(\d{1,2})((?:[-:].*)?)$/
+const TRAILING_DATE8_RE = /[-@](?:20\d{6}|20\d{2}-\d{2}-\d{2})$/
+const TRAILING_DATE4_RE = /-(\d{4})$/
+const DATE_SUFFIX_RE = /^(?:\d{4}|20\d{6}|20\d{2}-\d{2}-\d{2})$/
+const VARIANT_SUFFIXES = [':thinking', '-thinking', ':high', ':medium', ':low']
+
+function stripVendorAndBedrock(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:us|eu|ap|global|au|ca|jp)\.(?:anthropic|amazon|meta|deepseek)\./, '')
+    .replace(
+      /^(?:models|anthropic|openai|google|x-ai|xai|deepseek|z-ai|zhipu|qwen|alibaba|moonshotai|kimi|minimax|xiaomi|stepfun|tencent|bytedance|meta)\//,
+      ''
+    )
+    .replace(/-v\d+(?::\d+)?$/, '')
+}
+
 function normalizeCandidateForBankLookup(raw: string): string[] {
   const lower = raw.trim().toLowerCase()
   const out = new Set<string>()
   if (!lower) return []
-  out.add(lower)
-  const stripped = lower
-    .replace(/^(?:us|eu|ap|global|au|ca|jp)\.(?:anthropic|amazon|meta|deepseek)\./, '')
-    .replace(/^(?:models|anthropic|openai|google|x-ai|xai|deepseek|z-ai|zhipu|qwen|alibaba|moonshotai|kimi|minimax|xiaomi|stepfun|tencent|bytedance|meta)\//, '')
-    .replace(/-v\d+(?::\d+)?$/, '')
-  out.add(stripped)
-  const noDate = stripped.replace(/[-@](20\d{6})$/, '')
-  out.add(noDate)
-  const claudeDotted = noDate.replace(/^(claude-[a-z]+-\d+)-(\d+)(.*)$/, '$1.$2$3')
-  out.add(claudeDotted)
-  if (noDate === 'gpt-6.1-sol') out.add('gpt-6-astra')
+
+  const add = (val: string) => {
+    const trimmed = val.trim()
+    if (!trimmed) return
+    out.add(trimmed)
+    if (trimmed === 'gpt-6.1-sol') out.add('gpt-6-astra')
+  }
+  const addClaudeDotted = (val: string) => {
+    const dotted = val.replace(CLAUDE_DASH_VERSION_RE, '$1.$2$3')
+    if (dotted !== val) {
+      add(dotted)
+      add(dotted.replace(TRAILING_DATE8_RE, ''))
+    }
+  }
+
+  add(lower)
+  const stripped = stripVendorAndBedrock(lower)
+  add(stripped)
+  addClaudeDotted(stripped)
+
+  const noDate8 = stripped.replace(TRAILING_DATE8_RE, '')
+  add(noDate8)
+  addClaudeDotted(noDate8)
+
+  for (const base of [stripped, noDate8]) {
+    for (const suffix of VARIANT_SUFFIXES) {
+      if (base.endsWith(suffix)) {
+        const trimmed = base.slice(0, -suffix.length)
+        add(trimmed)
+        addClaudeDotted(trimmed)
+        const trimmedNoDate8 = trimmed.replace(TRAILING_DATE8_RE, '')
+        add(trimmedNoDate8)
+        addClaudeDotted(trimmedNoDate8)
+      }
+    }
+  }
+
   return Array.from(out)
 }
 
@@ -54,6 +98,27 @@ export function matchModelInBank(modelId: string, bank: FingerprintBankStatus | 
   const ids = new Set(bank.models.map((m) => m.id))
   for (const cand of normalizeCandidateForBankLookup(modelId)) {
     if (ids.has(cand)) return cand
+  }
+  // Conservative 4-digit MMDD suffix strip fallback (only if unique/unambiguous, matching backend)
+  const base = stripVendorAndBedrock(modelId)
+  const stripped4 = base.replace(TRAILING_DATE4_RE, '')
+  if (stripped4 !== base) {
+    const candidates4 = [
+      stripped4,
+      stripped4.replace(CLAUDE_DASH_VERSION_RE, '$1.$2$3'),
+      ...(stripped4 === 'gpt-6.1-sol' ? ['gpt-6-astra'] : [])
+    ]
+    for (const cand of candidates4) {
+      if (ids.has(cand)) return cand
+    }
+    const prefix = `${stripped4}-`
+    let siblingCount = 0
+    for (const id of ids) {
+      if (id.startsWith(prefix) && DATE_SUFFIX_RE.test(id.slice(prefix.length))) {
+        siblingCount += 1
+      }
+    }
+    if (siblingCount > 1) return null
   }
   return null
 }
@@ -137,6 +202,14 @@ export function useAccountFingerprint(
 
   const selectedModelMatchedIdentity = computed(() => matchModelInBank(selectedModelId.value, bank.value))
   const selectedModelInBank = computed(() => Boolean(selectedModelMatchedIdentity.value))
+
+  function markUnfinishedSamplesCancelled() {
+    liveSamples.value = liveSamples.value.map((sample) =>
+      sample.state === 'queued' || sample.state === 'running'
+        ? { ...sample, state: 'cancelled' }
+        : sample
+    )
+  }
 
   function abortInFlight() {
     if (streamAbortController) {
@@ -429,6 +502,24 @@ export function useAccountFingerprint(
             sawTerminalEvent = true
             analyzing.value = false
             runError.value = ''
+            markUnfinishedSamplesCancelled()
+            if (event.record) {
+              sseCompletedDuringLoad.delete(event.record.id)
+              sseCompletedDuringLoad.set(event.record.id, event.record)
+              deletedIdsDuringLoad.delete(event.record.id)
+              inspectedRecord.value = event.record
+              if (event.record.samples?.length) {
+                liveSamples.value = event.record.samples
+              }
+              if (recordMatchesActiveFilter(event.record, accountId)) {
+                const existed = history.value.some((item) => item.id === event.record!.id)
+                const withoutDup = history.value.filter((item) => item.id !== event.record!.id)
+                history.value = [event.record, ...withoutDup]
+                if (!existed) {
+                  historyTotal.value += 1
+                }
+              }
+            }
           }
         },
         controller.signal
@@ -466,12 +557,22 @@ export function useAccountFingerprint(
   }
 
   function cancelDetection() {
+    const accountId = activeAccountId.value
+    const epoch = sessionEpoch
+    const wasRunning = running.value || streamAbortController != null
     if (streamAbortController) {
       streamAbortController.abort()
       streamAbortController = null
     }
+    if (wasRunning) {
+      markUnfinishedSamplesCancelled()
+    }
     running.value = false
     analyzing.value = false
+    runError.value = ''
+    if (wasRunning && accountId != null) {
+      void loadHistory(accountId, epoch)
+    }
   }
 
   async function deleteRecord(testId: number) {

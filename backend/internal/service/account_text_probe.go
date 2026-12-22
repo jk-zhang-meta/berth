@@ -52,12 +52,44 @@ func resolvedProbeModelFromError(err error) string {
 
 var (
 	ErrFingerprintAccountBusy        = errors.New("account or proxy is currently at capacity; retry when idle")
+	ErrFingerprintAccountCooldown    = errors.New("account is currently in cooldown (rate limited, overloaded, or temporarily unschedulable)")
 	ErrFingerprintAccountUnavailable = errors.New("account is disabled or unavailable for diagnostic probes")
 	ErrFingerprintCageQuarantined    = errors.New("account cage is quarantined; diagnostic traffic is blocked")
 	ErrFingerprintUnsupportedTarget  = errors.New("platform or model is not supported for text model fingerprint detection")
 	ErrFingerprintUpstreamAuth       = errors.New("upstream authentication or permission rejected")
 	ErrFingerprintUpstreamRateLimit  = errors.New("upstream rate limit reached")
 )
+
+func isAccountTempUnschedulable(account *Account) bool {
+	if account == nil || account.TempUnschedulableUntil == nil {
+		return false
+	}
+	return time.Now().Before(*account.TempUnschedulableUntil)
+}
+
+func checkAccountCooldownForProbe(account *Account) error {
+	if account == nil {
+		return nil
+	}
+	if account.IsRateLimited() {
+		return fmt.Errorf("%w: rate limited until %s", ErrFingerprintAccountCooldown, account.RateLimitResetAt.UTC().Format(time.RFC3339))
+	}
+	if account.IsOverloaded() {
+		return fmt.Errorf("%w: overloaded until %s", ErrFingerprintAccountCooldown, account.OverloadUntil.UTC().Format(time.RFC3339))
+	}
+	if isAccountTempUnschedulable(account) {
+		return fmt.Errorf("%w: temporarily unschedulable until %s", ErrFingerprintAccountCooldown, account.TempUnschedulableUntil.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+func withDiagnosticProbeRequestContext(ctx context.Context, upstreamAccountID int64) context.Context {
+	ctx = WithEdgeOAuthRequestProfile(ctx, EdgeOAuthTLSProfileInferenceH2, nil)
+	if upstreamAccountID > 0 {
+		ctx = WithEdgeOAuthAccountID(ctx, upstreamAccountID)
+	}
+	return ctx
+}
 
 // TextProbeInput specifies one bounded single-turn text challenge executed against an account.
 type TextProbeInput struct {
@@ -70,6 +102,7 @@ type TextProbeInput struct {
 // TextProbeResult holds the clean answer text and execution telemetry for one challenge.
 type TextProbeResult struct {
 	Text                string
+	Refusal             string
 	RequestedModel      string
 	UpstreamModel       string
 	Protocol            string
@@ -86,6 +119,13 @@ type TextProbeResult struct {
 // proxy/TLS profile, and production admission controls without mutating account health state.
 type AccountTextProbeExecutor interface {
 	Run(ctx context.Context, input TextProbeInput) (*TextProbeResult, error)
+}
+
+// AccountTextProbePreflightChecker optionally verifies pre-run eligibility (such as active
+// cooldown on the account or its shadow parent) before a fingerprint run creates a DB record
+// or commits an SSE stream.
+type AccountTextProbePreflightChecker interface {
+	PreflightCheck(ctx context.Context, accountID int64) error
 }
 
 // BerthAccountTextProbe executes isolated text fingerprint probes while enforcing:
@@ -112,6 +152,30 @@ func NewBerthAccountTextProbe(
 	}
 }
 
+// PreflightCheck verifies whether accountID (or its credential-shadow parent) is
+// currently in cooldown before a fingerprint run creates a DB record or starts SSE.
+func (p *BerthAccountTextProbe) PreflightCheck(ctx context.Context, accountID int64) error {
+	if p == nil || p.accountTest == nil || p.accountTest.accountRepo == nil {
+		return nil
+	}
+	account, err := p.accountTest.accountRepo.GetByID(ctx, accountID)
+	if err != nil || account == nil {
+		return nil
+	}
+	if cooldownErr := checkAccountCooldownForProbe(account); cooldownErr != nil {
+		return cooldownErr
+	}
+	if account.IsCredentialShadow() && account.ParentAccountID != nil && *account.ParentAccountID > 0 {
+		parent, pErr := resolveCredentialAccount(ctx, p.accountTest.accountRepo, account)
+		if pErr == nil && parent != nil {
+			if cooldownErr := checkAccountCooldownForProbe(parent); cooldownErr != nil {
+				return fmt.Errorf("parent %w", cooldownErr)
+			}
+		}
+	}
+	return nil
+}
+
 func (p *BerthAccountTextProbe) Run(ctx context.Context, input TextProbeInput) (*TextProbeResult, error) {
 	if p == nil || p.accountTest == nil || p.accountTest.accountRepo == nil {
 		return nil, errors.New("account text probe service is not configured")
@@ -122,6 +186,12 @@ func (p *BerthAccountTextProbe) Run(ctx context.Context, input TextProbeInput) (
 	maxTokens := input.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = fingerprintDefaultMaxTokens
+	}
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, fingerprintPerSampleTimeout)
+		defer cancel()
 	}
 
 	account, err := p.accountTest.accountRepo.GetByID(ctx, input.AccountID)
@@ -136,22 +206,56 @@ func (p *BerthAccountTextProbe) Run(ctx context.Context, input TextProbeInput) (
 		requestedModel = defaultFingerprintModelForAccount(account)
 	}
 
-	if account.Status == StatusDisabled {
-		return nil, withResolvedProbeModel(requestedModel, ErrFingerprintAccountUnavailable)
+	// Allow manual diagnostic probes on active and manually paused ("inactive") accounts,
+	// while blocking accounts in error, disabled, or unknown states.
+	switch account.Status {
+	case StatusActive, "inactive", "":
+		// Allowed for diagnostic probes.
+	default:
+		return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("%w: account status is %q", ErrFingerprintAccountUnavailable, account.Status))
 	}
 	if account.IsTypeSafe() {
 		return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("%w: typesafe accounts use structured non-LLM endpoints", ErrFingerprintUnsupportedTarget))
 	}
 
-	// AccountCage fail-closed gate: quarantined accounts and failed cage lookups must block diagnostic traffic.
+	// Pre-flight & per-sample cooldown guard: abort before acquiring capacity or consuming
+	// upstream quota when the account is rate-limited, overloaded, or temporarily unschedulable.
+	if cooldownErr := checkAccountCooldownForProbe(account); cooldownErr != nil {
+		return nil, withResolvedProbeModel(requestedModel, cooldownErr)
+	}
+
+	// Resolve effective AccountCage owner (Spark shadow inherits parent account's cage).
+	cageAccountID := account.ID
+	var shadowParent *Account
+	if account.IsCredentialShadow() && account.ParentAccountID != nil && *account.ParentAccountID > 0 {
+		cageAccountID = *account.ParentAccountID
+		resolvedParent, pErr := resolveCredentialAccount(ctx, p.accountTest.accountRepo, account)
+		if pErr != nil {
+			return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("%w: %v", ErrFingerprintAccountUnavailable, pErr))
+		}
+		shadowParent = resolvedParent
+		if cooldownErr := checkAccountCooldownForProbe(shadowParent); cooldownErr != nil {
+			return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("parent %w", cooldownErr))
+		}
+	}
+
+	// AccountCage fail-closed gate: any active cage whose gate is not open (quarantined, closed,
+	// checking) or any failed cage lookup must block diagnostic traffic.
+	hasActiveCage := false
 	if p.cageService != nil {
-		cageRow, cageErr := p.cageService.GetActiveCageByAccountID(ctx, account.ID)
+		cageRow, cageErr := p.cageService.GetActiveCageByAccountID(ctx, cageAccountID)
 		if cageErr != nil {
 			if !errors.Is(cageErr, ErrCageNotFound) && !errors.Is(cageErr, sql.ErrNoRows) {
 				return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("%w: account cage verification failed: %v", ErrFingerprintAccountUnavailable, cageErr))
 			}
-		} else if cageRow != nil && cageRow.GateState == CageGateStateQuarantined {
-			return nil, withResolvedProbeModel(requestedModel, ErrFingerprintCageQuarantined)
+		} else if cageRow != nil {
+			hasActiveCage = true
+			if cageRow.GateState != CageGateStateOpen {
+				if cageRow.GateState == CageGateStateQuarantined {
+					return nil, withResolvedProbeModel(requestedModel, ErrFingerprintCageQuarantined)
+				}
+				return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("%w: account cage gate is %s", ErrFingerprintCageQuarantined, cageRow.GateState))
+			}
 		}
 	}
 
@@ -165,13 +269,31 @@ func (p *BerthAccountTextProbe) Run(ctx context.Context, input TextProbeInput) (
 	}
 
 	// Resolve bound proxy strictly fail-closed across ALL providers.
-	proxyURL, proxyErr := resolveRequiredProxyURL(ctx, nil, account.ProxyID, account.Proxy)
+	proxyID := account.ProxyID
+	proxyObj := account.Proxy
+	if shadowParent != nil && (proxyID == nil || *proxyID <= 0) {
+		proxyID = shadowParent.ProxyID
+		proxyObj = shadowParent.Proxy
+	} else if shadowParent != nil && proxyObj == nil && shadowParent.ProxyID != nil && proxyID != nil && *shadowParent.ProxyID == *proxyID {
+		proxyObj = shadowParent.Proxy
+	}
+	proxyURL, proxyErr := resolveRequiredProxyURL(ctx, nil, proxyID, proxyObj)
 	if proxyErr != nil {
 		return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("proxy unavailable: %w", proxyErr))
 	}
+	if hasActiveCage && strings.TrimSpace(proxyURL) == "" {
+		return nil, withResolvedProbeModel(requestedModel, fmt.Errorf("%w: active account cage requires a bound proxy; direct Central egress is blocked", ErrFingerprintAccountUnavailable))
+	}
 
 	// Acquire production account + shadow-parent + proxy capacity before hitting upstream.
-	releaseAdmission, observedConc, admitErr := p.acquireDiagnosticCapacity(ctx, account)
+	capacityAccount := account
+	if proxyID != account.ProxyID || proxyObj != account.Proxy {
+		cp := *account
+		cp.ProxyID = proxyID
+		cp.Proxy = proxyObj
+		capacityAccount = &cp
+	}
+	releaseAdmission, observedConc, admitErr := p.acquireDiagnosticCapacity(ctx, capacityAccount)
 	if admitErr != nil {
 		return nil, withResolvedProbeModel(requestedModel, admitErr)
 	}
@@ -276,6 +398,9 @@ func defaultFingerprintModelForAccount(account *Account) string {
 	if account == nil {
 		return claude.DefaultTestModel
 	}
+	if account.IsOllamaCloud() {
+		return defaultOllamaCloudTestModel(account)
+	}
 	if account.RoutesProtocolByInbound() || account.routesByModel() {
 		if m := account.providerDefaultTestModel(); m != "" {
 			return m
@@ -326,7 +451,7 @@ func (p *BerthAccountTextProbe) dispatchProvider(
 	if account.RoutesProtocolByInbound() {
 		switch account.GetAPIProtocol() {
 		case APIProtocolResponses:
-			return p.probeOpenAI(ctx, account, modelID, prompt, maxTokens, proxyURL, startedAt)
+			return p.probeCNResponses(ctx, account, account.GetMappedModel(modelID), prompt, proxyURL, startedAt)
 		case APIProtocolAnthropic:
 			return p.probeCNAnthropic(ctx, account, modelID, prompt, maxTokens, proxyURL, startedAt)
 		default:
@@ -393,16 +518,13 @@ func (p *BerthAccountTextProbe) probeClaude(
 	proxyURL string,
 	startedAt time.Time,
 ) (*TextProbeResult, error) {
-	testModelID := modelID
-	if account.Type == AccountTypeAPIKey {
-		testModelID = account.GetMappedModel(testModelID)
-	}
 	if account.IsBedrock() {
-		return p.probeBedrock(ctx, account, testModelID, prompt, maxTokens, proxyURL, startedAt)
+		return p.probeBedrock(ctx, account, modelID, prompt, maxTokens, proxyURL, startedAt)
 	}
 	if account.Type == AccountTypeServiceAccount {
-		return p.probeClaudeVertex(ctx, account, testModelID, prompt, maxTokens, proxyURL, startedAt)
+		return p.probeClaudeVertex(ctx, account, modelID, prompt, maxTokens, proxyURL, startedAt)
 	}
+	testModelID := account.GetMappedModel(modelID)
 
 	var authToken, apiURL, promptProfile string
 	isOAuth := account.IsOAuth()
@@ -453,6 +575,7 @@ func (p *BerthAccountTextProbe) probeClaude(
 	if err != nil {
 		return nil, err
 	}
+	req = req.WithContext(withDiagnosticProbeRequestContext(req.Context(), account.ID))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("anthropic-version", "2023-06-01")
@@ -460,7 +583,7 @@ func (p *BerthAccountTextProbe) probeClaude(
 		req.Header.Set(key, value)
 	}
 	if isOAuth {
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
+		req.Header.Set("anthropic-beta", strings.Join(claude.FullClaudeCodeMimicryBetas(), ","))
 		req.Header.Set("Authorization", "Bearer "+authToken)
 	} else {
 		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
@@ -526,6 +649,7 @@ func (p *BerthAccountTextProbe) probeClaudeVertex(
 	if err != nil {
 		return nil, err
 	}
+	req = req.WithContext(withDiagnosticProbeRequestContext(req.Context(), account.ID))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -581,6 +705,7 @@ func (p *BerthAccountTextProbe) probeBedrock(
 	if err != nil {
 		return nil, err
 	}
+	req = req.WithContext(withDiagnosticProbeRequestContext(req.Context(), account.ID))
 	req.Header.Set("Content-Type", "application/json")
 	if account.IsBedrockAPIKey() {
 		apiKey := account.GetCredential("api_key")
@@ -674,6 +799,7 @@ func (p *BerthAccountTextProbe) probeCNAnthropic(
 	if err != nil {
 		return nil, err
 	}
+	req = req.WithContext(withDiagnosticProbeRequestContext(req.Context(), account.ID))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("anthropic-version", "2023-06-01")
@@ -728,7 +854,31 @@ func (p *BerthAccountTextProbe) probeOpenAI(
 
 	var authToken, apiURL string
 	var isOAuth bool
-	if credentialAccount.IsOAuth() {
+	var isSIWC bool
+	if credentialAccount.IsOpenAISIWC() {
+		isSIWC = true
+		if p.accountTest.openAITokenProvider != nil {
+			tok, err := p.accountTest.openAITokenProvider.GetAccessToken(ctx, credentialAccount)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrFingerprintUpstreamAuth, err)
+			}
+			authToken = strings.TrimSpace(tok)
+		} else {
+			authToken = strings.TrimSpace(credentialAccount.GetOpenAIAccessToken())
+		}
+		if authToken == "" {
+			return nil, fmt.Errorf("%w: no OpenAI access token available", ErrFingerprintUpstreamAuth)
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = "https://api.openai.com"
+		}
+		normalizedBaseURL, err := p.accountTest.validateUpstreamBaseURL(baseURL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid base URL: %w", err)
+		}
+		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
+	} else if credentialAccount.IsOAuth() {
 		isOAuth = true
 		if !credentialAccount.IsOpenAIAgentIdentity() {
 			if p.accountTest.openAITokenProvider != nil {
@@ -759,7 +909,7 @@ func (p *BerthAccountTextProbe) probeOpenAI(
 			return nil, fmt.Errorf("invalid base URL: %w", err)
 		}
 		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
-			return p.probeOpenAIChatCompletions(ctx, account, testModelID, prompt, normalizedBaseURL, authToken, proxyURL, startedAt)
+			return p.probeOpenAIChatCompletions(ctx, credentialAccount, testModelID, prompt, normalizedBaseURL, authToken, proxyURL, startedAt)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	} else {
@@ -770,6 +920,8 @@ func (p *BerthAccountTextProbe) probeOpenAI(
 	if isOAuth {
 		upstreamModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
+	officialAPIKey := isOfficialOpenAIAPIKeyAccount(credentialAccount) || (credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL))
+
 	// Per Dubias sdk/go/request.go, Responses payloads omit max_output_tokens so reasoning models
 	// do not exhaust a shared token budget before emitting the 300-number answer sequence.
 	payload := map[string]any{
@@ -787,8 +939,12 @@ func (p *BerthAccountTextProbe) probeOpenAI(
 	}
 	promptProfile := "direct_user"
 	if isOAuth {
-		// ChatGPT Codex internal Responses endpoint requires non-empty instructions.
-		payload["instructions"] = openai.DefaultInstructions
+		// ChatGPT Codex internal Responses endpoint requires non-empty model-family instructions.
+		instructions := strings.TrimSpace(openai.CodexBaseInstructionsForModel(upstreamModelID))
+		if instructions == "" {
+			instructions = openai.DefaultInstructions
+		}
+		payload["instructions"] = instructions
 		promptProfile = "openai_codex_oauth"
 	}
 	payloadBytes, _ := json.Marshal(payload)
@@ -797,10 +953,14 @@ func (p *BerthAccountTextProbe) probeOpenAI(
 	if err != nil {
 		return nil, err
 	}
-	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	req = req.WithContext(withDiagnosticProbeRequestContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI), credentialAccount.ID))
 	req.Header.Set("Content-Type", "application/json")
-	if !isOAuth {
-		applyOpenAICodexProbeHeaders(req.Header)
+	if isSIWC {
+		req.Header.Set("Accept", "text/event-stream")
+	} else if !isOAuth {
+		if !officialAPIKey {
+			applyOpenAICodexProbeHeaders(req.Header)
+		}
 		req.Header.Set("Accept", "text/event-stream")
 	}
 	if credentialAccount.IsOpenAIAgentIdentity() {
@@ -834,7 +994,7 @@ func (p *BerthAccountTextProbe) probeOpenAI(
 	}
 	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	resp, err := p.accountTest.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
+	resp, err := p.accountTest.doOpenAIAccountTestUpstream(req, proxyURL, credentialAccount, true)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -860,11 +1020,20 @@ func (p *BerthAccountTextProbe) probeCNResponses(
 	proxyURL string,
 	startedAt time.Time,
 ) (*TextProbeResult, error) {
+	if isUnsupportedFingerprintModel(testModelID) {
+		return nil, fmt.Errorf("%w: %s is a non-text model", ErrFingerprintUnsupportedTarget, testModelID)
+	}
 	authToken := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if authToken == "" {
 		return nil, fmt.Errorf("%w: no API key available", ErrFingerprintUpstreamAuth)
 	}
-	baseURL, err := p.accountTest.validateUpstreamBaseURL(account.GetCNProtocolBaseURL(APIProtocolResponses))
+	rawBaseURL := strings.TrimSpace(account.GetOpenAIBaseURL())
+	if account.IsAdaptiveAPIProtocol() || account.routesByModel() || rawBaseURL == "" {
+		if cnURL := strings.TrimSpace(account.GetCNProtocolBaseURL(APIProtocolResponses)); cnURL != "" {
+			rawBaseURL = cnURL
+		}
+	}
+	baseURL, err := p.accountTest.validateUpstreamBaseURL(rawBaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid Responses base URL: %w", err)
 	}
@@ -889,7 +1058,7 @@ func (p *BerthAccountTextProbe) probeCNResponses(
 	if err != nil {
 		return nil, err
 	}
-	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	req = req.WithContext(withDiagnosticProbeRequestContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI), account.ID))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+authToken)
@@ -956,7 +1125,7 @@ func (p *BerthAccountTextProbe) probeOpenAIChatCompletions(
 	if err != nil {
 		return nil, err
 	}
-	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	req = req.WithContext(withDiagnosticProbeRequestContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI), account.ID))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+authToken)
@@ -1017,6 +1186,7 @@ func (p *BerthAccountTextProbe) probeGrok(
 	if err != nil {
 		return nil, err
 	}
+	req = req.WithContext(withDiagnosticProbeRequestContext(req.Context(), account.ID))
 	p.accountTest.applyGrokTestRequestHeaders(req, account, authToken, "application/json, text/event-stream")
 
 	resp, err := p.accountTest.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
@@ -1054,15 +1224,15 @@ func (p *BerthAccountTextProbe) probeGemini(
 			}
 		}
 	}
+	// Per Dubias sdk/go/request.go, Gemini payloads intentionally omit maxOutputTokens
+	// so Gemini 2.5/3/4 thinking models do not exhaust a shared thinking+output budget
+	// before emitting the 300-number answer sequence.
 	payloadMap := map[string]any{
 		"contents": []map[string]any{
 			{
 				"role":  "user",
 				"parts": []map[string]any{{"text": prompt}},
 			},
-		},
-		"generationConfig": map[string]any{
-			"maxOutputTokens": maxTokens,
 		},
 	}
 	payloadBytes, _ := json.Marshal(payloadMap)
@@ -1082,6 +1252,7 @@ func (p *BerthAccountTextProbe) probeGemini(
 	if err != nil {
 		return nil, err
 	}
+	req = req.WithContext(withDiagnosticProbeRequestContext(req.Context(), account.ID))
 
 	resp, err := p.accountTest.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, p.accountTest.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
@@ -1129,15 +1300,14 @@ func (p *BerthAccountTextProbe) probeAntigravity(
 
 	var requestBody []byte
 	if shouldUseAntigravityGeminiTestRequest(modelID, mappedModel) {
+		// Omit maxOutputTokens (matching Dubias SDK) so Antigravity Gemini thinking models
+		// do not exhaust a shared thinking+output budget before emitting 300+ numbers.
 		inner := map[string]any{
 			"contents": []map[string]any{
 				{"role": "user", "parts": []map[string]any{{"text": prompt}}},
 			},
 			"systemInstruction": map[string]any{
 				"parts": []map[string]any{{"text": antigravity.GetDefaultIdentityPatch()}},
-			},
-			"generationConfig": map[string]any{
-				"maxOutputTokens": maxTokens,
 			},
 		}
 		innerBytes, _ := json.Marshal(inner)
@@ -1149,7 +1319,7 @@ func (p *BerthAccountTextProbe) probeAntigravity(
 			Messages: []antigravity.ClaudeMessage{
 				{Role: "user", Content: json.RawMessage(contentJSON)},
 			},
-			MaxTokens: maxTokens,
+			MaxTokens: 0,
 			Stream:    false,
 		}
 		requestBody, err = antigravity.TransformClaudeToGemini(claudeReq, projectID, mappedModel)
@@ -1166,6 +1336,7 @@ func (p *BerthAccountTextProbe) probeAntigravity(
 	if err != nil {
 		return nil, err
 	}
+	upstreamReq = upstreamReq.WithContext(withDiagnosticProbeRequestContext(upstreamReq.Context(), account.ID))
 
 	resp, err := p.accountTest.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
@@ -1470,14 +1641,62 @@ func consumeClaudeFingerprintSSE(body io.Reader, startedAt time.Time) (*TextProb
 	}, nil
 }
 
+func extractOpenAIResponsesOutputItem(item map[string]any, textBuf, refusalBuf *strings.Builder) bool {
+	if item == nil {
+		return false
+	}
+	if itemType, _ := item["type"].(string); strings.EqualFold(strings.TrimSpace(itemType), "reasoning") {
+		return false
+	}
+	content, ok := item["content"].([]any)
+	if !ok {
+		return false
+	}
+	truncated := false
+	for _, rawPart := range content {
+		part, ok := rawPart.(map[string]any)
+		if !ok {
+			continue
+		}
+		partType, _ := part["type"].(string)
+		switch strings.ToLower(strings.TrimSpace(partType)) {
+		case "output_text", "text", "":
+			if text, ok := part["text"].(string); ok && text != "" {
+				if appendBoundedText(textBuf, text) {
+					truncated = true
+				}
+			}
+		case "refusal":
+			if ref, ok := part["refusal"].(string); ok && ref != "" {
+				appendBoundedText(refusalBuf, ref)
+			} else if text, ok := part["text"].(string); ok && text != "" {
+				appendBoundedText(refusalBuf, text)
+			}
+		}
+	}
+	return truncated
+}
+
 // consumeOpenAIResponsesFingerprintSSE requires response.completed/done with explicit status="completed",
-// bounds raw stream/line sizes, and reads only response.output_text.delta chunks.
+// bounds raw stream/line sizes, reads response.output_text.delta chunks with safe fallback to
+// response.output_text.done / response.output_item.done / response.completed when deltas are absent,
+// and detects refusal payloads cleanly.
 func consumeOpenAIResponsesFingerprintSSE(body io.Reader, startedAt time.Time) (*TextProbeResult, error) {
 	reader := newBoundedSSEReader(body)
 	var sb strings.Builder
+	var doneTextBuf strings.Builder
+	var itemDoneTextBuf strings.Builder
+	var completedTextBuf strings.Builder
+	var refusalDeltaBuf strings.Builder
+	var refusalDoneBuf strings.Builder
+	var itemDoneRefusalBuf strings.Builder
+	var completedRefusalBuf strings.Builder
 	var firstByteMs *int64
 	seenCompleted := false
 	truncated := false
+	doneTruncated := false
+	itemDoneTruncated := false
+	completedTruncated := false
 	finishReason := ""
 
 	for {
@@ -1501,6 +1720,26 @@ func consumeOpenAIResponsesFingerprintSSE(body io.Reader, startedAt time.Time) (
 							truncated = true
 						}
 					}
+				case "response.output_text.done":
+					if text, ok := data["text"].(string); ok && text != "" {
+						if appendBoundedText(&doneTextBuf, text) {
+							doneTruncated = true
+						}
+					}
+				case "response.output_item.done":
+					if item, ok := data["item"].(map[string]any); ok {
+						if extractOpenAIResponsesOutputItem(item, &itemDoneTextBuf, &itemDoneRefusalBuf) {
+							itemDoneTruncated = true
+						}
+					}
+				case "response.refusal.delta":
+					if delta, ok := data["delta"].(string); ok && delta != "" {
+						appendBoundedText(&refusalDeltaBuf, delta)
+					}
+				case "response.refusal.done":
+					if refusal, ok := data["refusal"].(string); ok && refusal != "" {
+						appendBoundedText(&refusalDoneBuf, refusal)
+					}
 				case "response.incomplete":
 					truncated = true
 					finishReason = "incomplete"
@@ -1509,6 +1748,15 @@ func consumeOpenAIResponsesFingerprintSSE(body io.Reader, startedAt time.Time) (
 					st := ""
 					if respObj, ok := data["response"].(map[string]any); ok {
 						st, _ = respObj["status"].(string)
+						if outputItems, ok := respObj["output"].([]any); ok {
+							for _, rawItem := range outputItems {
+								if item, ok := rawItem.(map[string]any); ok {
+									if extractOpenAIResponsesOutputItem(item, &completedTextBuf, &completedRefusalBuf) {
+										completedTruncated = true
+									}
+								}
+							}
+						}
 					}
 					st = strings.TrimSpace(st)
 					if strings.EqualFold(st, "completed") {
@@ -1578,14 +1826,46 @@ func consumeOpenAIResponsesFingerprintSSE(body io.Reader, startedAt time.Time) (
 		}
 	}
 
+	finalText := sb.String()
+	if finalText == "" {
+		switch {
+		case doneTextBuf.Len() > 0:
+			finalText = doneTextBuf.String()
+			truncated = truncated || doneTruncated
+		case itemDoneTextBuf.Len() > 0:
+			finalText = itemDoneTextBuf.String()
+			truncated = truncated || itemDoneTruncated
+		case completedTextBuf.Len() > 0:
+			finalText = completedTextBuf.String()
+			truncated = truncated || completedTruncated
+		}
+	}
+
+	finalRefusal := refusalDeltaBuf.String()
+	if strings.TrimSpace(finalRefusal) == "" {
+		switch {
+		case refusalDoneBuf.Len() > 0:
+			finalRefusal = refusalDoneBuf.String()
+		case itemDoneRefusalBuf.Len() > 0:
+			finalRefusal = itemDoneRefusalBuf.String()
+		case completedRefusalBuf.Len() > 0:
+			finalRefusal = completedRefusalBuf.String()
+		}
+	}
+
 	if !seenCompleted {
 		truncated = true
 		if finishReason == "" {
 			finishReason = "premature_eof"
 		}
 	}
+	if strings.TrimSpace(finalText) == "" && strings.TrimSpace(finalRefusal) != "" {
+		truncated = true
+		finishReason = "refusal"
+	}
 	return &TextProbeResult{
-		Text:         sb.String(),
+		Text:         finalText,
+		Refusal:      strings.TrimSpace(finalRefusal),
 		FinishReason: finishReason,
 		FirstByteMs:  firstByteMs,
 		DurationMs:   time.Since(startedAt).Milliseconds(),
@@ -1593,11 +1873,109 @@ func consumeOpenAIResponsesFingerprintSSE(body io.Reader, startedAt time.Time) (
 	}, nil
 }
 
-// consumeChatCompletionsFingerprintSSE extracts only delta.content (excluding reasoning_content/tool_calls),
-// bounds raw stream/line sizes, and requires explicit finish_reason="stop".
+// inlineThinkFilter strips case-insensitive <think>...</think> blocks incrementally across
+// SSE delta chunks so inline reasoning scratchpads never pollute number extraction or consume
+// the bounded response buffer. Unclosed <think> blocks are discarded through EOF.
+type inlineThinkFilter struct {
+	inThink bool
+	pending string
+}
+
+// asciiLower lowercases only ASCII A-Z bytes so byte length and offsets stay
+// identical to s even when s contains Unicode runes whose Unicode lowercase
+// expands UTF-8 byte length (e.g., 'Ⱥ' -> 'ⱥ').
+func asciiLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+func (f *inlineThinkFilter) Write(chunk string) string {
+	if chunk == "" {
+		return ""
+	}
+	data := f.pending + chunk
+	f.pending = ""
+	var out strings.Builder
+	for len(data) > 0 {
+		lower := asciiLower(data)
+		if !f.inThink {
+			idx := strings.Index(lower, "<think>")
+			if idx >= 0 {
+				out.WriteString(data[:idx])
+				data = data[idx+len("<think>"):]
+				f.inThink = true
+				continue
+			}
+			hold := partialTagSuffixLen(lower, "<think>")
+			if hold > 0 {
+				out.WriteString(data[:len(data)-hold])
+				f.pending = data[len(data)-hold:]
+			} else {
+				out.WriteString(data)
+			}
+			break
+		}
+		idx := strings.Index(lower, "</think>")
+		if idx >= 0 {
+			data = data[idx+len("</think>"):]
+			f.inThink = false
+			continue
+		}
+		hold := partialTagSuffixLen(lower, "</think>")
+		if hold > 0 {
+			f.pending = data[len(data)-hold:]
+		}
+		break
+	}
+	return out.String()
+}
+
+func (f *inlineThinkFilter) Flush() string {
+	if f.inThink {
+		f.pending = ""
+		return ""
+	}
+	rem := f.pending
+	f.pending = ""
+	return rem
+}
+
+func partialTagSuffixLen(lower, tag string) int {
+	maxLen := len(tag) - 1
+	if len(lower) < maxLen {
+		maxLen = len(lower)
+	}
+	for n := maxLen; n > 0; n-- {
+		if strings.HasSuffix(lower, tag[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+// consumeChatCompletionsFingerprintSSE extracts only delta.content (excluding reasoning_content/tool_calls
+// and inline <think>...</think> scratchpads), detects refusals, bounds raw stream/line sizes,
+// and requires explicit finish_reason="stop".
 func consumeChatCompletionsFingerprintSSE(body io.Reader, startedAt time.Time) (*TextProbeResult, error) {
 	reader := newBoundedSSEReader(body)
 	var sb strings.Builder
+	var refusalBuf strings.Builder
+	var thinkFilter inlineThinkFilter
 	var firstByteMs *int64
 	seenDone := false
 	finishReason := ""
@@ -1632,15 +2010,25 @@ func consumeChatCompletionsFingerprintSSE(body io.Reader, startedAt time.Time) (
 					if ch, ok := choices[0].(map[string]any); ok {
 						if delta, ok := ch["delta"].(map[string]any); ok {
 							if text, ok := delta["content"].(string); ok && text != "" {
-								if appendBoundedText(&sb, text) {
+								filtered := thinkFilter.Write(text)
+								if appendBoundedText(&sb, filtered) {
 									truncated = true
 								}
 							}
-						} else if msg, ok := ch["message"].(map[string]any); ok && sb.Len() == 0 {
-							if text, ok := msg["content"].(string); ok && text != "" {
-								if appendBoundedText(&sb, text) {
-									truncated = true
+							if ref, ok := delta["refusal"].(string); ok && ref != "" {
+								appendBoundedText(&refusalBuf, ref)
+							}
+						} else if msg, ok := ch["message"].(map[string]any); ok {
+							if sb.Len() == 0 {
+								if text, ok := msg["content"].(string); ok && text != "" {
+									filtered := thinkFilter.Write(text)
+									if appendBoundedText(&sb, filtered) {
+										truncated = true
+									}
 								}
+							}
+							if ref, ok := msg["refusal"].(string); ok && ref != "" {
+								appendBoundedText(&refusalBuf, ref)
 							}
 						}
 						if fr, ok := ch["finish_reason"].(string); ok && fr != "" {
@@ -1658,6 +2046,13 @@ func consumeChatCompletionsFingerprintSSE(body io.Reader, startedAt time.Time) (
 		}
 	}
 
+	if tail := thinkFilter.Flush(); tail != "" {
+		if appendBoundedText(&sb, tail) {
+			truncated = true
+		}
+	}
+
+	finalRefusal := strings.TrimSpace(refusalBuf.String())
 	if !seenDone && finishReason == "" {
 		truncated = true
 		finishReason = "premature_eof"
@@ -1667,8 +2062,13 @@ func consumeChatCompletionsFingerprintSSE(body io.Reader, startedAt time.Time) (
 			finishReason = "missing_finish_reason"
 		}
 	}
+	if strings.TrimSpace(sb.String()) == "" && finalRefusal != "" {
+		truncated = true
+		finishReason = "refusal"
+	}
 	return &TextProbeResult{
 		Text:         sb.String(),
+		Refusal:      finalRefusal,
 		FinishReason: finishReason,
 		FirstByteMs:  firstByteMs,
 		DurationMs:   time.Since(startedAt).Milliseconds(),

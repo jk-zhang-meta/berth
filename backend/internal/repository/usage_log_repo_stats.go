@@ -431,6 +431,7 @@ func (r *usageLogRepository) GetAccountUpstreamErrorCountsBatch(ctx context.Cont
 			result[accountID] = 0
 		}
 	}
+	r.mergeEdgeGrantUpstreamErrorCountsBatch(ctx, accountIDs, startTime, result)
 	return result, nil
 }
 

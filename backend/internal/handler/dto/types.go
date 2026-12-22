@@ -361,20 +361,20 @@ type AccountListItem struct {
 	OllamaCloudUsage  *service.OllamaCloudUsageState `json:"ollama_cloud_usage,omitempty"`
 	OpenCodeGoUsage   *service.OpenCodeGoUsageState  `json:"opencode_go_usage,omitempty"`
 
-	ProxyID                 *int64     `json:"proxy_id"`
-	ProxyFallbackOriginID   *int64     `json:"proxy_fallback_origin_id"`
-	ProxyFallbackOriginName *string    `json:"proxy_fallback_origin_name,omitempty"`
-	Concurrency             int        `json:"concurrency"`
-	LoadFactor              *int       `json:"load_factor,omitempty"`
-	Priority                int        `json:"priority"`
-	RateMultiplier          float64    `json:"rate_multiplier"`
-	Status                  string     `json:"status"`
-	ErrorMessage            string     `json:"error_message"`
-	LastUsedAt              *time.Time `json:"last_used_at"`
-	ExpiresAt               *int64     `json:"expires_at"`
-	AutoPauseOnExpired      bool       `json:"auto_pause_on_expired"`
-	CreatedAt               time.Time  `json:"created_at"`
-	UpdatedAt               time.Time  `json:"updated_at"`
+	ProxyID                 *int64                             `json:"proxy_id"`
+	ProxyFallbackOriginID   *int64                             `json:"proxy_fallback_origin_id"`
+	ProxyFallbackOriginName *string                            `json:"proxy_fallback_origin_name,omitempty"`
+	Concurrency             int                                `json:"concurrency"`
+	LoadFactor              *int                               `json:"load_factor,omitempty"`
+	Priority                int                                `json:"priority"`
+	RateMultiplier          float64                            `json:"rate_multiplier"`
+	Status                  string                             `json:"status"`
+	ErrorMessage            string                             `json:"error_message"`
+	LastUsedAt              *time.Time                         `json:"last_used_at"`
+	ExpiresAt               *int64                             `json:"expires_at"`
+	AutoPauseOnExpired      bool                               `json:"auto_pause_on_expired"`
+	CreatedAt               time.Time                          `json:"created_at"`
+	UpdatedAt               time.Time                          `json:"updated_at"`
 	OwnerUserID             int64                              `json:"owner_user_id,omitempty"`
 	OwnerLabel              string                             `json:"owner_label,omitempty"`
 	FirstTokenMs            *int64                             `json:"first_token_ms,omitempty"`
@@ -477,6 +477,7 @@ type Proxy struct {
 	Concurrency    int        `json:"concurrency"`
 	CurrentRPM     int        `json:"current_rpm"`
 	ExitVerified   bool       `json:"exit_verified"`
+	CountryCode    string     `json:"country_code,omitempty"`
 	IsRental       bool       `json:"is_rental,omitempty"`
 	RentalOrderID  *int64     `json:"rental_order_id,omitempty"`
 	IsEdgeLanding  bool       `json:"is_edge_landing,omitempty"`

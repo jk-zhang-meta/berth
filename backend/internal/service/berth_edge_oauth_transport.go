@@ -23,11 +23,39 @@ const (
 	EdgeOAuthTLSProfileClaudeH1NoALPNClassic = "claude_oauth_h1_no_alpn_classic"
 	EdgeOAuthTLSProfileOpenAIH1              = "openai_oauth_h1"
 	EdgeOAuthTLSProfileAntigravityH1         = "antigravity_oauth_h1"
+	EdgeOAuthTLSProfileInferenceH2           = "default_h2_pq"
 
-	edgeInternalHostSuffix  = ".edge.internal"
-	maxEdgeOAuthRequestBody = 4 * 1024 * 1024
-	defaultEdgeOAuthTimeout = 35 * time.Second
+	edgeInternalHostSuffix        = ".edge.internal"
+	maxEdgeOAuthRequestBody       = 4 * 1024 * 1024
+	defaultEdgeOAuthTimeout       = 35 * time.Second
+	defaultEdgeOAuthTaskTimeoutMs = int64(25_000)
+	minEdgeOAuthTaskTimeoutMs     = int64(2_000)
+	maxEdgeOAuthTaskTimeoutMs     = int64(115_000)
+	edgeOAuthDeliveryMargin       = 2 * time.Second
+	edgeOAuthMarginThreshold      = 4 * time.Second
 )
+
+func deriveEdgeOAuthTaskTimeoutMs(ctx context.Context) int64 {
+	if ctx == nil {
+		return defaultEdgeOAuthTaskTimeoutMs
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return defaultEdgeOAuthTaskTimeoutMs
+	}
+	remaining := time.Until(deadline)
+	if remaining > edgeOAuthMarginThreshold {
+		remaining -= edgeOAuthDeliveryMargin
+	}
+	ms := remaining.Milliseconds()
+	if ms < minEdgeOAuthTaskTimeoutMs {
+		return minEdgeOAuthTaskTimeoutMs
+	}
+	if ms > maxEdgeOAuthTaskTimeoutMs {
+		return maxEdgeOAuthTaskTimeoutMs
+	}
+	return ms
+}
 
 func edgeOAuthProfileSuppressesAcceptLanguage(tlsProfile string) bool {
 	switch strings.ToLower(strings.TrimSpace(tlsProfile)) {
@@ -429,6 +457,7 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		}
 	}
 
+	hasCallerAcceptLanguage := false
 	headers := make(map[string]string, len(req.Header))
 	for k, vals := range req.Header {
 		if len(vals) == 0 {
@@ -438,6 +467,9 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		if lk == "host" || lk == "content-length" || lk == "connection" {
 			continue
 		}
+		if lk == "accept-language" {
+			hasCallerAcceptLanguage = true
+		}
 		if lk == "cookie" {
 			headers[k] = strings.Join(vals, "; ")
 		} else {
@@ -446,9 +478,17 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 	}
 
 	wireAcceptLanguage := cageLocale
-	if edgeOAuthProfileSuppressesAcceptLanguage(tlsProfile) {
+	if edgeOAuthProfileSuppressesAcceptLanguage(tlsProfile) || hasCallerAcceptLanguage {
 		wireAcceptLanguage = ""
 	}
+
+	deadlineCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		if _, reqHasDeadline := req.Context().Deadline(); reqHasDeadline {
+			deadlineCtx = req.Context()
+		}
+	}
+	timeoutMs := deriveEdgeOAuthTaskTimeoutMs(deadlineCtx)
 
 	task := s.EnqueueOAuthTask(EdgeOAuthTask{
 		NodeID:          targetNode.ID,
@@ -457,6 +497,7 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		AcceptLanguage:  wireAcceptLanguage,
 		TLSProfile:      tlsProfile,
 		HeaderOrder:     headerOrder,
+		TimeoutMs:       timeoutMs,
 		Kind:            "oauth_exchange",
 		TargetURL:       req.URL.String(),
 		Method:          req.Method,

@@ -3,6 +3,7 @@ package repository
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,6 @@ import (
 	"github.com/jk-zhang-meta/berth/internal/pkg/xai"
 	"github.com/jk-zhang-meta/berth/internal/service"
 	"github.com/jk-zhang-meta/berth/internal/util/logredact"
-	"github.com/imroc/req/v3"
 )
 
 type grokOAuthClient struct {
@@ -28,12 +28,13 @@ type grokOAuthClient struct {
 }
 
 const (
-	accountsBaseURL      = "https://accounts.x.ai"
-	loginRPCEndpoint     = accountsBaseURL + "/api/rpc"
-	turnstileWebsiteURL  = accountsBaseURL
-	turnstileWebsiteKey  = "0x4AAAAAAAhr9JGVDZbrZOo0"
-	yesCaptchaCreateTask = "https://api.yescaptcha.com/createTask"
-	yesCaptchaGetResult  = "https://api.yescaptcha.com/getTaskResult"
+	accountsBaseURL           = "https://accounts.x.ai"
+	loginRPCEndpoint          = accountsBaseURL + "/api/rpc"
+	turnstileWebsiteURL       = accountsBaseURL
+	turnstileWebsiteKey       = "0x4AAAAAAAhr9JGVDZbrZOo0"
+	yesCaptchaCreateTask      = "https://api.yescaptcha.com/createTask"
+	yesCaptchaGetResult       = "https://api.yescaptcha.com/getTaskResult"
+	grokOAuthMaxResponseBytes = 2 << 20 // 2 MiB
 )
 
 func NewGrokOAuthClient() service.GrokOAuthClient {
@@ -52,13 +53,14 @@ func isGrokEdgeDataPlaneStrict() bool {
 }
 
 func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	httpClient, cleanup, err := createGrokOAuthHTTPClient(proxyURL, 60*time.Second)
 	if err != nil {
 		if errors.Is(err, service.ErrCentralDirectEgressBlocked) {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", service.ErrRefreshPreSend, err)
 		}
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err).WithCause(err)
+		return nil, fmt.Errorf("%w: %w", service.ErrRefreshPreSend, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err).WithCause(err))
 	}
+	defer cleanup()
 
 	clientID = strings.TrimSpace(clientID)
 	if clientID == "" {
@@ -72,36 +74,50 @@ func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, 
 	formData.Set("redirect_uri", xai.EffectiveRedirectURI(redirectURI))
 	formData.Set("code_verifier", codeVerifier)
 
-	var tokenResp xai.TokenResponse
-	resp, err := client.R().
-		SetContext(ctx).
-		SetHeader("User-Agent", xai.CLIUserAgent(xai.ResolveCLIVersion())).
-		SetFormDataFromValues(formData).
-		SetSuccessResult(&tokenResp).
-		Post(c.tokenURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(formData.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", service.ErrRefreshPreSend, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP request: %v", err).WithCause(err))
+	}
+	req.GetBody = nil
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", xai.CLIUserAgent(xai.ResolveCLIVersion()))
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "request failed"), err)
 	}
-	if !resp.IsSuccessState() {
-		statusErr := grokOAuthStatusError("GROK_OAUTH_TOKEN_EXCHANGE_FAILED", "token exchange failed", resp)
-		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+	defer func() { _ = resp.Body.Close() }()
+
+	body, readErr := readBoundedOAuthBody(resp.Body, grokOAuthMaxResponseBytes)
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: %w", infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "read response failed"), readErr)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		statusErr := grokOAuthStatusError("GROK_OAUTH_TOKEN_EXCHANGE_FAILED", "token exchange failed", resp.StatusCode, body)
+		if resp.StatusCode == http.StatusTooManyRequests {
 			if cooldownErr := service.ParseRetryAfterCooldown(resp.StatusCode, resp.Header, statusErr); cooldownErr != nil {
 				return nil, cooldownErr
 			}
 		}
 		return nil, statusErr
 	}
+	var tokenResp xai.TokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_TOKEN_EXCHANGE_FAILED", "decode token exchange response: %v", err).WithCause(err)
+	}
 	return &tokenResp, nil
 }
 
 func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	httpClient, cleanup, err := createGrokOAuthHTTPClient(proxyURL, 60*time.Second)
 	if err != nil {
 		if errors.Is(err, service.ErrCentralDirectEgressBlocked) {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", service.ErrRefreshPreSend, err)
 		}
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err).WithCause(err)
+		return nil, fmt.Errorf("%w: %w", service.ErrRefreshPreSend, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err).WithCause(err))
 	}
+	defer cleanup()
 
 	clientID = strings.TrimSpace(clientID)
 	if clientID == "" {
@@ -113,24 +129,37 @@ func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyU
 	formData.Set("client_id", clientID)
 	formData.Set("refresh_token", refreshToken)
 
-	var tokenResp xai.TokenResponse
-	resp, err := client.R().
-		SetContext(ctx).
-		SetHeader("User-Agent", xai.CLIUserAgent(xai.ResolveCLIVersion())).
-		SetFormDataFromValues(formData).
-		SetSuccessResult(&tokenResp).
-		Post(c.tokenURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(formData.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", service.ErrRefreshPreSend, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP request: %v", err).WithCause(err))
+	}
+	req.GetBody = nil
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", xai.CLIUserAgent(xai.ResolveCLIVersion()))
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "request failed"), err)
 	}
-	if !resp.IsSuccessState() {
-		statusErr := grokOAuthStatusError("GROK_OAUTH_TOKEN_REFRESH_FAILED", "token refresh failed", resp)
-		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+	defer func() { _ = resp.Body.Close() }()
+
+	body, readErr := readBoundedOAuthBody(resp.Body, grokOAuthMaxResponseBytes)
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: %w", infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "read response failed"), readErr)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		statusErr := grokOAuthStatusError("GROK_OAUTH_TOKEN_REFRESH_FAILED", "token refresh failed", resp.StatusCode, body)
+		if resp.StatusCode == http.StatusTooManyRequests {
 			if cooldownErr := service.ParseRetryAfterCooldown(resp.StatusCode, resp.Header, statusErr); cooldownErr != nil {
 				return nil, cooldownErr
 			}
 		}
 		return nil, statusErr
+	}
+	var tokenResp xai.TokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_TOKEN_REFRESH_FAILED", "decode token refresh response: %v", err).WithCause(err)
 	}
 	return &tokenResp, nil
 }
@@ -138,13 +167,14 @@ func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyU
 // LoginWithPassword authenticates against accounts.x.ai and returns an ephemeral SSO cookie.
 // Password and SSO must never be written to account credentials or logs.
 func (c *grokOAuthClient) LoginWithPassword(ctx context.Context, email, password, proxyURL string) (*service.GrokPasswordLoginResult, error) {
-	httpClient, err := createGrokHTTPClient(proxyURL, true)
+	httpClient, cleanup, err := createGrokHTTPClient(proxyURL, true)
 	if err != nil {
 		if errors.Is(err, service.ErrCentralDirectEgressBlocked) {
 			return nil, err
 		}
 		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err).WithCause(err)
 	}
+	defer cleanup()
 	turnstileToken, err := solveTurnstile(ctx)
 	if err != nil {
 		return nil, err
@@ -181,18 +211,64 @@ func (c *grokOAuthClient) ConvertSSOToBuild(ctx context.Context, ssoToken, proxy
 	return tokenResp, nil
 }
 
-func createGrokReqClient(proxyURL string) (*req.Client, error) {
-	trimmed, _, err := proxyurl.Parse(proxyURL)
+func readBoundedOAuthBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if trimmed == "" && isGrokEdgeDataPlaneStrict() {
-		return nil, service.ErrCentralDirectEgressBlocked
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("oauth response body exceeds %d bytes", maxBytes)
 	}
-	return getSharedReqClient(reqClientOptions{
-		ProxyURL: trimmed,
-		Timeout:  60 * time.Second,
-	})
+	return data, nil
+}
+
+func createGrokOAuthHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, func(), error) {
+	trimmed, parsed, err := proxyurl.Parse(proxyURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if edgeRT := service.NewEdgeLandingRoundTripper(trimmed); edgeRT != nil {
+		return &http.Client{
+			Transport:     edgeRT,
+			Timeout:       timeout,
+			CheckRedirect: noRedirect,
+		}, func() {}, nil
+	}
+	if trimmed == "" && isGrokEdgeDataPlaneStrict() {
+		return nil, nil, service.ErrCentralDirectEgressBlocked
+	}
+	var http1Only http.Protocols
+	http1Only.SetHTTP1(true)
+	tr := &http.Transport{
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+		Protocols:             &http1Only,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:             tls.VersionTLS12,
+			SessionTicketsDisabled: true,
+			ClientSessionCache:     nil,
+			NextProtos:             []string{"http/1.1"},
+		},
+	}
+	if parsed != nil {
+		if err := proxyutil.ConfigureTransportProxy(tr, parsed); err != nil {
+			return nil, nil, fmt.Errorf("configure grok proxy: %w", err)
+		}
+	}
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: noRedirect,
+	}, tr.CloseIdleConnections, nil
 }
 
 func createGrokSSOHTTPClient(proxyURL string) (*http.Client, error) {
@@ -248,18 +324,13 @@ func grokSSOConversionError(err error) error {
 	return infraerrors.Newf(http.StatusBadGateway, "GROK_SSO_CONVERSION_FAILED", "xAI SSO conversion failed: %v", err)
 }
 
-func grokOAuthStatusError(code, message string, resp *req.Response) error {
+func grokOAuthStatusError(code, message string, upstreamStatus int, rawBody []byte) error {
 	statusCode := http.StatusBadGateway
 	errorCode := code
-	upstreamStatus := 0
-	body := ""
-	if resp != nil {
-		upstreamStatus = resp.StatusCode
-		body = logredact.RedactText(resp.String())
-		if resp.StatusCode == http.StatusForbidden && grokOAuthHasExplicitEntitlementDenial(body) {
-			statusCode = http.StatusForbidden
-			errorCode = "GROK_OAUTH_ENTITLEMENT_DENIED"
-		}
+	body := logredact.RedactText(string(rawBody))
+	if upstreamStatus == http.StatusForbidden && grokOAuthHasExplicitEntitlementDenial(body) {
+		statusCode = http.StatusForbidden
+		errorCode = "GROK_OAUTH_ENTITLEMENT_DENIED"
 	}
 	return infraerrors.Newf(statusCode, errorCode, "%s: status %d, body: %s", message, upstreamStatus, body)
 }
@@ -293,24 +364,28 @@ func grokOAuthHasExplicitEntitlementDenial(body string) bool {
 		strings.Contains(lower, "no active grok subscription")
 }
 
-func createGrokHTTPClient(proxyURL string, noRedirect bool) (*http.Client, error) {
+func createGrokHTTPClient(proxyURL string, noRedirect bool) (*http.Client, func(), error) {
 	trimmed, parsed, err := proxyurl.Parse(proxyURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var rt http.RoundTripper
+	cleanup := func() {}
 	if edgeRT := service.NewEdgeLandingRoundTripper(trimmed); edgeRT != nil {
 		rt = edgeRT
 	} else if parsed != nil {
-		transport := &http.Transport{}
+		transport := &http.Transport{DisableKeepAlives: true}
 		if err := proxyutil.ConfigureTransportProxy(transport, parsed); err != nil {
-			return nil, fmt.Errorf("configure grok proxy: %w", err)
+			return nil, nil, fmt.Errorf("configure grok proxy: %w", err)
 		}
 		rt = transport
+		cleanup = transport.CloseIdleConnections
 	} else if isGrokEdgeDataPlaneStrict() {
-		return nil, service.ErrCentralDirectEgressBlocked
+		return nil, nil, service.ErrCentralDirectEgressBlocked
 	} else {
-		rt = &http.Transport{}
+		transport := &http.Transport{DisableKeepAlives: true}
+		rt = transport
+		cleanup = transport.CloseIdleConnections
 	}
 	client := &http.Client{Timeout: 120 * time.Second, Transport: rt}
 	if noRedirect {
@@ -318,7 +393,20 @@ func createGrokHTTPClient(proxyURL string, noRedirect bool) (*http.Client, error
 			return http.ErrUseLastResponse
 		}
 	}
-	return client, nil
+	return client, cleanup, nil
+}
+
+func newGrokCaptchaTransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+		}
+	}
+	tr.DisableKeepAlives = true
+	return tr
 }
 
 func solveTurnstile(ctx context.Context) (string, error) {
@@ -329,7 +417,9 @@ func solveTurnstile(ctx context.Context) (string, error) {
 	if clientKey == "" {
 		return "", infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_CAPTCHA_KEY_REQUIRED", "yescaptcha client key is required for Grok password authorization")
 	}
-	captchaClient := &http.Client{Timeout: 30 * time.Second}
+	captchaTransport := newGrokCaptchaTransport()
+	defer captchaTransport.CloseIdleConnections()
+	captchaClient := &http.Client{Timeout: 30 * time.Second, Transport: captchaTransport}
 	createBody, err := json.Marshal(map[string]any{
 		"clientKey": clientKey,
 		"task": map[string]any{
@@ -356,7 +446,7 @@ func solveTurnstile(ctx context.Context) (string, error) {
 		TaskID           string `json:"taskId"`
 		ErrorDescription string `json:"errorDescription"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&createResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, grokOAuthMaxResponseBytes)).Decode(&createResp); err != nil {
 		return "", infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CAPTCHA_FAILED", "decode captcha create response failed: %v", err)
 	}
 	if createResp.ErrorID != 0 || strings.TrimSpace(createResp.TaskID) == "" {
@@ -397,7 +487,7 @@ func solveTurnstile(ctx context.Context) (string, error) {
 				Token string `json:"token"`
 			} `json:"solution"`
 		}
-		err = json.NewDecoder(resp.Body).Decode(&pollResp)
+		err = json.NewDecoder(io.LimitReader(resp.Body, grokOAuthMaxResponseBytes)).Decode(&pollResp)
 		_ = resp.Body.Close()
 		if err != nil {
 			continue
@@ -445,7 +535,10 @@ func createGrokPasswordSession(ctx context.Context, client *http.Client, email, 
 		return "", infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_PASSWORD_LOGIN_FAILED", "password login request failed: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, readErr := readBoundedOAuthBody(resp.Body, grokOAuthMaxResponseBytes)
+	if readErr != nil {
+		return "", infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_PASSWORD_LOGIN_FAILED", "read password login response failed: %v", readErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_PASSWORD_LOGIN_FAILED", "password login returned status %d: %s", resp.StatusCode, logredact.RedactText(string(body)))
 	}

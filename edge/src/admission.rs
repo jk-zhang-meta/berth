@@ -455,7 +455,7 @@ impl AdmissionGate {
             let snap_needs = match &st.snapshot {
                 Some(snap) => matches!(
                     snap.is_authorized(&claims, now),
-                    Err(ProtoError::RevocationSnapshotBehind)
+                    Err(ProtoError::RevocationSnapshotBehind | ProtoError::RevocationSnapshotStale)
                 ),
                 None => true,
             };
@@ -744,5 +744,119 @@ impl Drop for AdmittedStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{RouteHop, sign_lease, sign_revocation_snapshot};
+    use ed25519_dalek::SigningKey;
+    use futures_util::FutureExt;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn admit_refreshes_on_both_stale_and_behind_revocation_snapshot() {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let vk = sk.verifying_key();
+        let now = now_unix();
+
+        let make_lease = |rev_seq: i64| {
+            let claims = SessionLeaseClaims {
+                lease_id: format!("lease-{rev_seq}"),
+                jti: format!("jti-{rev_seq}"),
+                user_id: 1,
+                api_key_id: 2,
+                work_session_id: 3,
+                platform: "anthropic".into(),
+                account_id: 4,
+                cage_id: 5,
+                cage_epoch: 1,
+                grant_id: 0,
+                ingress_node_id: 7,
+                landing_node_id: 7,
+                route_chain: vec![RouteHop {
+                    node_id: 7,
+                    node_name: "n7".into(),
+                    role: "landing".into(),
+                    addr: String::new(),
+                    link_class: "direct".into(),
+                }],
+                cohort_timezone: "UTC".into(),
+                cohort_country_code: "US".into(),
+                cohort_locale: "en_US.UTF-8".into(),
+                rev_seq,
+                lease_epoch: 1,
+                iat: now - 5,
+                exp: now + 300,
+            };
+            sign_lease(&sk, "k1", &claims).unwrap()
+        };
+
+        let make_snap = |seq: i64, issued_at: i64, valid_until: i64| {
+            let mut snap = RevocationSnapshot {
+                seq,
+                issued_at,
+                valid_until,
+                revoked_lease_ids: vec![],
+                revoked_grant_ids: vec![],
+                revoked_api_key_ids: vec![],
+                cage_min_epochs: BTreeMap::new(),
+                kid: String::new(),
+                sig: String::new(),
+            };
+            sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
+            snap
+        };
+
+        let gate = AdmissionGate::new(Some(vk), None, None, 0, 0);
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let sk_c = sk.clone();
+        let rc_c = Arc::clone(&refresh_calls);
+        gate.set_snapshot_refresher(Arc::new(move || {
+            let sk_inner = sk_c.clone();
+            let rc_inner = Arc::clone(&rc_c);
+            async move {
+                let n = rc_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                let cur = now_unix();
+                let mut snap = RevocationSnapshot {
+                    seq: (n as i64) * 10,
+                    issued_at: cur - 1,
+                    valid_until: cur + 60,
+                    revoked_lease_ids: vec![],
+                    revoked_grant_ids: vec![],
+                    revoked_api_key_ids: vec![],
+                    cage_min_epochs: BTreeMap::new(),
+                    kid: String::new(),
+                    sig: String::new(),
+                };
+                sign_revocation_snapshot(&sk_inner, "k1", &mut snap).unwrap();
+                Ok((snap, None))
+            }
+            .boxed()
+        }));
+
+        // 1) Seed an EXPIRED (stale) snapshot with sufficient seq (seq=5 >= lease.rev_seq=1).
+        {
+            let mut st = gate.state.write().unwrap();
+            st.snapshot = Some(make_snap(5, now - 120, now - 1));
+        }
+        let tok_stale = make_lease(1);
+        let admitted1 = gate
+            .admit(&tok_stale, 0)
+            .await
+            .expect("admit must trigger on-demand refresh on RevocationSnapshotStale");
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        drop(admitted1);
+
+        // 2) Lease with rev_seq ahead of current snapshot (seq=10 < lease.rev_seq=15) triggers refresh.
+        let tok_behind = make_lease(15);
+        let admitted2 = gate
+            .admit(&tok_behind, 0)
+            .await
+            .expect("admit must trigger on-demand refresh on RevocationSnapshotBehind");
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+        drop(admitted2);
     }
 }

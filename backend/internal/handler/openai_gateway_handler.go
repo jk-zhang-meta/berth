@@ -277,22 +277,34 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	return base
 }
 
-// wrapUsageRecordTaskContext 包装计费任务：复制请求级 context 值，并接管请求的在途余额预留引用。
-// 返回的 abandon 在任务未被执行（被丢弃）时必须调用以归还预留引用；任务执行结束时（含 panic）
-// 自动归还，此时余额缓存已在计费路径中同步扣减。
+// wrapUsageRecordTaskContext 包装计费任务：复制请求级 context 值，并同步接管在途余额预留引用与
+// 租赁市场预留额度归属。返回的 abandon 在任务未被执行（被丢弃）时必须调用以归还预留引用并释放
+// 租赁预留额度；任务执行开始后（含 panic）由计费任务接管结算并归还在途余额预留。
 func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecordTask) (service.UsageRecordTask, func()) {
 	if task == nil {
 		return nil, func() {}
 	}
 	done := func() {}
+	abandonMarketplace := func() {}
 	if parent != nil {
 		done = service.InflightReservationFromContext(parent).Acquire()
+		abandonMarketplace = service.MarketplaceQuotaReservationFromContext(parent).AcquireForBilling()
 	}
+	var started atomic.Bool
 	requestContext := usageRecordContext(parent, context.Background())
-	return func(ctx context.Context) {
+	wrapped := func(ctx context.Context) {
+		started.Store(true)
 		defer done()
+		defer abandonMarketplace()
 		task(usageRecordContext(requestContext, ctx))
-	}, done
+	}
+	abandon := func() {
+		done()
+		if !started.Load() {
+			abandonMarketplace()
+		}
+	}
+	return wrapped, abandon
 }
 
 func openAICompatibleRequestPlatform(ctx context.Context, apiKey *service.APIKey) string {
@@ -1101,7 +1113,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 			channelUsageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel)
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
+			h.submitOpenAIUsageRecordTaskForAPIKey(c.Request.Context(), apiKey, res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 					Result:             res,
 					APIKey:             apiKey,
@@ -1791,7 +1803,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 			channelUsageFields := clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, res.UpstreamModel)
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
+			h.submitOpenAIUsageRecordTaskForAPIKey(c.Request.Context(), apiKey, res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 					Result:             res,
 					APIKey:             apiKey,
@@ -3704,7 +3716,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 		}
 		defer releaseRentalTurnQuota()
+		var rentalTurnReservation atomic.Pointer[service.MarketplaceQuotaReservationHandle]
 		checkRentalTurn := func() error {
+			rentalTurnReservation.Store(nil)
 			releaseRentalTurnQuota()
 			freshKey, err := h.apiKeyService.RefreshMarketplaceKey(ctx, apiKey)
 			if err != nil {
@@ -3714,7 +3728,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				return service.NewOpenAIWSClientCloseError(status, "rental access is not available for this group", fmt.Errorf("%w: %w", errOpenAIWSRentalAccess, err))
 			}
-			rel, qErr := h.apiKeyService.ReserveMarketplaceQuota(ctx, freshKey)
+			turnCtx, rel, qErr := h.apiKeyService.ReserveMarketplaceQuotaContext(ctx, freshKey)
 			if qErr != nil {
 				status := coderws.StatusPolicyViolation
 				if !errors.Is(qErr, service.ErrMarketplaceQuotaInsufficient) && !errors.Is(qErr, service.ErrMarketplaceUnavailable) {
@@ -3725,6 +3739,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			rentalQuotaMu.Lock()
 			rentalQuotaRelease = rel
 			rentalQuotaMu.Unlock()
+			rentalTurnReservation.Store(service.MarketplaceQuotaReservationFromContext(turnCtx))
 			rentalTurnKey.Store(freshKey)
 			return nil
 		}
@@ -3965,7 +3980,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				turnRecordPricingAt := turnPricing.currentOr(turnStart)
 				cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 				nativeV2 := service.HasCompactionTriggerInInput(cyberBlockBody)
-				h.submitOpenAIUsageRecordTask(ctx, result, func(taskCtx context.Context) {
+				turnUsageParentCtx := ctx
+				if resHandle := rentalTurnReservation.Swap(nil); resHandle != nil {
+					turnUsageParentCtx = service.WithMarketplaceQuotaReservation(turnUsageParentCtx, resHandle)
+				}
+				if turnBillingAPIKey != nil && turnBillingAPIKey.MarketplaceUsage != nil {
+					turnUsageParentCtx = service.WithMarketplaceUsageRequest(turnUsageParentCtx)
+				}
+				h.submitOpenAIUsageRecordTaskForAPIKey(turnUsageParentCtx, turnBillingAPIKey, result, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
 						Result:             result,
 						APIKey:             turnBillingAPIKey,
@@ -4271,6 +4293,10 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 	if task == nil {
 		return
 	}
+	if service.IsMarketplaceUsageRequest(parent) || service.MarketplaceQuotaReservationFromContext(parent) != nil {
+		h.submitMandatoryUsageRecordTask(parent, task)
+		return
+	}
 	task, abandon := wrapUsageRecordTaskContext(parent, task)
 	if h.usageRecordWorkerPool != nil {
 		if mode := h.usageRecordWorkerPool.Submit(task); mode != service.UsageRecordSubmitModeDroppedStopped {
@@ -4300,9 +4326,16 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 }
 
 func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
-	// Money-critical bills never drop on pool overflow: media, search surcharge, voice.
-	if result != nil && (result.ImageCount > 0 || result.VideoCount > 0 ||
-		result.SearchCount > 0 || result.WebSearchCalls > 0 || result.AudioUsage != nil) {
+	h.submitOpenAIUsageRecordTaskForAPIKey(parent, nil, result, task)
+}
+
+func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTaskForAPIKey(parent context.Context, apiKey *service.APIKey, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
+	// Money-critical bills never drop on pool overflow: marketplace rentals, media, search surcharge, voice.
+	if (apiKey != nil && apiKey.MarketplaceUsage != nil) ||
+		service.IsMarketplaceUsageRequest(parent) ||
+		service.MarketplaceQuotaReservationFromContext(parent) != nil ||
+		(result != nil && (result.ImageCount > 0 || result.VideoCount > 0 ||
+			result.SearchCount > 0 || result.WebSearchCalls > 0 || result.AudioUsage != nil)) {
 		h.submitMandatoryUsageRecordTask(parent, task)
 		return
 	}

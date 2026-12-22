@@ -136,7 +136,12 @@
             <div class="text-right">
               <strong class="font-semibold tabular-nums">{{ money(order.price_cents) }}</strong>
               <div class="mt-1 flex items-center justify-end gap-1.5 text-xs text-gray-500">
-                <span>{{ orderStatus(order.status) }}</span>
+                <span
+                  v-if="order.status === 'active' && order.terminating_at"
+                  data-testid="terminating-badge"
+                  class="rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                >终止结算中</span>
+                <span v-else>{{ orderStatus(order.status) }}</span>
                 <span
                   v-if="order.completion_reason"
                   data-testid="completion-reason-badge"
@@ -190,7 +195,13 @@
               class="btn btn-secondary"
               @click="openOrderUsage(order)"
             >额度明细</button>
-            <button v-if="order.status === 'active'" type="button" class="btn btn-secondary text-red-600" @click="terminationTarget = order; actionError = ''">提前终止</button>
+            <button
+              v-if="order.status === 'active'"
+              type="button"
+              class="btn btn-secondary text-red-600"
+              :disabled="!!order.terminating_at"
+              @click="terminationTarget = order; actionError = ''"
+            >{{ order.terminating_at ? '终止结算中' : '提前终止' }}</button>
           </div>
         </article>
       </div>
@@ -322,7 +333,7 @@
     <BaseDialog :show="!!proxyBinding" title="绑定租赁代理" :show-close-button="!bindingProxy" @close="proxyBinding = null">
       <p class="mb-3 text-sm text-gray-500">绑定会替换所选账号当前的代理。租期结束后该代理停止使用，需要重新选择可用代理。</p>
       <p v-if="resourceError" role="alert" class="text-sm text-red-600">{{ resourceError }}</p>
-      <label class="block text-sm">我的账号<select v-model="bindingAccountID" class="input mt-2" :disabled="resourcesLoading || bindingProxy"><option value="">请选择账号</option><option v-for="account in resources.accounts" :key="account.id" :value="String(account.id)">{{ account.name }}</option></select></label>
+      <label class="block text-sm">我的账号<select v-model="bindingAccountID" class="input mt-2" :disabled="resourcesLoading || bindingProxy"><option value="">请选择账号</option><option v-for="account in bindableAccounts" :key="account.id" :value="String(account.id)">{{ account.owner_label ? `${account.name} (${account.owner_label})` : account.name }}</option></select></label>
       <p v-if="bindingError" role="alert" class="mt-3 text-sm text-red-600">{{ bindingError }}</p>
       <template #footer><button class="btn btn-primary" :disabled="!bindingAccountID || bindingProxy" @click="bindProxy">{{ bindingProxy ? '正在绑定…' : '确认绑定' }}</button></template>
     </BaseDialog>
@@ -374,6 +385,7 @@ import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import {
   extractShortfallMetadata,
+  MARKETPLACE_PENDING_INTENT_STORAGE_KEY,
   marketplaceAPI as liveMarketplaceAPI,
   parseQuotaLimit,
   percentToBps,
@@ -584,6 +596,13 @@ const draft = reactive({
   usage_rate_multiplier: 1,
 })
 const resourceOptions = computed(() => draft.resource_type === 'account' ? resources.value.accounts : resources.value.proxies)
+const bindableAccounts = computed(() => {
+  const uid = auth.user?.id
+  if (auth.isAdmin && uid) {
+    return resources.value.accounts.filter(account => !account.owner_user_id || account.owner_user_id === uid)
+  }
+  return resources.value.accounts
+})
 
 function onResourceTypeChange() {
   draft.resource_id = ''
@@ -703,7 +722,7 @@ async function checkout() {
   checkingOut.value = true
   actionError.value = ''
   try {
-    const created = await marketplaceAPI.checkout(target.id, attempt.key)
+    const created = await marketplaceAPI.checkout(target.id, attempt.key, target.price_cents)
     checkoutTarget.value = null
     checkoutAttempt = null
     highlightedOrderId.value = created.id
@@ -726,6 +745,24 @@ async function checkout() {
   }
 }
 
+function clearStoredPendingIntent() {
+  try {
+    window.sessionStorage.removeItem(MARKETPLACE_PENDING_INTENT_STORAGE_KEY)
+  } catch {
+    // Ignore storage failures in restricted browser environments.
+  }
+}
+
+function readStoredPendingIntent(): number {
+  try {
+    const raw = window.sessionStorage.getItem(MARKETPLACE_PENDING_INTENT_STORAGE_KEY)
+    const parsed = raw ? Number(raw) : 0
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+  } catch {
+    return 0
+  }
+}
+
 function closePaymentDialog() {
   paymentDialogOpen.value = false
   resumeIntentId.value = null
@@ -734,6 +771,7 @@ function closePaymentDialog() {
 async function handlePaymentCompleted(order: RentalOrder | null) {
   paymentDialogOpen.value = false
   resumeIntentId.value = null
+  clearStoredPendingIntent()
   checkoutAttempt = null
   highlightedOrderId.value = order?.id ?? null
   app.showSuccess('支付成功，租赁已自动开通')
@@ -744,6 +782,7 @@ async function handlePaymentCompleted(order: RentalOrder | null) {
 }
 
 async function handlePaymentBalanceCredited(_intent: MarketplacePaymentIntent) {
+  clearStoredPendingIntent()
   checkoutAttempt = null
   if (typeof auth.refreshUser === 'function') {
     await auth.refreshUser().catch(() => undefined)
@@ -771,7 +810,11 @@ async function terminate() {
   try {
     const result = await marketplaceAPI.terminate(terminationTarget.value.id)
     terminationTarget.value = null
-    app.showSuccess(`租赁已终止，退还租金 ${money(result.refund_cents)}`)
+    if (result.status === 'active' && result.terminating_at) {
+      app.showSuccess('已提交提前终止，等待在途请求结算完成')
+    } else {
+      app.showSuccess(`租赁已终止，退还租金 ${money(result.refund_cents)}`)
+    }
     await load()
   } catch (error) { actionError.value = extractApiErrorMessage(error, '终止失败，请重试') }
   finally { terminating.value = false }
@@ -840,7 +883,10 @@ onMounted(() => {
   void load()
   void loadSettings()
   const intentParam = new URLSearchParams(window.location.search).get('payment_intent_id')
-  const parsedIntent = intentParam ? Number(intentParam) : 0
+  const parsedFromQuery = intentParam ? Number(intentParam) : 0
+  const parsedIntent = Number.isSafeInteger(parsedFromQuery) && parsedFromQuery > 0
+    ? parsedFromQuery
+    : readStoredPendingIntent()
   if (!isDemo && Number.isSafeInteger(parsedIntent) && parsedIntent > 0) {
     resumeIntentId.value = parsedIntent
     paymentDialogOpen.value = true

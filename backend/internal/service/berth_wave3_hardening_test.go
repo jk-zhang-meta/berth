@@ -90,7 +90,7 @@ func TestWave3_R3_TwoPhaseTerminationHoldsEscrowWhileReservationsInFlight(t *tes
 	orderCols := []string{
 		"id", "listing_id", "buyer_id", "seller_id", "title", "resource_type", "resource_id",
 		"rental_mode", "duration_hours", "quota_limit_usd", "quota_used_usd", "quota_reserved_usd",
-		"price_cents", "group_id", "rental_proxy_id", "starts_at", "expires_at",
+		"price_cents", "group_id", "rental_proxy_id", "starts_at", "expires_at", "terminating_at",
 		"status", "completion_reason", "seller_earned_cents", "refund_cents", "settled_at",
 		"created_at", "rent_commission_bps", "platform_commission_cents",
 	}
@@ -105,7 +105,7 @@ func TestWave3_R3_TwoPhaseTerminationHoldsEscrowWhileReservationsInFlight(t *tes
 		WillReturnRows(sqlmock.NewRows(orderCols).AddRow(
 			int64(77), int64(10), int64(2), int64(1), "Quota Account", "account", int64(11),
 			"quota", nil, 10.0, 2.0, 0.25,
-			int64(1000), int64(90), nil, now.Add(-time.Hour), nil,
+			int64(1000), int64(90), nil, now.Add(-time.Hour), nil, nil,
 			"active", nil, int64(0), int64(0), nil,
 			now.Add(-time.Hour), 500, int64(0),
 		))

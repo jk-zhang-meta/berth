@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/config"
@@ -51,6 +53,7 @@ const (
 
 type GeminiOAuthService struct {
 	sessionStore *geminicli.SessionStore
+	sessionMu    sync.Mutex
 	proxyRepo    ProxyRepository
 	oauthClient  GeminiOAuthClient
 	codeAssist   GeminiCliCodeAssistClient
@@ -440,38 +443,45 @@ func (s *GeminiOAuthService) RefreshAccountGoogleOneTier(
 }
 
 func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExchangeCodeInput) (*GeminiTokenInfo, error) {
+	if input == nil {
+		return nil, fmt.Errorf("input is required")
+	}
 	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ========== ExchangeCode START ==========")
 	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] SessionID: %s", input.SessionID)
 
-	session, ok := s.sessionStore.Get(input.SessionID)
-	if !ok {
-		logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ERROR: Session not found or expired")
-		return nil, fmt.Errorf("session not found or expired")
-	}
-	if strings.TrimSpace(input.State) == "" || input.State != session.State {
-		logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ERROR: Invalid state")
-		return nil, fmt.Errorf("invalid state")
-	}
-
-	proxyURL := session.ProxyURL
+	// Resolve override proxy BEFORE consuming the one-time PKCE session so a local
+	// proxy lookup failure does not destroy a valid user callback session.
+	var overrideProxyURL string
 	if input.ProxyID != nil && *input.ProxyID > 0 {
 		resolved, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, input.ProxyID, nil)
 		if proxyErr != nil {
 			return nil, fmt.Errorf("failed to resolve gemini oauth proxy: %w", proxyErr)
 		}
-		proxyURL = resolved
+		overrideProxyURL = resolved
 	}
-	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ProxyURL: %s", proxyURL)
 
-	redirectURI := session.RedirectURI
+	// Atomically verify state in constant time, validate local OAuth client config,
+	// and consume the PKCE session before issuing any outbound network call.
+	s.sessionMu.Lock()
+	session, ok := s.sessionStore.Get(input.SessionID)
+	if !ok || session == nil {
+		s.sessionMu.Unlock()
+		logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ERROR: Session not found or expired")
+		return nil, fmt.Errorf("session not found or expired")
+	}
+	trimmedState := strings.TrimSpace(input.State)
+	expectedState := strings.TrimSpace(session.State)
+	if trimmedState == "" || expectedState == "" || subtle.ConstantTimeCompare([]byte(trimmedState), []byte(expectedState)) != 1 {
+		s.sessionMu.Unlock()
+		logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ERROR: Invalid state")
+		return nil, fmt.Errorf("invalid state")
+	}
 
 	// Resolve oauth_type early (defaults to code_assist for backward compatibility).
 	oauthType := session.OAuthType
 	if oauthType == "" {
 		oauthType = "code_assist"
 	}
-	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] OAuth Type: %s", oauthType)
-	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] Project ID from session: %s", session.ProjectID)
 
 	// If the session was created for AI Studio OAuth, ensure a custom OAuth client is configured.
 	if oauthType == "ai_studio" {
@@ -481,14 +491,28 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 			Scopes:       s.cfg.Gemini.OAuth.Scopes,
 		}, "ai_studio")
 		if err != nil {
+			s.sessionMu.Unlock()
 			return nil, err
 		}
 		isBuiltinClient := effectiveCfg.ClientID == geminicli.GeminiCLIOAuthClientID
 		if isBuiltinClient {
+			s.sessionMu.Unlock()
 			return nil, fmt.Errorf("AI Studio OAuth requires a custom OAuth Client. Please use an AI Studio API Key account, or configure GEMINI_OAUTH_CLIENT_ID / GEMINI_OAUTH_CLIENT_SECRET and re-authorize")
 		}
 	}
 
+	s.sessionStore.Delete(input.SessionID)
+	s.sessionMu.Unlock()
+
+	proxyURL := session.ProxyURL
+	if overrideProxyURL != "" {
+		proxyURL = overrideProxyURL
+	}
+	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ProxyURL: %s", proxyURL)
+	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] OAuth Type: %s", oauthType)
+	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] Project ID from session: %s", session.ProjectID)
+
+	redirectURI := session.RedirectURI
 	// code_assist/google_one always uses the built-in client and its fixed redirect URI.
 	if oauthType == "code_assist" || oauthType == "google_one" {
 		redirectURI = geminicli.GeminiCLIRedirectURI
@@ -504,7 +528,6 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] Token expires_in: %d seconds", tokenResp.ExpiresIn)
 
 	sessionProjectID := strings.TrimSpace(session.ProjectID)
-	s.sessionStore.Delete(input.SessionID)
 
 	// 计算过期时间：减去 5 分钟安全时间窗口（考虑网络延迟和时钟偏差）
 	// 同时设置下界保护，防止 expires_in 过小导致过去时间（引发刷新风暴）
@@ -671,45 +694,30 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 }
 
 func (s *GeminiOAuthService) RefreshToken(ctx context.Context, oauthType, refreshToken, proxyURL string) (*GeminiTokenInfo, error) {
-	var lastErr error
-
-	for attempt := 0; attempt <= 3; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
-			time.Sleep(backoff)
-		}
-
-		tokenResp, err := s.oauthClient.RefreshToken(ctx, oauthType, refreshToken, proxyURL)
-		if err == nil {
-			// 计算过期时间：减去 5 分钟安全时间窗口（考虑网络延迟和时钟偏差）
-			// 同时设置下界保护，防止 expires_in 过小导致过去时间（引发刷新风暴）
-			const safetyWindow = 300 // 5 minutes
-			const minTTL = 30        // minimum 30 seconds
-			expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - safetyWindow
-			minExpiresAt := time.Now().Unix() + minTTL
-			if expiresAt < minExpiresAt {
-				expiresAt = minExpiresAt
-			}
-			return &GeminiTokenInfo{
-				AccessToken:  tokenResp.AccessToken,
-				RefreshToken: tokenResp.RefreshToken,
-				TokenType:    tokenResp.TokenType,
-				ExpiresIn:    tokenResp.ExpiresIn,
-				ExpiresAt:    expiresAt,
-				Scope:        tokenResp.Scope,
-			}, nil
-		}
-
-		if isNonRetryableGeminiOAuthError(err) {
-			return nil, err
-		}
-		lastErr = err
+	if s == nil || s.oauthClient == nil {
+		return nil, fmt.Errorf("%w: gemini oauth client is not configured", ErrRefreshPreSend)
 	}
-
-	return nil, fmt.Errorf("token refresh failed after retries: %w", lastErr)
+	tokenResp, err := s.oauthClient.RefreshToken(ctx, oauthType, refreshToken, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	// 计算过期时间：减去 5 分钟安全时间窗口（考虑网络延迟和时钟偏差）
+	// 同时设置下界保护，防止 expires_in 过小导致过去时间（引发刷新风暴）
+	const safetyWindow = 300 // 5 minutes
+	const minTTL = 30        // minimum 30 seconds
+	expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - safetyWindow
+	minExpiresAt := time.Now().Unix() + minTTL
+	if expiresAt < minExpiresAt {
+		expiresAt = minExpiresAt
+	}
+	return &GeminiTokenInfo{
+		AccessToken:  tokenResp.AccessToken,
+		RefreshToken: tokenResp.RefreshToken,
+		TokenType:    tokenResp.TokenType,
+		ExpiresIn:    tokenResp.ExpiresIn,
+		ExpiresAt:    expiresAt,
+		Scope:        tokenResp.Scope,
+	}, nil
 }
 
 func isNonRetryableGeminiOAuthError(err error) bool {
@@ -729,13 +737,13 @@ func isNonRetryableGeminiOAuthError(err error) bool {
 }
 
 func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*GeminiTokenInfo, error) {
-	if account.Platform != PlatformGemini || account.Type != AccountTypeOAuth {
-		return nil, fmt.Errorf("account is not a Gemini OAuth account")
+	if account == nil || account.Platform != PlatformGemini || account.Type != AccountTypeOAuth {
+		return nil, fmt.Errorf("%w: account is not a Gemini OAuth account", ErrRefreshPreSend)
 	}
 
 	refreshToken := account.GetCredential("refresh_token")
 	if strings.TrimSpace(refreshToken) == "" {
-		return nil, fmt.Errorf("no refresh token available")
+		return nil, fmt.Errorf("%w: no refresh token available", ErrRefreshPreSend)
 	}
 
 	// Preserve oauth_type from the account (defaults to code_assist for backward compatibility).
@@ -746,7 +754,7 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 
 	proxyURL, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, account.ProxyID, account.Proxy)
 	if proxyErr != nil {
-		return nil, fmt.Errorf("failed to resolve gemini account oauth proxy: %w", proxyErr)
+		return nil, fmt.Errorf("%w: failed to resolve gemini account oauth proxy: %w", ErrRefreshPreSend, proxyErr)
 	}
 
 	tokenInfo, err := s.RefreshToken(ctx, oauthType, refreshToken, proxyURL)
@@ -758,6 +766,8 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		if alt, altErr := s.RefreshToken(ctx, "ai_studio", refreshToken, proxyURL); altErr == nil {
 			tokenInfo = alt
 			err = nil
+		} else {
+			err = altErr
 		}
 	}
 	// Backward compatibility for google_one:
@@ -769,6 +779,8 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		if alt, altErr := s.RefreshToken(ctx, "code_assist", refreshToken, proxyURL); altErr == nil {
 			tokenInfo = alt
 			err = nil
+		} else {
+			err = altErr
 		}
 	}
 	if err != nil {

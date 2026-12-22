@@ -302,3 +302,92 @@ func TestEdgeLandingRoundTripperAtomicClaimHeadersAndPurge(t *testing.T) {
 		t.Fatalf("unexpected antigravity token resp: %+v", tokResp)
 	}
 }
+
+func TestEdgeOAuthTaskTimeoutMsPropagationAndInferenceH2Headers(t *testing.T) {
+	// 1. Unit-check deriveEdgeOAuthTaskTimeoutMs bounds and safety margin.
+	if got := deriveEdgeOAuthTaskTimeoutMs(context.Background()); got != 25_000 {
+		t.Fatalf("expected default 25000ms without deadline, got %d", got)
+	}
+	ctx15, cancel15 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel15()
+	if got := deriveEdgeOAuthTaskTimeoutMs(ctx15); got < 12_500 || got > 13_200 {
+		t.Fatalf("expected ~13000ms for 15s deadline (2s safety margin), got %d", got)
+	}
+	ctx90, cancel90 := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel90()
+	if got := deriveEdgeOAuthTaskTimeoutMs(ctx90); got < 87_500 || got > 88_200 {
+		t.Fatalf("expected ~88000ms for 90s diagnostic probe deadline, got %d", got)
+	}
+	ctx300, cancel300 := context.WithTimeout(context.Background(), 300*time.Second)
+	defer cancel300()
+	if got := deriveEdgeOAuthTaskTimeoutMs(ctx300); got != 115_000 {
+		t.Fatalf("expected clamp to 115000ms for 300s deadline, got %d", got)
+	}
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancelShort()
+	if got := deriveEdgeOAuthTaskTimeoutMs(ctxShort); got != 2_000 {
+		t.Fatalf("expected clamp to 2000ms floor for 500ms deadline, got %d", got)
+	}
+
+	// 2. Verify end-to-end propagation on EdgeOAuthTask + InferenceH2 preserves caller headers.
+	zoneStore := NewMemoryZoneStore(false)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	ctx := context.Background()
+	z, err := zoneSvc.CreateZone(ctx, NetworkZone{Slug: "us", DisplayName: "US"})
+	if err != nil {
+		t.Fatalf("create zone: %v", err)
+	}
+	node, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name:        "probe-land",
+		ZoneID:      z.ID,
+		Roles:       []string{EdgeRoleLanding},
+		ConnectMode: ConnectModeReverseTunnel,
+		Status:      EdgeNodeStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(NewMemoryEdgeLeaseStore(nil), zoneSvc, nil, pub, priv, "k-t19")
+
+	var captured EdgeOAuthTask
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tasks := leaseSvc.WaitPendingOAuthTasks(ctx, node.ID, 5*time.Second)
+		if len(tasks) == 1 {
+			captured = tasks[0]
+			_, _ = leaseSvc.CompleteOAuthTaskFull(node.ID, tasks[0].TaskID, tasks[0].ClaimID, 200, `{"ok":true}`, "", nil, "")
+		}
+	}()
+
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 90*time.Second)
+	defer cancelProbe()
+	probeCtx = WithEdgeOAuthRequestProfile(probeCtx, EdgeOAuthTLSProfileInferenceH2, nil)
+	req, _ := http.NewRequestWithContext(probeCtx, http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set("Accept-Language", "fr-FR,fr;q=0.9")
+	req.Header.Set("User-Agent", "claude-cli/2.1.355 (external, cli)")
+
+	resp, err := leaseSvc.ExecuteOAuthTaskSyncForAccount(probeCtx, "probe-land", 0, req)
+	if err != nil {
+		t.Fatalf("ExecuteOAuthTaskSyncForAccount failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	<-done
+
+	if captured.TimeoutMs < 87_000 || captured.TimeoutMs > 88_500 {
+		t.Fatalf("expected propagated TimeoutMs ~88000, got %d", captured.TimeoutMs)
+	}
+	if captured.TLSProfile != EdgeOAuthTLSProfileInferenceH2 {
+		t.Fatalf("expected tls_profile=%q, got %q", EdgeOAuthTLSProfileInferenceH2, captured.TLSProfile)
+	}
+	if captured.Headers["Accept-Language"] != "fr-FR,fr;q=0.9" {
+		t.Fatalf("expected caller Accept-Language preserved, got %q", captured.Headers["Accept-Language"])
+	}
+	if captured.AcceptLanguage != "" {
+		t.Fatalf("expected wire AcceptLanguage empty when caller explicitly supplied Accept-Language, got %q", captured.AcceptLanguage)
+	}
+	if captured.Headers["User-Agent"] != "claude-cli/2.1.355 (external, cli)" {
+		t.Fatalf("expected caller User-Agent preserved, got %q", captured.Headers["User-Agent"])
+	}
+}

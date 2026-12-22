@@ -21,7 +21,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand::RngCore;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_boring::SslStream;
 use tokio_boring::client::{AsTarget, Connector as BoringConnector, Target as BoringTarget};
 use url::Url;
@@ -32,6 +32,31 @@ use crate::ssrf::{CompatSsrfGuard, SsrfError};
 
 pub const MAX_OAUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ORDERED_H1_HEAD_BYTES: usize = 64 * 1024;
+pub const DEFAULT_OAUTH_TIMEOUT_MS: u64 = 30_000;
+pub const MIN_OAUTH_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_OAUTH_TIMEOUT_MS: u64 = 120_000;
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_WS_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_WS_HEADERS: usize = 100;
+
+/// Resolves wire `timeout_ms` for `do_oauth_http`:
+/// - `0` defaults to `30_000` ms.
+/// - Non-zero values are clamped to `[1_000, 120_000]` ms.
+pub fn resolve_oauth_timeout(timeout_ms: u64) -> Duration {
+    if timeout_ms == 0 {
+        Duration::from_millis(DEFAULT_OAUTH_TIMEOUT_MS)
+    } else {
+        Duration::from_millis(timeout_ms.clamp(MIN_OAUTH_TIMEOUT_MS, MAX_OAUTH_TIMEOUT_MS))
+    }
+}
+
+fn is_idempotent_http_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn can_retry_pooled_h2_error(method: &Method, err: &hyper::Error) -> bool {
+    is_idempotent_http_method(method) || err.is_canceled()
+}
 
 // Modern Chrome / Bun BoringSSL cipher list (TLS 1.3 + TLS 1.2 AEAD suites).
 const BORING_CIPHER_LIST: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
@@ -71,14 +96,18 @@ impl TlsProfile {
         }
     }
 
-    /// Parses a wire `tls_profile` string for `do_oauth_http`, ALWAYS resolving to an isolated
-    /// non-pooled HTTP/1.1 profile (defaulting unknown/empty/H2 names to `OpenAiOAuthH1`).
+    /// Parses a wire `tls_profile` string for `do_oauth_http`.
+    /// Supports all isolated OAuth H1 profiles plus inference-probe H2/H1 profiles
+    /// (`"default_h2_pq"`, `"classic_h2"`). Empty/unknown values default to `OpenAiOAuthH1`
+    /// for backward compatibility.
     pub fn for_oauth(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "claude_oauth_h1_no_alpn" => Self::ClaudeOAuthH1NoAlpn,
             "claude_oauth_h1_no_alpn_classic" => Self::ClaudeOAuthH1NoAlpnClassic,
             "openai_oauth_h1" => Self::OpenAiOAuthH1,
             "antigravity_oauth_h1" => Self::AntigravityOAuthH1,
+            "default_h2_pq" => Self::DefaultH2Pq,
+            "classic_h2" => Self::ClassicH2,
             _ => Self::OpenAiOAuthH1,
         }
     }
@@ -651,8 +680,13 @@ impl LandingCageExecutor {
                         )?;
                         match sender.send_request(req_h2).await {
                             Ok(r) => pooled_resp = Some(r),
-                            Err(_) => {
+                            Err(e) => {
                                 self.remove_pooled_h2(account_id, cage_epoch, &host, port);
+                                if !can_retry_pooled_h2_error(&cur_method, &e) {
+                                    return Err(UpstreamError::Http(format!(
+                                        "http2 pooled request: {e}"
+                                    )));
+                                }
                             }
                         }
                     } else {
@@ -782,7 +816,7 @@ impl LandingCageExecutor {
                 build_boring_connector_with_extra_roots(
                     p.alpn_protos(),
                     p.uses_pq_curves(),
-                    true,
+                    p.is_isolated_oauth(),
                     0,
                     extra_roots_der,
                 )
@@ -806,10 +840,10 @@ impl LandingCageExecutor {
         }
     }
 
-    /// Executes an SSRF-guarded OAuth/refresh/quota HTTP request on a **fresh, isolated,
-    /// non-pooled HTTP/1.1 connection** (NEVER sharing `h2_senders`, NEVER retrying after
-    /// HTTP submission starts), returning strict `PreSend` vs `PostSend` error classification
-    /// and preserving exact raw response bytes and multi-valued headers.
+    /// Executes an SSRF-guarded OAuth/refresh/quota/probe HTTP request on a **fresh, isolated,
+    /// non-pooled connection** (NEVER sharing `h2_senders`, NEVER retrying after HTTP submission
+    /// starts), returning strict `PreSend` vs `PostSend` error classification and preserving exact
+    /// raw response bytes and multi-valued headers.
     #[allow(clippy::too_many_arguments)]
     pub async fn do_oauth_http(
         &self,
@@ -824,6 +858,37 @@ impl LandingCageExecutor {
         tls_profile: TlsProfile,
         header_order: &[String],
     ) -> Result<OAuthHttpResult, OAuthHttpError> {
+        self.do_oauth_http_with_timeout(
+            method,
+            raw_url,
+            headers,
+            body,
+            account_id,
+            cage_epoch,
+            locale,
+            follow_redirects,
+            tls_profile,
+            header_order,
+            Duration::from_millis(DEFAULT_OAUTH_TIMEOUT_MS),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn do_oauth_http_with_timeout(
+        &self,
+        method: Method,
+        raw_url: &str,
+        headers: HeaderMap,
+        body: Bytes,
+        account_id: i64,
+        cage_epoch: i64,
+        locale: &str,
+        follow_redirects: bool,
+        tls_profile: TlsProfile,
+        header_order: &[String],
+        timeout: Duration,
+    ) -> Result<OAuthHttpResult, OAuthHttpError> {
         self.do_oauth_http_inner(
             method,
             raw_url,
@@ -835,7 +900,7 @@ impl LandingCageExecutor {
             follow_redirects,
             tls_profile,
             header_order,
-            Duration::from_secs(30),
+            timeout,
             &[],
         )
         .await
@@ -857,11 +922,7 @@ impl LandingCageExecutor {
         timeout: Duration,
         extra_roots_der: &[&[u8]],
     ) -> Result<OAuthHttpResult, OAuthHttpError> {
-        let effective_profile = if tls_profile.is_isolated_oauth() {
-            tls_profile
-        } else {
-            TlsProfile::OpenAiOAuthH1
-        };
+        let effective_profile = tls_profile;
         let submitted = AtomicBool::new(false);
 
         let fut = async {
@@ -914,29 +975,65 @@ impl LandingCageExecutor {
                 } else {
                     format!("{host}:{port}")
                 };
-                let h1_uri: Uri = path_and_query
-                    .parse()
-                    .map_err(|e| map_err(format!("invalid path `{path_and_query}`: {e}")))?;
-                let req_h1 = build_oauth_hyper_request(
-                    cur_method.clone(),
-                    h1_uri,
-                    &host_header,
-                    &headers,
-                    cur_body.clone(),
-                    account_id,
-                    locale,
-                    effective_profile,
-                    header_order,
-                )
-                .map_err(|e| map_err(e.to_string()))?;
 
                 let result = if is_https {
                     let tls_stream = self
                         .dial_oauth_tls_with_roots(&host, port, effective_profile, extra_roots_der)
                         .await
                         .map_err(|e| map_err(e.to_string()))?;
-                    send_oauth_http1_owned(tls_stream, req_h1, header_order, &submitted).await?
+                    let negotiated_h2 = tls_stream.ssl().selected_alpn_protocol() == Some(b"h2");
+                    if negotiated_h2 {
+                        let h2_uri: Uri = format!("https://{host_header}{path_and_query}")
+                            .parse()
+                            .map_err(|e| map_err(format!("invalid h2 uri: {e}")))?;
+                        let req_h2 = build_hyper_request_inner(
+                            cur_method.clone(),
+                            h2_uri,
+                            None,
+                            &headers,
+                            cur_body.clone(),
+                            account_id,
+                            locale,
+                            true,
+                            Some(effective_profile),
+                            &[],
+                        )
+                        .map_err(|e| map_err(e.to_string()))?;
+                        send_oauth_http2_owned(tls_stream, req_h2, &submitted).await?
+                    } else {
+                        let h1_uri: Uri = path_and_query
+                            .parse()
+                            .map_err(|e| map_err(format!("invalid path `{path_and_query}`: {e}")))?;
+                        let req_h1 = build_oauth_hyper_request(
+                            cur_method.clone(),
+                            h1_uri,
+                            &host_header,
+                            &headers,
+                            cur_body.clone(),
+                            account_id,
+                            locale,
+                            effective_profile,
+                            header_order,
+                        )
+                        .map_err(|e| map_err(e.to_string()))?;
+                        send_oauth_http1_owned(tls_stream, req_h1, header_order, &submitted).await?
+                    }
                 } else {
+                    let h1_uri: Uri = path_and_query
+                        .parse()
+                        .map_err(|e| map_err(format!("invalid path `{path_and_query}`: {e}")))?;
+                    let req_h1 = build_oauth_hyper_request(
+                        cur_method.clone(),
+                        h1_uri,
+                        &host_header,
+                        &headers,
+                        cur_body.clone(),
+                        account_id,
+                        locale,
+                        effective_profile,
+                        header_order,
+                    )
+                    .map_err(|e| map_err(e.to_string()))?;
                     let tcp = self
                         .guard
                         .dial_validated_tcp_tracked(&host, port)
@@ -1014,6 +1111,17 @@ impl LandingCageExecutor {
         headers: &HeaderMap,
         lease: Option<&SessionLeaseClaims>,
     ) -> Result<(BoxedWsStream, Option<String>), UpstreamError> {
+        self.dial_websocket_with_timeout(target_url, headers, lease, WS_HANDSHAKE_TIMEOUT)
+            .await
+    }
+
+    async fn dial_websocket_with_timeout(
+        &self,
+        target_url: &str,
+        headers: &HeaderMap,
+        lease: Option<&SessionLeaseClaims>,
+        handshake_timeout: Duration,
+    ) -> Result<(BoxedWsStream, Option<String>), UpstreamError> {
         let (host, port, _is_test) = self.guard.validate_ws_url(target_url)?;
         let parsed = Url::parse(target_url)
             .map_err(|e| UpstreamError::Http(format!("invalid ws url: {e}")))?;
@@ -1083,47 +1191,62 @@ impl LandingCageExecutor {
         req.push_str("\r\n");
 
         let mut br = BufReader::new(stream);
-        br.get_mut()
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| UpstreamError::Http(format!("ws handshake write: {e}")))?;
-        br.get_mut()
-            .flush()
-            .await
-            .map_err(|e| UpstreamError::Http(format!("ws handshake flush: {e}")))?;
+        let (status_code, accept_hdr, selected_proto) = tokio::time::timeout(
+            handshake_timeout,
+            async {
+                br.get_mut()
+                    .write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| UpstreamError::Http(format!("ws handshake write: {e}")))?;
+                br.get_mut()
+                    .flush()
+                    .await
+                    .map_err(|e| UpstreamError::Http(format!("ws handshake flush: {e}")))?;
 
-        let mut status_line = String::new();
-        br.read_line(&mut status_line)
-            .await
-            .map_err(|e| UpstreamError::Http(format!("ws status read: {e}")))?;
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        let mut accept_hdr = String::new();
-        let mut selected_proto: Option<String> = None;
-        loop {
-            let mut line = String::new();
-            let n = br
-                .read_line(&mut line)
-                .await
-                .map_err(|e| UpstreamError::Http(format!("ws header read: {e}")))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let kt = k.trim();
-                if kt.eq_ignore_ascii_case("sec-websocket-accept") {
-                    accept_hdr = v.trim().to_string();
-                } else if kt.eq_ignore_ascii_case("sec-websocket-protocol") {
-                    let proto = v.trim();
-                    if !proto.is_empty() {
-                        selected_proto = Some(proto.to_string());
+                let status_line = read_bounded_line(&mut br, MAX_WS_HEADER_LINE_BYTES)
+                    .await?
+                    .ok_or_else(|| {
+                        UpstreamError::Http("ws handshake closed before status line".into())
+                    })?;
+                let status_code = status_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let mut accept_hdr = String::new();
+                let mut selected_proto: Option<String> = None;
+                let mut header_count = 0usize;
+                loop {
+                    let Some(line) = read_bounded_line(&mut br, MAX_WS_HEADER_LINE_BYTES).await?
+                    else {
+                        break;
+                    };
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    header_count += 1;
+                    if header_count > MAX_WS_HEADERS {
+                        return Err(UpstreamError::Http(format!(
+                            "ws handshake exceeded {MAX_WS_HEADERS} headers"
+                        )));
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kt = k.trim();
+                        if kt.eq_ignore_ascii_case("sec-websocket-accept") {
+                            accept_hdr = v.trim().to_string();
+                        } else if kt.eq_ignore_ascii_case("sec-websocket-protocol") {
+                            let proto = v.trim();
+                            if !proto.is_empty() {
+                                selected_proto = Some(proto.to_string());
+                            }
+                        }
                     }
                 }
-            }
-        }
+                Ok::<_, UpstreamError>((status_code, accept_hdr, selected_proto))
+            },
+        )
+        .await
+        .map_err(|_| UpstreamError::Http("ws handshake timed out".into()))??;
         if status_code != 101 {
             return Err(UpstreamError::Http(format!(
                 "upstream ws upgrade rejected with status {status_code}"
@@ -1159,6 +1282,48 @@ impl WsIo for FabricLeasedStream {}
 impl WsIo for SslStream<FabricLeasedStream> {}
 pub type BoxedWsIo = Box<dyn WsIo>;
 pub type BoxedWsStream = BufReader<BoxedWsIo>;
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<String>, UpstreamError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| UpstreamError::Http(format!("ws header read: {e}")))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| UpstreamError::Http("ws handshake non-utf8 header line".into()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_len {
+                return Err(UpstreamError::Http(format!(
+                    "ws handshake header line exceeds {max_len} bytes"
+                )));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| UpstreamError::Http("ws handshake non-utf8 header line".into()));
+        }
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_len {
+            return Err(UpstreamError::Http(format!(
+                "ws handshake header line exceeds {max_len} bytes"
+            )));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn build_hyper_request(
@@ -1197,11 +1362,6 @@ fn build_oauth_hyper_request(
     tls_profile: TlsProfile,
     header_order: &[String],
 ) -> Result<Request<Full<Bytes>>, UpstreamError> {
-    let effective_profile = if tls_profile.is_isolated_oauth() {
-        tls_profile
-    } else {
-        TlsProfile::OpenAiOAuthH1
-    };
     build_hyper_request_inner(
         method,
         uri,
@@ -1211,7 +1371,7 @@ fn build_oauth_hyper_request(
         account_id,
         locale,
         false,
-        Some(effective_profile),
+        Some(tls_profile),
         header_order,
     )
 }
@@ -1884,6 +2044,151 @@ where
                         OAuthHttpError::PostSend(format!("read OAuth response frame: {e} ({ce})"))
                     }
                     None => OAuthHttpError::PostSend(format!("read OAuth response frame: {e}")),
+                });
+            }
+            None => break,
+        }
+    }
+
+    Ok(OAuthHttpResult {
+        status,
+        headers: resp_headers,
+        body: out,
+    })
+}
+
+async fn send_oauth_http2_owned<IO>(
+    io: IO,
+    req: Request<Full<Bytes>>,
+    submitted: &AtomicBool,
+) -> Result<OAuthHttpResult, OAuthHttpError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .initial_stream_window_size(6_291_456)
+        .initial_connection_window_size(15_728_640)
+        .max_header_list_size(262_144);
+
+    let (mut sender, conn) = builder
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| {
+            if submitted.load(Ordering::SeqCst) {
+                OAuthHttpError::PostSend(format!("http2 oauth handshake: {e}"))
+            } else {
+                OAuthHttpError::PreSend(format!("http2 oauth handshake: {e}"))
+            }
+        })?;
+
+    let mut conn = Box::pin(conn);
+    let mut conn_done = false;
+    let mut conn_err: Option<hyper::Error> = None;
+
+    {
+        let ready_fut = sender.ready();
+        tokio::pin!(ready_fut);
+        loop {
+            if conn_done {
+                ready_fut
+                    .await
+                    .map_err(|e| OAuthHttpError::PreSend(format!("http2 oauth ready: {e}")))?;
+                break;
+            }
+            tokio::select! {
+                res = &mut ready_fut => {
+                    res.map_err(|e| OAuthHttpError::PreSend(format!("http2 oauth ready: {e}")))?;
+                    break;
+                }
+                conn_res = &mut conn => {
+                    conn_done = true;
+                    if let Err(e) = conn_res {
+                        conn_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // === POINT OF NO RETURN: flip to PostSend BEFORE sender.send_request begins writing! ===
+    submitted.store(true, Ordering::SeqCst);
+
+    let resp = {
+        let send_fut = sender.send_request(req);
+        tokio::pin!(send_fut);
+        let resp = loop {
+            if conn_done {
+                break send_fut.await.map_err(|e| match conn_err.take() {
+                    Some(ce) => {
+                        OAuthHttpError::PostSend(format!("http2 oauth request: {e} ({ce})"))
+                    }
+                    None => OAuthHttpError::PostSend(format!("http2 oauth request: {e}")),
+                })?;
+            }
+            tokio::select! {
+                res = &mut send_fut => {
+                    break res.map_err(|e| OAuthHttpError::PostSend(format!("http2 oauth request: {e}")))?;
+                }
+                conn_res = &mut conn => {
+                    conn_done = true;
+                    if let Err(e) = conn_res {
+                        conn_err = Some(e);
+                    }
+                }
+            }
+        };
+        drop(sender);
+        resp
+    };
+
+    let status = resp.status().as_u16();
+    let mut resp_headers: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(vs) = v.to_str() {
+            resp_headers
+                .entry(k.as_str().to_string())
+                .or_default()
+                .push(vs.to_string());
+        }
+    }
+
+    let mut body_stream = resp.into_body();
+    let mut out = Vec::new();
+    loop {
+        let frame_opt = if conn_done {
+            body_stream.frame().await
+        } else {
+            tokio::select! {
+                frame = body_stream.frame() => frame,
+                conn_res = &mut conn => {
+                    conn_done = true;
+                    if let Err(e) = conn_res {
+                        conn_err = Some(e);
+                    }
+                    continue;
+                }
+            }
+        };
+        match frame_opt {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    if out.len().saturating_add(data.len()) > MAX_OAUTH_RESPONSE_BYTES {
+                        return Err(OAuthHttpError::PostSend(format!(
+                            "upstream OAuth response body exceeds {} bytes",
+                            MAX_OAUTH_RESPONSE_BYTES
+                        )));
+                    }
+                    out.extend_from_slice(data);
+                }
+            }
+            Some(Err(e)) => {
+                return Err(match conn_err.take() {
+                    Some(ce) => {
+                        OAuthHttpError::PostSend(format!("read OAuth h2 frame: {e} ({ce})"))
+                    }
+                    None => OAuthHttpError::PostSend(format!("read OAuth h2 frame: {e}")),
                 });
             }
             None => break,
@@ -3115,6 +3420,320 @@ mod tests {
                 .get(http::header::ACCEPT_LANGUAGE)
                 .unwrap(),
             "en-US,en;q=0.9"
+        );
+    }
+
+    #[test]
+    fn oauth_timeout_clamping_and_inference_tls_profile_parsing() {
+        assert_eq!(resolve_oauth_timeout(0), Duration::from_millis(30_000));
+        assert_eq!(resolve_oauth_timeout(1), Duration::from_millis(1_000));
+        assert_eq!(resolve_oauth_timeout(999), Duration::from_millis(1_000));
+        assert_eq!(resolve_oauth_timeout(1_000), Duration::from_millis(1_000));
+        assert_eq!(resolve_oauth_timeout(45_000), Duration::from_millis(45_000));
+        assert_eq!(resolve_oauth_timeout(120_000), Duration::from_millis(120_000));
+        assert_eq!(resolve_oauth_timeout(999_999), Duration::from_millis(120_000));
+
+        assert_eq!(TlsProfile::for_oauth(""), TlsProfile::OpenAiOAuthH1);
+        assert_eq!(TlsProfile::for_oauth("unknown"), TlsProfile::OpenAiOAuthH1);
+        assert_eq!(
+            TlsProfile::for_oauth("claude_oauth_h1_no_alpn"),
+            TlsProfile::ClaudeOAuthH1NoAlpn
+        );
+        assert_eq!(
+            TlsProfile::for_oauth("claude_oauth_h1_no_alpn_classic"),
+            TlsProfile::ClaudeOAuthH1NoAlpnClassic
+        );
+        assert_eq!(
+            TlsProfile::for_oauth("openai_oauth_h1"),
+            TlsProfile::OpenAiOAuthH1
+        );
+        assert_eq!(
+            TlsProfile::for_oauth("antigravity_oauth_h1"),
+            TlsProfile::AntigravityOAuthH1
+        );
+        assert_eq!(
+            TlsProfile::for_oauth("default_h2_pq"),
+            TlsProfile::DefaultH2Pq
+        );
+        assert_eq!(TlsProfile::for_oauth("classic_h2"), TlsProfile::ClassicH2);
+    }
+
+    #[tokio::test]
+    async fn do_oauth_http_executes_default_h2_pq_over_h2_when_negotiated() {
+        use tokio::net::TcpListener;
+
+        let (pkey, cert, cert_der) = generate_self_signed_loopback_cert();
+        let mut acc_b =
+            boring::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acc_b.set_private_key(&pkey).unwrap();
+        acc_b.set_certificate(&cert).unwrap();
+        acc_b.set_alpn_select_callback(|_, client_protos| {
+            boring::ssl::select_next_proto(b"\x02h2\x08http/1.1", client_protos)
+                .ok_or(boring::ssl::AlpnError::NOACK)
+        });
+        let acceptor = Arc::new(acc_b.build());
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let acc = Arc::clone(&acceptor);
+        let srv = tokio::spawn(async move {
+            let (sock, _) = ln.accept().await.unwrap();
+            let tls = tokio_boring::accept(&acc, sock).await.unwrap();
+            assert_eq!(
+                tls.ssl().selected_alpn_protocol(),
+                Some(b"h2".as_slice()),
+                "default_h2_pq must offer and negotiate h2 ALPN"
+            );
+            let h2_srv = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                assert_eq!(req.version(), http::Version::HTTP_2);
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .header("x-proto", "h2")
+                        .body(Full::new(Bytes::from_static(b"{\"h2\":true}")))
+                        .unwrap(),
+                )
+            });
+            let _ = h2_srv.serve_connection(TokioIo::new(tls), svc).await;
+        });
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[addr.to_string()]));
+        let exec = LandingCageExecutor::new(guard);
+        let res = exec
+            .do_oauth_http_inner(
+                Method::POST,
+                &format!("https://{addr}/v1/messages"),
+                HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                0,
+                0,
+                "",
+                false,
+                TlsProfile::for_oauth("default_h2_pq"),
+                &[],
+                Duration::from_secs(5),
+                &[cert_der.as_slice()],
+            )
+            .await
+            .expect("default_h2_pq probe over H2 must succeed");
+        srv.await.unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, b"{\"h2\":true}");
+        assert_eq!(res.headers.get("x-proto").unwrap(), &vec!["h2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn pooled_h2_refuses_retry_for_non_idempotent_post_but_allows_idempotent_get() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let accept_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let ah = Arc::clone(&accept_hits);
+        let ph = Arc::clone(&post_hits);
+
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = ln.accept().await {
+                let hit = ah.fetch_add(1, Ordering::SeqCst);
+                let ph = Arc::clone(&ph);
+                tokio::spawn(async move {
+                    if hit == 0 || hit == 1 {
+                        // Serve H2C over loopback, receive the request, then abruptly drop TCP
+                        // (ambiguous mid-flight error after upstream receipt!).
+                        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+                        let drop_tx = Arc::new(Mutex::new(Some(drop_tx)));
+                        let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                            let ph = Arc::clone(&ph);
+                            let drop_tx = Arc::clone(&drop_tx);
+                            async move {
+                                if req.method() == Method::POST {
+                                    ph.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if let Some(tx) = drop_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                // Keep handler pending until connection is forcefully aborted.
+                                futures_util::future::pending::<()>().await;
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::new(),
+                                )))
+                            }
+                        });
+                        let h2_srv =
+                            hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                        tokio::select! {
+                            _ = h2_srv.serve_connection(TokioIo::new(sock), svc) => {}
+                            _ = drop_rx => {}
+                        }
+                    } else {
+                        // Subsequent redial attempt (e.g. GET falling through to TLS redial).
+                        drop(sock);
+                    }
+                });
+            }
+        });
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[addr.to_string()]));
+        let exec = LandingCageExecutor::new(guard);
+        let lease = SessionLeaseClaims {
+            lease_id: "l-h2".into(),
+            jti: "j-h2".into(),
+            user_id: 1,
+            api_key_id: 1,
+            work_session_id: 1,
+            platform: "anthropic".into(),
+            account_id: 42,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 1,
+            landing_node_id: 1,
+            route_chain: vec![],
+            cohort_timezone: String::new(),
+            cohort_country_code: String::new(),
+            cohort_locale: String::new(),
+            rev_seq: 1,
+            lease_epoch: 1,
+            iat: 1,
+            exp: 9999999999,
+        };
+
+        // 1) POST on pooled H2 connection that drops mid-flight MUST NOT redial/retry!
+        let tcp1 = TcpStream::connect(addr).await.unwrap();
+        let sender1 = handshake_http2_over_io(tcp1).await.unwrap();
+        exec.put_pooled_h2(42, 1, "127.0.0.1", addr.port(), sender1);
+
+        let err_post = exec
+            .do_http(
+                Method::POST,
+                &format!("https://{addr}/v1/messages"),
+                HeaderMap::new(),
+                Bytes::from_static(b"{\"prompt\":\"charge-once\"}"),
+                Some(&lease),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_post.to_string().contains("http2 pooled request"),
+            "POST must fail immediately without redial, got: {err_post}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            accept_hits.load(Ordering::SeqCst),
+            1,
+            "POST MUST NOT open a second TCP connection to redial"
+        );
+        assert!(
+            exec.get_pooled_h2(42, 1, "127.0.0.1", addr.port()).is_none(),
+            "dead pooled H2 sender must be evicted"
+        );
+
+        // 2) GET on pooled H2 connection that drops mid-flight DOES evict and attempt redial!
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        let sender2 = handshake_http2_over_io(tcp2).await.unwrap();
+        exec.put_pooled_h2(42, 1, "127.0.0.1", addr.port(), sender2);
+
+        let _ = exec
+            .do_http(
+                Method::GET,
+                &format!("https://{addr}/v1/models"),
+                HeaderMap::new(),
+                Bytes::new(),
+                Some(&lease),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            accept_hits.load(Ordering::SeqCst) >= 3,
+            "idempotent GET must fall through to redial (expected >= 3 accepts, got {})",
+            accept_hits.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_websocket_enforces_handshake_timeout_and_bounded_headers() {
+        use tokio::net::TcpListener;
+
+        // 1) Hanging server -> handshake timeout fires promptly.
+        let hang_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_s, _) = hang_ln.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let exec_hang = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[hang_addr.to_string()],
+        )));
+        let err_to = exec_hang
+            .dial_websocket_with_timeout(
+                &format!("ws://{hang_addr}/ws"),
+                &HeaderMap::new(),
+                None,
+                Duration::from_millis(100),
+            )
+            .await
+            .err()
+            .expect("hanging ws handshake must time out");
+        assert!(err_to.to_string().contains("timed out"), "got: {err_to}");
+
+        // 2) Oversized header line (>8 KiB) -> rejected without unbounded read.
+        let long_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let long_addr = long_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = long_ln.accept().await.unwrap();
+            let big_line = format!("HTTP/1.1 101 Switching Protocols\r\nX-Big: {}\r\n\r\n", "a".repeat(10_000));
+            let _ = s.write_all(big_line.as_bytes()).await;
+        });
+        let exec_long = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[long_addr.to_string()],
+        )));
+        let err_long = exec_long
+            .dial_websocket_with_timeout(
+                &format!("ws://{long_addr}/ws"),
+                &HeaderMap::new(),
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .err()
+            .expect("oversized ws header line must be rejected");
+        assert!(err_long.to_string().contains("exceeds"), "got: {err_long}");
+
+        // 3) Too many headers (>100) -> rejected.
+        let many_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let many_addr = many_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = many_ln.accept().await.unwrap();
+            let mut resp = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+            for i in 0..105 {
+                resp.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let exec_many = LandingCageExecutor::new(Arc::new(CompatSsrfGuard::new(
+            &[],
+            &[many_addr.to_string()],
+        )));
+        let err_many = exec_many
+            .dial_websocket_with_timeout(
+                &format!("ws://{many_addr}/ws"),
+                &HeaderMap::new(),
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .err()
+            .expect("too many ws headers must be rejected");
+        assert!(
+            err_many.to_string().contains("exceeded"),
+            "got: {err_many}"
         );
     }
 }

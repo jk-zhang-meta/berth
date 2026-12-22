@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,97 @@ func (m *MarketplaceUsageSnapshot) IsBillingEnqueued() bool {
 	return m != nil && m.billingEnqueued != nil && m.billingEnqueued.Load()
 }
 
+type marketplaceQuotaReservationCtxKey struct{}
+type marketplaceUsageRequestCtxKey struct{}
+
+// MarketplaceQuotaReservationHandle binds a pre-dispatch marketplace quota
+// reservation to the request or WebSocket turn context so async billing enqueue
+// can synchronously claim ownership before the handler defer runs, and still
+// release the reservation if the queued task is ever dropped before execution.
+type MarketplaceQuotaReservationHandle struct {
+	snapshot     *MarketplaceUsageSnapshot
+	forceRelease func()
+}
+
+// AcquireForBilling synchronously marks the reservation as owned by usage
+// billing and returns an abandon callback that releases it if the billing task
+// is dropped before running. Nil-safe.
+func (h *MarketplaceQuotaReservationHandle) AcquireForBilling() func() {
+	if h == nil {
+		return func() {}
+	}
+	h.snapshot.MarkBillingEnqueued()
+	return func() {
+		if h.forceRelease != nil {
+			h.forceRelease()
+		}
+	}
+}
+
+// ReleaseIfNotEnqueued releases the reservation only if async billing never claimed it.
+func (h *MarketplaceQuotaReservationHandle) ReleaseIfNotEnqueued() {
+	if h == nil || h.snapshot.IsBillingEnqueued() {
+		return
+	}
+	if h.forceRelease != nil {
+		h.forceRelease()
+	}
+}
+
+// NewMarketplaceQuotaReservationHandleForTest constructs an idempotent reservation handle for unit tests.
+func NewMarketplaceQuotaReservationHandleForTest(release func()) *MarketplaceQuotaReservationHandle {
+	var once sync.Once
+	snap := &MarketplaceUsageSnapshot{billingEnqueued: &atomic.Bool{}}
+	return &MarketplaceQuotaReservationHandle{
+		snapshot: snap,
+		forceRelease: func() {
+			once.Do(func() {
+				if release != nil {
+					release()
+				}
+			})
+		},
+	}
+}
+
+// WithMarketplaceQuotaReservation attaches a pre-dispatch quota reservation
+// handle to ctx.
+func WithMarketplaceQuotaReservation(ctx context.Context, handle *MarketplaceQuotaReservationHandle) context.Context {
+	if ctx == nil || handle == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, marketplaceQuotaReservationCtxKey{}, handle)
+}
+
+// MarketplaceQuotaReservationFromContext retrieves any pre-dispatch quota
+// reservation handle attached to ctx.
+func MarketplaceQuotaReservationFromContext(ctx context.Context) *MarketplaceQuotaReservationHandle {
+	if ctx == nil {
+		return nil
+	}
+	handle, _ := ctx.Value(marketplaceQuotaReservationCtxKey{}).(*MarketplaceQuotaReservationHandle)
+	return handle
+}
+
+// WithMarketplaceUsageRequest marks ctx as belonging to a marketplace usage
+// request whose billing task must never be silently dropped under pool overflow.
+func WithMarketplaceUsageRequest(ctx context.Context) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, marketplaceUsageRequestCtxKey{}, true)
+}
+
+// IsMarketplaceUsageRequest reports whether ctx is marked as a marketplace
+// usage request requiring mandatory billing delivery.
+func IsMarketplaceUsageRequest(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	ok, _ := ctx.Value(marketplaceUsageRequestCtxKey{}).(bool)
+	return ok
+}
+
 func (s *MarketplaceService) usageSnapshot(ctx context.Context, groupID int64) (*MarketplaceUsageSnapshot, error) {
 	return s.usageSnapshotForUser(ctx, 0, groupID)
 }
@@ -67,7 +159,8 @@ func (s *MarketplaceService) usageSnapshotForUser(ctx context.Context, userID, g
      AND ord.starts_at<=clock_timestamp()
      AND (ord.expires_at IS NULL OR ord.expires_at>clock_timestamp())
      AND (ord.quota_limit_usd IS NULL OR ord.quota_used_usd<ord.quota_limit_usd)
-   ORDER BY CASE WHEN ord.rental_mode IN ('quota','hybrid') THEN 0 ELSE 1 END,
+   ORDER BY (ord.quota_limit_usd IS NULL OR ord.quota_used_usd+ord.quota_reserved_usd<ord.quota_limit_usd) DESC,
+            CASE WHEN ord.rental_mode IN ('quota','hybrid') THEN 0 ELSE 1 END,
             ord.expires_at ASC NULLS LAST,
             ord.id ASC
    LIMIT 1
@@ -88,9 +181,17 @@ func (s *MarketplaceService) usageSnapshotForUser(ctx context.Context, userID, g
 // returned release function when the request/turn exits; it releases the
 // reservation immediately if usage billing did not take ownership.
 func (s *APIKeyService) ReserveMarketplaceQuota(ctx context.Context, key *APIKey) (func(), error) {
+	_, rel, err := s.ReserveMarketplaceQuotaContext(ctx, key)
+	return rel, err
+}
+
+// ReserveMarketplaceQuotaContext reserves a pre-dispatch quota slice and returns
+// a derived context carrying a MarketplaceQuotaReservationHandle so async usage
+// billing enqueue can synchronously claim ownership before handler defers run.
+func (s *APIKeyService) ReserveMarketplaceQuotaContext(ctx context.Context, key *APIKey) (context.Context, func(), error) {
 	noop := func() {}
 	if s == nil || s.marketplace == nil || key == nil || key.MarketplaceUsage == nil {
-		return noop, nil
+		return ctx, noop, nil
 	}
 	m := key.MarketplaceUsage
 	buyerID := key.UserID
@@ -98,10 +199,10 @@ func (s *APIKeyService) ReserveMarketplaceQuota(ctx context.Context, key *APIKey
 		buyerID = key.User.ID
 	}
 	if m.OrderID <= 0 || buyerID <= 0 || buyerID == m.SellerID {
-		return noop, nil
+		return ctx, noop, nil
 	}
 	if m.RentalMode != MarketplaceRentalModeQuota && m.RentalMode != MarketplaceRentalModeHybrid {
-		return noop, nil
+		return ctx, noop, nil
 	}
 	opID := "gw-" + uuid.NewString()
 	reserveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -114,22 +215,30 @@ func (s *APIKeyService) ReserveMarketplaceQuota(ctx context.Context, key *APIKey
 		DefaultMarketplaceQuotaReserveUSD,
 		MarketplaceQuotaReservationDefaultTTL,
 	); err != nil {
-		return noop, err
+		return ctx, noop, err
 	}
 	m.OperationID = opID
 	m.billingEnqueued = &atomic.Bool{}
 	var released atomic.Bool
-	return func() {
+	forceRelease := func() {
 		if !released.CompareAndSwap(false, true) {
-			return
-		}
-		if m.IsBillingEnqueued() {
 			return
 		}
 		relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer relCancel()
 		_ = s.marketplace.ReleaseQuotaReservation(relCtx, opID)
-	}, nil
+	}
+	handlerRelease := func() {
+		if m.IsBillingEnqueued() {
+			return
+		}
+		forceRelease()
+	}
+	handle := &MarketplaceQuotaReservationHandle{
+		snapshot:     m,
+		forceRelease: forceRelease,
+	}
+	return WithMarketplaceQuotaReservation(ctx, handle), handlerRelease, nil
 }
 
 // RefreshMarketplaceKey returns a fresh copy so asynchronous billing cannot see

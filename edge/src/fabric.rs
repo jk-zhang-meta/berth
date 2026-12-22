@@ -104,6 +104,9 @@ const RESTORE_ROUTE_CONCURRENCY: usize = 8;
 const RESTORE_ROUTES_DEADLINE: Duration = Duration::from_secs(5);
 const EVICTION_UNREGISTER_TIMEOUT: Duration = Duration::from_millis(500);
 const EVICTION_UNREGISTER_CONCURRENCY: usize = 4;
+const MAX_PENDING_TRUNK_FLOW_CANCELS: usize = 4096;
+const MAX_TRUNK_FLOW_CANCEL_RETRIES: u32 = 8;
+const TRUNK_CANCEL_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Immediate post-connect upstream failure window: if a `fabricd`-backed socket drops with zero
 /// valid upstream handshake/frames within this lifetime, treat it as an upstream dial failure
@@ -868,21 +871,38 @@ pub enum EarlyDropFeedback {
 
 /// Deduplicated FIFO queue for pending `DELETE /v1/trunk/flows/{flow_id}` cancellations.
 ///
-/// Tracks BOTH queued and currently `in_flight` IDs so unacknowledged drained IDs are ALWAYS
-/// restored unconditionally to the front of the queue (zero drop ceiling) AND `shutdown()`
-/// snapshots `pending ∪ in_flight` without ever losing an overlapping reclamation batch.
+/// Tracks BOTH queued and currently `in_flight` IDs so `shutdown()` snapshots `pending ∪ in_flight`
+/// without losing an overlapping reclamation batch, while bounding total queue capacity
+/// (`MAX_PENDING_TRUNK_FLOW_CANCELS`) and per-flow retry attempts (`MAX_TRUNK_FLOW_CANCEL_RETRIES`)
+/// to prevent unbounded growth or permanent head-of-line stalling.
 #[derive(Debug, Default)]
 struct PendingTrunkFlowCancelQueue {
     order: VecDeque<String>,
     present: HashSet<String>,
     in_flight: HashSet<String>,
+    retries: HashMap<String, u32>,
 }
 
 impl PendingTrunkFlowCancelQueue {
     fn push_back(&mut self, flow_id: String) {
-        if !self.in_flight.contains(&flow_id) && self.present.insert(flow_id.clone()) {
-            self.order.push_back(flow_id);
+        if self.in_flight.contains(&flow_id) || self.present.contains(&flow_id) {
+            return;
         }
+        while self.order.len() >= MAX_PENDING_TRUNK_FLOW_CANCELS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.present.remove(&evicted);
+                self.retries.remove(&evicted);
+                warn!(
+                    flow_id = %evicted,
+                    cap = MAX_PENDING_TRUNK_FLOW_CANCELS,
+                    "pending trunk flow cancel queue at capacity; evicting oldest entry"
+                );
+            } else {
+                break;
+            }
+        }
+        self.present.insert(flow_id.clone());
+        self.order.push_back(flow_id);
     }
 
     fn drain_batch(&mut self, max_batch: usize) -> Vec<String> {
@@ -898,21 +918,81 @@ impl PendingTrunkFlowCancelQueue {
         out
     }
 
-    fn finish_batch(&mut self, batch: Vec<String>, acked: &HashSet<String>, shutdown: bool) {
-        let mut unacked = Vec::new();
+    fn finish_batch(
+        &mut self,
+        batch: Vec<String>,
+        started: &HashSet<String>,
+        acked: &HashSet<String>,
+        shutdown: bool,
+    ) -> (usize, usize) {
+        let mut unstarted = Vec::new();
+        let mut first_retry = Vec::new();
+        let mut rotated_retry = Vec::new();
+        let mut failed_count = 0usize;
+        let mut dropped_count = 0usize;
         for fid in batch {
             self.in_flight.remove(&fid);
-            if !acked.contains(&fid) {
-                unacked.push(fid);
+            if acked.contains(&fid) {
+                self.retries.remove(&fid);
+            } else if !started.contains(&fid) {
+                // Never acquired a concurrency permit / never started an RPC:
+                // re-queue cleanly without consuming any retry budget!
+                if !shutdown {
+                    unstarted.push(fid);
+                }
+            } else {
+                failed_count += 1;
+                if !shutdown {
+                    let attempts = self.retries.entry(fid.clone()).or_insert(0);
+                    *attempts += 1;
+                    if *attempts >= MAX_TRUNK_FLOW_CANCEL_RETRIES {
+                        self.retries.remove(&fid);
+                        dropped_count += 1;
+                        warn!(
+                            flow_id = %fid,
+                            attempts = MAX_TRUNK_FLOW_CANCEL_RETRIES,
+                            "dropping trunk flow cancel after max retries to prevent head-of-line stall"
+                        );
+                    } else if *attempts == 1 {
+                        first_retry.push(fid);
+                    } else {
+                        // Rotate repeated failures behind healthy queued flows to avoid HOL blocking.
+                        rotated_retry.push(fid);
+                    }
+                }
             }
         }
         if !shutdown {
-            for fid in unacked.into_iter().rev() {
+            for fid in first_retry.into_iter().rev() {
                 if !self.in_flight.contains(&fid) && self.present.insert(fid.clone()) {
                     self.order.push_front(fid);
                 }
             }
+            for fid in unstarted.into_iter().rev() {
+                if !self.in_flight.contains(&fid) && self.present.insert(fid.clone()) {
+                    self.order.push_front(fid);
+                }
+            }
+            for fid in rotated_retry {
+                if !self.in_flight.contains(&fid) && self.present.insert(fid.clone()) {
+                    self.order.push_back(fid);
+                }
+            }
+            while self.order.len() > MAX_PENDING_TRUNK_FLOW_CANCELS {
+                if let Some(evicted) = self.order.pop_back() {
+                    self.present.remove(&evicted);
+                    self.retries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
         }
+        (failed_count, dropped_count)
+    }
+
+    #[cfg(test)]
+    fn retry_count(&self, flow_id: &str) -> u32 {
+        self.retries.get(flow_id).copied().unwrap_or(0)
     }
 
     fn drain_all_including_in_flight(&mut self) -> Vec<String> {
@@ -929,6 +1009,7 @@ impl PendingTrunkFlowCancelQueue {
             }
         }
         self.present.clear();
+        self.retries.clear();
         out
     }
 
@@ -936,7 +1017,6 @@ impl PendingTrunkFlowCancelQueue {
         self.order.is_empty()
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.order.len()
     }
@@ -2792,14 +2872,20 @@ impl FabricBridge {
         classify_trunk_client_error(err)
     }
 
+    #[cfg(test)]
     async fn reclaim_pending_trunk_flow_cancels(&self) {
+        let _ = self.reclaim_pending_trunk_flow_cancels_once().await;
+    }
+
+    /// Reclaims up to 32 pending trunk flow cancellations and returns `(remaining_len, failed_count)`.
+    async fn reclaim_pending_trunk_flow_cancels_once(&self) -> (usize, usize) {
         const MAX_CANCEL_BATCH: usize = 32;
         if *self.shutdown_tx.borrow() || self.is_local_socket_missing() {
-            return;
+            return (0, 0);
         }
         let _reclaim_guard = self.trunk_cancel_reclaim_lock.lock().await;
         if *self.shutdown_tx.borrow() || self.is_local_socket_missing() {
-            return;
+            return (0, 0);
         }
         let batch_ids: Vec<String> = {
             let mut q = self
@@ -2807,23 +2893,36 @@ impl FabricBridge {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
-                return;
+                return (0, 0);
             }
             q.drain_batch(MAX_CANCEL_BATCH)
         };
+        let started = Arc::new(std::sync::Mutex::new(HashSet::with_capacity(batch_ids.len())));
         let acked = Arc::new(std::sync::Mutex::new(HashSet::with_capacity(batch_ids.len())));
         let client = self.client.clone();
         let per_rpc = self.rpc_timeout.min(EVICTION_UNREGISTER_TIMEOUT);
+        let batch_deadline = Instant::now() + EVICTION_UNREGISTER_TIMEOUT;
         let sem = Arc::new(Semaphore::new(EVICTION_UNREGISTER_CONCURRENCY));
         let futs = batch_ids.iter().cloned().map(|fid| {
             let sem = Arc::clone(&sem);
             let client = client.clone();
+            let started = Arc::clone(&started);
             let acked = Arc::clone(&acked);
             async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
-                if cancel_trunk_flow_once(&client, &fid, per_rpc, "reaper").await {
+                let Some(rem) = batch_deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                if rem.is_zero() {
+                    return;
+                }
+                started
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(fid.clone());
+                if cancel_trunk_flow_once(&client, &fid, per_rpc.min(rem), "reaper").await {
                     acked.lock().unwrap_or_else(|e| e.into_inner()).insert(fid);
                 }
             }
@@ -2841,15 +2940,15 @@ impl FabricBridge {
             _ = tokio::time::timeout(EVICTION_UNREGISTER_TIMEOUT, join_all(futs)) => {}
         }
 
-        // Restore EVERY unacknowledged drained flow ID unconditionally (zero drop ceiling!) and
-        // clear in-flight tracking; if shutdown is already taking ownership, restore any unacked
-        // IDs before releasing `trunk_cancel_reclaim_lock` so shutdown's drain sees 100% of them.
+        let started_set = started.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let acked_set = acked.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut q = self
             .pending_trunk_flow_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        q.finish_batch(batch_ids, &acked_set, false);
+        let (failed_count, _dropped_count) =
+            q.finish_batch(batch_ids, &started_set, &acked_set, false);
+        (q.len(), failed_count)
     }
 
     async fn reconcile_and_renew_trunk_services(&self) {
@@ -5682,6 +5781,7 @@ async fn run_heartbeat_loop(
 
     let mut next_hb = Instant::now() + hb_wait;
     let mut next_status = Instant::now() + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
+    let mut next_cancel_retry: Option<Instant> = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -5699,7 +5799,17 @@ async fn run_heartbeat_loop(
             next_hb = after + hb_wait;
             next_status = after + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
             bridge.reclaim_drained_retired_routes().await;
-            bridge.reclaim_pending_trunk_flow_cancels().await;
+            let (remaining, failed) = bridge.reclaim_pending_trunk_flow_cancels_once().await;
+            if remaining > 0 {
+                if failed > 0 {
+                    next_cancel_retry = Some(Instant::now() + TRUNK_CANCEL_ERROR_BACKOFF);
+                } else {
+                    next_cancel_retry = None;
+                    reclaim_notify.notify_one();
+                }
+            } else {
+                next_cancel_retry = None;
+            }
             continue;
         }
         if now >= next_status {
@@ -5711,8 +5821,26 @@ async fn run_heartbeat_loop(
             next_status = Instant::now() + hb_wait.min(DEFAULT_STATUS_POLL_INTERVAL);
             continue;
         }
+        if let Some(retry_at) = next_cancel_retry
+            && now >= retry_at
+        {
+            next_cancel_retry = None;
+            bridge.reclaim_drained_retired_routes().await;
+            let (remaining, failed) = bridge.reclaim_pending_trunk_flow_cancels_once().await;
+            if remaining > 0 {
+                if failed > 0 {
+                    next_cancel_retry = Some(Instant::now() + TRUNK_CANCEL_ERROR_BACKOFF);
+                } else {
+                    reclaim_notify.notify_one();
+                }
+            }
+            continue;
+        }
 
-        let next_wake = next_hb.min(next_status);
+        let mut next_wake = next_hb.min(next_status);
+        if let Some(retry_at) = next_cancel_retry {
+            next_wake = next_wake.min(retry_at);
+        }
         let sleep_dur = next_wake.saturating_duration_since(now);
         drop(bridge);
 
@@ -5724,7 +5852,7 @@ async fn run_heartbeat_loop(
                 }
             }
             _ = tokio::time::sleep(sleep_dur) => {
-                // Top of loop services due next_hb / next_status immediately.
+                // Top of loop services due next_hb / next_status / next_cancel_retry immediately.
             }
             _ = reclaim_notify.notified() => {
                 if *shutdown_rx.borrow() {
@@ -5734,7 +5862,17 @@ async fn run_heartbeat_loop(
                     return;
                 };
                 bridge.reclaim_drained_retired_routes().await;
-                bridge.reclaim_pending_trunk_flow_cancels().await;
+                let (remaining, failed) = bridge.reclaim_pending_trunk_flow_cancels_once().await;
+                if remaining > 0 {
+                    if failed > 0 {
+                        next_cancel_retry = Some(Instant::now() + TRUNK_CANCEL_ERROR_BACKOFF);
+                    } else {
+                        next_cancel_retry = None;
+                        reclaim_notify.notify_one();
+                    }
+                } else {
+                    next_cancel_retry = None;
+                }
             }
         }
     }
@@ -15434,5 +15572,208 @@ mod tests {
         bridge_quota.shutdown().await;
         server_quota.stop().await;
         let _ = stop_echo.send(true);
+    }
+
+    #[test]
+    fn pending_trunk_flow_cancel_queue_caps_size_and_evicts_poison_flow_after_max_retries() {
+        let mut q = PendingTrunkFlowCancelQueue::default();
+
+        // 1) Queue cap strictly bounds memory at MAX_PENDING_TRUNK_FLOW_CANCELS.
+        for i in 0..(MAX_PENDING_TRUNK_FLOW_CANCELS + 50) {
+            q.push_back(format!("flow-{i:06}"));
+        }
+        assert_eq!(q.len(), MAX_PENDING_TRUNK_FLOW_CANCELS);
+        assert!(!q.contains("flow-000000"), "oldest overflow entry must be evicted");
+        assert!(q.contains(&format!("flow-{:06}", MAX_PENDING_TRUNK_FLOW_CANCELS + 49)));
+
+        // 2) Poison flow failing MAX_TRUNK_FLOW_CANCEL_RETRIES times is rotated after 2nd failure
+        //    and eventually dropped so it can never permanently HOL-stall healthy flows.
+        let mut q2 = PendingTrunkFlowCancelQueue::default();
+        q2.push_back("poison".into());
+        q2.push_back("healthy".into());
+
+        // Attempt 1: poison fails, healthy succeeds -> poison stays at front for 1 immediate retry.
+        let b1 = q2.drain_batch(2);
+        let s1: HashSet<String> = b1.iter().cloned().collect();
+        let ack1 = HashSet::from(["healthy".to_string()]);
+        let (failed1, dropped1) = q2.finish_batch(b1, &s1, &ack1, false);
+        assert_eq!((failed1, dropped1), (1, 0));
+        assert!(q2.contains("poison"));
+
+        // Push a new healthy flow; Attempt 2: poison fails again -> rotated behind new flows.
+        q2.push_back("healthy-2".into());
+        let b2 = q2.drain_batch(1);
+        assert_eq!(b2, vec!["poison".to_string()]);
+        let s2: HashSet<String> = b2.iter().cloned().collect();
+        let (failed2, dropped2) = q2.finish_batch(b2, &s2, &HashSet::new(), false);
+        assert_eq!((failed2, dropped2), (1, 0));
+        // Next pop must be healthy-2, NOT poison!
+        let b3 = q2.drain_batch(1);
+        assert_eq!(b3, vec!["healthy-2".to_string()]);
+        let s3: HashSet<String> = b3.iter().cloned().collect();
+        q2.finish_batch(b3, &s3, &HashSet::from(["healthy-2".to_string()]), false);
+
+        // Drain poison through remaining retries until evicted at MAX_TRUNK_FLOW_CANCEL_RETRIES.
+        let mut evicted = false;
+        for _ in 2..MAX_TRUNK_FLOW_CANCEL_RETRIES {
+            let b = q2.drain_batch(1);
+            assert_eq!(b, vec!["poison".to_string()]);
+            let s: HashSet<String> = b.iter().cloned().collect();
+            let (_, dropped) = q2.finish_batch(b, &s, &HashSet::new(), false);
+            if dropped > 0 {
+                evicted = true;
+            }
+        }
+        assert!(evicted, "poison flow must be dropped at MAX_TRUNK_FLOW_CANCEL_RETRIES");
+        assert!(q2.is_empty());
+
+        // 3) Unstarted flows (never acquired semaphore permit before batch timeout) MUST preserve
+        //    their entire retry budget and NOT be charged failures or dropped!
+        let mut q3 = PendingTrunkFlowCancelQueue::default();
+        for id in ["slow-1", "slow-2", "unstarted-1", "unstarted-2"] {
+            q3.push_back(id.into());
+        }
+        for round in 1..=MAX_TRUNK_FLOW_CANCEL_RETRIES {
+            let batch = q3.drain_batch(4);
+            // Simulate only "slow-1" and "slow-2" acquiring permits and timing out.
+            let started = HashSet::from(["slow-1".to_string(), "slow-2".to_string()]);
+            let (failed, dropped) = q3.finish_batch(batch, &started, &HashSet::new(), false);
+            if round < MAX_TRUNK_FLOW_CANCEL_RETRIES {
+                assert_eq!((failed, dropped), (2, 0));
+                assert_eq!(q3.retry_count("slow-1"), round);
+                assert_eq!(q3.retry_count("slow-2"), round);
+            } else {
+                assert_eq!((failed, dropped), (2, 2));
+                assert!(!q3.contains("slow-1"));
+                assert!(!q3.contains("slow-2"));
+            }
+            assert!(q3.contains("unstarted-1"), "unstarted-1 must never be dropped");
+            assert!(q3.contains("unstarted-2"), "unstarted-2 must never be dropped");
+            assert_eq!(
+                q3.retry_count("unstarted-1"),
+                0,
+                "unstarted flow must retain full retry budget (0 retries charged)"
+            );
+            assert_eq!(
+                q3.retry_count("unstarted-2"),
+                0,
+                "unstarted flow must retain full retry budget (0 retries charged)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trunk_reclaim_drains_over_32_flow_cancels_automatically_via_renotify() {
+        let server = MockFabricServer::start_tcp(Some("drain-64"), 60).await;
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "drain-64".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge started");
+
+        // Enqueue 70 pending cancellations (> 2x MAX_CANCEL_BATCH=32) and notify once!
+        let ids: Vec<String> = (1..=70usize).map(|i| format!("{i:032x}")).collect();
+        {
+            let mut q = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for fid in &ids {
+                q.push_back(fid.clone());
+            }
+        }
+        bridge.retired_reclaim_notify.notify_one();
+
+        // All 70 flows MUST drain quickly (well before the 30s heartbeat interval!) via re-notify.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let cancelled_len = server.state.lock().await.trunk_cancelled_flows.len();
+            if cancelled_len == 70 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected all 70 trunk flow cancels to drain automatically via re-notify, got {cancelled_len}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        bridge.shutdown().await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trunk_reclaim_slow_batch_charges_retries_only_to_started_rpcs() {
+        let server = MockFabricServer::start_tcp(Some("started-only-tok"), 60).await;
+        let bridge = FabricBridge::start_with_timing(
+            FabricIntegrationConfig {
+                enabled: Some(true),
+                socket: server.endpoint.clone(),
+                auth_token: "started-only-tok".into(),
+                trunk_enabled: true,
+                ..Default::default()
+            },
+            7,
+            "ingress-7",
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge started");
+
+        // Delay cancel RPCs beyond the 500ms batch timeout so ONLY the first
+        // EVICTION_UNREGISTER_CONCURRENCY (4) flows acquire a semaphore permit and start RPCs,
+        // while the remaining 8 flows never start!
+        {
+            let mut st = server.state.lock().await;
+            st.trunk_cancel_delay = Duration::from_millis(700);
+            st.trunk_cancel_error = Some((503, "transient".into(), "slow cancel".into()));
+        }
+        let ids: Vec<String> = (1..=12usize).map(|i| format!("flow-{i:04}")).collect();
+        {
+            let mut q = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for fid in &ids {
+                q.push_back(fid.clone());
+            }
+        }
+
+        let (remaining, failed) = bridge.reclaim_pending_trunk_flow_cancels_once().await;
+        assert_eq!(remaining, 12);
+        assert_eq!(
+            failed, EVICTION_UNREGISTER_CONCURRENCY,
+            "only the {EVICTION_UNREGISTER_CONCURRENCY} permit-holding flows should count as failed"
+        );
+        {
+            let q = bridge
+                .pending_trunk_flow_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let charged: usize = ids.iter().filter(|id| q.retry_count(id) == 1).count();
+            let uncharged: usize = ids.iter().filter(|id| q.retry_count(id) == 0).count();
+            assert_eq!(charged, EVICTION_UNREGISTER_CONCURRENCY);
+            assert_eq!(uncharged, 12 - EVICTION_UNREGISTER_CONCURRENCY);
+        }
+
+        bridge.shutdown().await;
+        server.stop().await;
     }
 }

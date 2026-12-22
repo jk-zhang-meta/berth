@@ -419,3 +419,84 @@ func TestResolveUpstreamCredential_ExtremeHardeningAndFailClosed(t *testing.T) {
 	claimed := leases.ListPendingOAuthTasksForNode(ctx, landing.ID)
 	require.Empty(t, claimed)
 }
+
+func TestResolveUpstreamCredential_GrokDoesNotOverwriteLandingCageUAOrVersion(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	zoneStore := NewMemoryZoneStore(true)
+	zones := NewBerthZoneServiceWithStore(zoneStore)
+	zList, err := zones.ListZones(ctx)
+	require.NoError(t, err)
+	landing, err := zones.CreateNode(ctx, EdgeNode{
+		Name:            "grok-land",
+		ZoneID:          zList[2].ID,
+		Roles:           []string{EdgeRoleLanding},
+		PublicAddr:      "http://6.6.6.6:19443",
+		ExitCountryCode: "US",
+		ExitTimezone:    "America/Los_Angeles",
+		ExitLocale:      "en_US.UTF-8",
+		Status:          EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+
+	var revSeq int64 = 1
+	grants := NewBerthLandingGrantServiceWithStore(NewMemoryLandingGrantStore(zoneStore, &revSeq))
+	grant, err := grants.CreateGrant(ctx, CreateLandingGrantInput{
+		NodeID:         landing.ID,
+		GranteeUserID:  7,
+		MaxBytes:       1024 * 1024,
+		MaxAccounts:    5,
+		MaxRPM:         60,
+		MaxConcurrency: 5,
+	})
+	require.NoError(t, err)
+	leases := NewBerthEdgeLeaseServiceWithStore(NewMemoryEdgeLeaseStore(&revSeq), zones, grants, pub, priv, "k-grok")
+
+	now := time.Now()
+	lookup := &fakeEdgeAccountLookup{
+		accounts: map[int64]*Account{
+			301: {
+				ID:       301,
+				Platform: PlatformGrok,
+				Type:     AccountTypeOAuth,
+				Status:   StatusActive,
+				Credentials: map[string]any{
+					"access_token": "grok-oauth-at",
+					"expires_at":   now.Add(time.Hour).Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	cages := &fakeEdgeCageLookup{
+		cages: map[int64]*AccountCage{
+			301: {
+				ID:               31,
+				AccountID:        301,
+				ClientOS:         "MacOS",
+				ClientArch:       "arm64",
+				ClientAppVersion: "1.0.46",
+			},
+		},
+	}
+
+	lGrok, err := leases.MintLease(ctx, MintLeaseInput{
+		UserID: 7, Platform: PlatformGrok, AccountID: 301, GrantID: grant.ID, LandingNodeID: landing.ID, PreferredZoneSlug: "overseas",
+	})
+	require.NoError(t, err)
+
+	cred, err := ResolveUpstreamCredentialForLeaseWithDeps(ctx, leases, lookup, cages, nil, landing.ID, lGrok.LeaseID, 301, now)
+	require.NoError(t, err)
+	require.Equal(t, "Bearer grok-oauth-at", cred.Headers["Authorization"])
+	require.Equal(t, "xai-grok-cli", cred.Headers["X-XAI-Token-Auth"])
+	require.Equal(t, "grok-pager", cred.Headers["x-grok-client-identifier"])
+	require.Equal(t, "interactive", cred.Headers["x-grok-client-mode"])
+	require.Equal(t, "authenticate-response", cred.Headers["x-authenticateresponse"])
+	require.NotContains(t, cred.Headers, "User-Agent", "Central must not stamp runtime.GOOS/GOARCH User-Agent over Landing's cage-converged UA")
+	require.NotContains(t, cred.Headers, "x-grok-client-version", "Central must not overwrite Landing's cage-converged x-grok-client-version")
+	require.NotNil(t, cred.CageIdentity)
+	require.Equal(t, "MacOS", cred.CageIdentity.ClientOS)
+	require.Equal(t, "arm64", cred.CageIdentity.ClientArch)
+	require.NotEmpty(t, cred.CageIdentity.ClientAppVersion)
+}

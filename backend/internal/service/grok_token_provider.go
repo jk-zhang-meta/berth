@@ -79,18 +79,19 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 	if strings.TrimSpace(account.GetGrokRefreshToken()) == "" {
 		return "", withGrokCredentialFailureSnapshot(errGrokOAuthRefreshTokenMissing, account)
 	}
+	effectiveSkew := grokTokenRefreshWindowWithJitter(account.ID, grokTokenRefreshSkew)
 	cacheKey := GrokTokenCacheKey(account)
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil {
 			cachedToken := strings.TrimSpace(token)
 			if cachedToken != "" && accountAccessToken != "" && cachedToken == accountAccessToken &&
-				expiresAt != nil && time.Until(*expiresAt) > grokTokenRefreshSkew {
+				expiresAt != nil && time.Until(*expiresAt) > effectiveSkew {
 				return cachedToken, nil
 			}
 		}
 	}
 
-	needsRefresh := expiresAt == nil || time.Until(*expiresAt) <= grokTokenRefreshSkew
+	needsRefresh := expiresAt == nil || time.Until(*expiresAt) <= effectiveSkew
 	if needsRefresh {
 		if p.refreshAPI == nil || p.executor == nil {
 			return "", errGrokOAuthRefreshNotConfigured
@@ -157,10 +158,12 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 				case until > 0:
 					ttl = until
 				default:
-					ttl = time.Minute
+					ttl = 0
 				}
 			}
-			_ = p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl)
+			if ttl > 0 {
+				_ = p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl)
+			}
 		}
 	}
 
@@ -192,10 +195,11 @@ func (p *GrokTokenProvider) GetAccessTokenForManualTest(ctx context.Context, acc
 		return "", errGrokOAuthRefreshTokenMissing
 	}
 
+	effectiveSkew := grokTokenRefreshWindowWithJitter(account.ID, grokTokenRefreshSkew)
 	accessToken := strings.TrimSpace(account.GetGrokAccessToken())
 	expiresAt := account.GetCredentialAsTime("expires_at")
 	tokenValid := accessToken != "" && expiresAt != nil && time.Now().Before(*expiresAt)
-	if accessToken != "" && expiresAt != nil && time.Until(*expiresAt) > grokTokenRefreshSkew {
+	if accessToken != "" && expiresAt != nil && time.Until(*expiresAt) > effectiveSkew {
 		return accessToken, nil
 	}
 

@@ -110,8 +110,9 @@
           <template #header-select>
             <input
               type="checkbox"
-              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-40"
               :checked="allVisibleSelected"
+              :disabled="selectableProxies.length === 0"
               @click.stop
               @change="toggleSelectAllVisible($event)"
             />
@@ -119,17 +120,29 @@
 
           <template #cell-select="{ row }">
             <input
+              v-if="!isManagedNonOwnedProxy(row)"
               type="checkbox"
               class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
               :checked="selectedProxyIds.has(row.id)"
               @click.stop
               @change="toggleSelectRow(row.id, $event)"
             />
+            <span v-else class="inline-block h-4 w-4" aria-hidden="true"></span>
           </template>
 
           <template #cell-name="{ row, value }">
-            <div class="flex flex-col">
-              <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+            <div class="flex flex-col gap-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+                <span
+                  v-if="row.is_rental"
+                  class="badge badge-primary"
+                >租用代理</span>
+                <span
+                  v-else-if="isEdgeLandingRow(row)"
+                  class="badge badge-info"
+                >平台落地节点</span>
+              </div>
               <span
                 v-if="isAdminView && row.owner_label"
                 class="text-xs text-gray-500 dark:text-gray-400"
@@ -151,7 +164,13 @@
           </template>
 
           <template #cell-address="{ row }">
-            <div class="flex items-center gap-1.5">
+            <span
+              v-if="isRedactedAddress(row)"
+              class="text-xs text-gray-400 dark:text-gray-500"
+            >
+              {{ row.is_rental ? '已隐藏（租用代理）' : isEdgeLandingRow(row) ? '已隐藏（平台落地节点）' : '-' }}
+            </span>
+            <div v-else class="flex items-center gap-1.5">
               <code class="code text-xs">{{ row.host }}:{{ row.port }}</code>
               <div class="relative">
                 <button
@@ -269,7 +288,7 @@
           <template #cell-account_count="{ row, value }">
             <div class="inline-flex items-center">
               <button
-                v-if="(value || 0) > 0"
+                v-if="(value || 0) > 0 && !isManagedNonOwnedProxy(row)"
                 type="button"
                 class="inline-flex items-center rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium font-mono text-primary-700 hover:bg-gray-200 dark:bg-dark-600 dark:text-primary-300 dark:hover:bg-dark-500 transition-colors"
                 :title="t('admin.proxies.columns.accounts')"
@@ -282,7 +301,7 @@
                 class="inline-flex items-center rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium font-mono text-gray-400 dark:bg-dark-600 dark:text-gray-400"
                 :title="t('admin.proxies.columns.accounts')"
               >
-                0 / {{ row.max_accounts || '∞' }}
+                {{ value || 0 }} / {{ row.max_accounts || '∞' }}
               </span>
             </div>
           </template>
@@ -345,7 +364,11 @@
           </template>
 
           <template #cell-actions="{ row }">
-            <div class="flex items-center gap-1">
+            <span
+              v-if="isManagedNonOwnedProxy(row)"
+              class="text-xs text-gray-400 dark:text-gray-500"
+            >仅用于账号绑定</span>
+            <div v-else class="flex items-center gap-1">
               <button
                 @click="handleTestConnection(row)"
                 :disabled="testingProxyIds.has(row.id)"
@@ -825,7 +848,7 @@
             </button>
           </div>
         </div>
-        <div>
+        <div v-if="!isEditingEdgeLandingProxy">
           <label class="input-label">{{ t('admin.proxies.status') }}</label>
           <Select
             v-model="editForm.status"
@@ -864,11 +887,11 @@
             @change="editExpiresDirty = true"
           />
         </div>
-        <div>
+        <div v-if="!isEditingEdgeLandingProxy">
           <label class="input-label">{{ t('admin.proxies.fallbackMode') }}</label>
           <Select v-model="editForm.fallback_mode" :options="fallbackModeOptions" />
         </div>
-        <div v-if="editForm.fallback_mode === 'proxy'">
+        <div v-if="!isEditingEdgeLandingProxy && editForm.fallback_mode === 'proxy'">
           <label class="input-label">{{ t('admin.proxies.backupProxy') }}</label>
           <Select v-model="editForm.backup_proxy_id" :options="backupProxyOptions(editingProxy?.id)" />
         </div>
@@ -876,7 +899,13 @@
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div>
             <label class="input-label">{{ t('admin.proxies.maxAccounts') }}</label>
-            <input v-model.number="editForm.max_accounts" type="number" min="0" class="input" />
+            <input
+              v-model.number="editForm.max_accounts"
+              type="number"
+              :min="isEditingEdgeLandingProxy ? 1 : 0"
+              class="input"
+              data-test="edit-proxy-max-accounts"
+            />
           </div>
           <div>
             <label class="input-label">{{ t('admin.proxies.maxRPM') }}</label>
@@ -1228,6 +1257,23 @@ const testingProxyIds = ref<Set<number>>(new Set())
 const qualityCheckingProxyIds = ref<Set<number>>(new Set())
 const batchTesting = ref(false)
 const batchQualityChecking = ref(false)
+const isEdgeLandingRow = (row: Proxy) =>
+  Boolean(row.is_edge_landing) || (row.host || '').trim().toLowerCase().endsWith('.edge.internal')
+const isManagedNonOwnedProxy = (row: Proxy) =>
+  isPersonalScope.value && (Boolean(row.is_rental) || isEdgeLandingRow(row))
+const isRedactedAddress = (row: Proxy) =>
+  !row.host || !row.port || isManagedNonOwnedProxy(row)
+const selectableProxies = computed(() =>
+  proxies.value.filter((proxy) => !isManagedNonOwnedProxy(proxy))
+)
+const parseExpiryDateToUnix = (value: string): number | null => {
+  const trimmed = (value || '').trim()
+  if (!trimmed) return null
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T23:59:59Z` : trimmed
+  const ms = new Date(normalized).getTime()
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null
+}
+
 const proxyTableRef = ref<HTMLElement | null>(null)
 const {
   selectedSet: selectedProxyIds,
@@ -1241,7 +1287,7 @@ const {
   toggleVisible,
   batchUpdate
 } = useTableSelection<Proxy>({
-  rows: proxies,
+  rows: selectableProxies,
   getId: (proxy) => proxy.id
 })
 useSwipeSelect(proxyTableRef, {
@@ -1346,7 +1392,7 @@ const loadOwnerOptions = async () => {
 }
 const backupProxyOptions = (excludeId?: number) =>
   allProxiesForBackup.value
-    .filter(p => p.id !== excludeId && !p.is_rental && Boolean(p.host))
+    .filter(p => p.id !== excludeId && !p.is_rental && !isEdgeLandingRow(p) && Boolean(p.host))
     .map(p => ({ label: `${p.name} (${p.host}:${p.port})`, value: p.id }))
 
 let abortController: AbortController | null = null
@@ -1386,6 +1432,9 @@ const buildProxyQueryFilters = () => {
 }
 
 const loadProxiesInternal = async (silent = false) => {
+  if (silent && abortController) {
+    return
+  }
   if (abortController) {
     abortController.abort()
   }
@@ -1613,7 +1662,7 @@ const handleCreateProxy = async () => {
       port: createForm.port,
       username: createForm.username.trim() || null,
       password: createForm.password.trim() || null,
-      expires_at: createForm.expires_at ? Math.floor(new Date(createForm.expires_at).getTime() / 1000) : null,
+      expires_at: parseExpiryDateToUnix(createForm.expires_at),
       fallback_mode: createForm.fallback_mode,
       backup_proxy_id: createForm.fallback_mode === 'proxy' ? createForm.backup_proxy_id : null,
       expiry_warn_days: createForm.expiry_warn_days,
@@ -1645,7 +1694,13 @@ const handleEdit = (proxy: Proxy) => {
   editForm.fallback_mode = proxy.fallback_mode || 'none'
   editForm.backup_proxy_id = proxy.backup_proxy_id ?? null
   editForm.expiry_warn_days = proxy.expiry_warn_days ?? 7
-  editForm.max_accounts = proxy.max_accounts ?? 0
+  const isEdgeLanding =
+    Boolean(proxy.is_edge_landing) ||
+    (proxy.host || '').trim().toLowerCase().endsWith('.edge.internal') ||
+    (!(proxy.host || '').trim() && (proxy.name || '').startsWith('edge-landing-'))
+  editForm.max_accounts = isEdgeLanding
+    ? Math.max(1, proxy.max_accounts ?? 1)
+    : (proxy.max_accounts ?? 0)
   editForm.max_rpm = proxy.max_rpm ?? 0
   editForm.max_concurrency = proxy.max_concurrency ?? 0
   editPasswordVisible.value = false
@@ -1679,7 +1734,11 @@ const handleUpdateProxy = async () => {
     appStore.showError(t('admin.proxies.nameRequired'))
     return
   }
-  if (!isEditingEdgeLandingProxy.value) {
+  if (isEditingEdgeLandingProxy.value) {
+    if (!Number.isFinite(editForm.max_accounts) || editForm.max_accounts < 1) {
+      editForm.max_accounts = 1
+    }
+  } else {
     if (!editForm.host.trim()) {
       appStore.showError(t('admin.proxies.hostRequired'))
       return
@@ -1694,18 +1753,18 @@ const handleUpdateProxy = async () => {
   try {
     const updateData: any = {
       name: editForm.name.trim(),
-      fallback_mode: editForm.fallback_mode,
-      backup_proxy_id: editForm.fallback_mode === 'proxy' ? editForm.backup_proxy_id : null,
+      fallback_mode: isEditingEdgeLandingProxy.value ? 'none' : editForm.fallback_mode,
+      backup_proxy_id: !isEditingEdgeLandingProxy.value && editForm.fallback_mode === 'proxy' ? editForm.backup_proxy_id : null,
       expiry_warn_days: editForm.expiry_warn_days,
-      max_accounts: editForm.max_accounts,
+      max_accounts: isEditingEdgeLandingProxy.value ? Math.max(1, Math.trunc(editForm.max_accounts)) : editForm.max_accounts,
       max_rpm: editForm.max_rpm,
       max_concurrency: editForm.max_concurrency,
     }
-    if (editStatusDirty.value) {
+    if (editStatusDirty.value && !isEditingEdgeLandingProxy.value) {
       updateData.status = editForm.status
     }
     if (editExpiresDirty.value) {
-      updateData.expires_at = editForm.expires_at ? Math.floor(new Date(editForm.expires_at).getTime() / 1000) : null
+      updateData.expires_at = parseExpiryDateToUnix(editForm.expires_at)
     }
     if (!isEditingEdgeLandingProxy.value) {
       updateData.protocol = editForm.protocol
@@ -1853,7 +1912,7 @@ const runProxyTest = async (proxyId: number, notify: boolean) => {
   try {
     // Route A: for Edge Landing proxies, run real browser-origin `gstatic/generate_204`
     // probing through the lowest-RTT HTTPS Ingress node from the user's current network.
-    const direct = await runBrowserDirectEdgeProbe(proxyId)
+    const direct = await runBrowserDirectEdgeProbe(proxyId, { isAdmin: isAdminView.value })
     if (direct) {
       applyLatencyResult(proxyId, direct)
       if (notify) {
@@ -1864,6 +1923,11 @@ const runProxyTest = async (proxyId: number, notify: boolean) => {
         }
       }
       return direct
+    }
+
+    const targetRow = proxies.value.find((proxy) => proxy.id === proxyId)
+    if (targetRow && isManagedNonOwnedProxy(targetRow)) {
+      return null
     }
 
     const result = await adminAPI.proxies.testProxy(proxyId)
@@ -2123,10 +2187,13 @@ const handleBatchTest = async () => {
   try {
     let ids: number[] = []
     if (selectedCount.value > 0) {
-      ids = Array.from(selectedProxyIds.value)
+      const managedIds = new Set(
+        proxies.value.filter((proxy) => isManagedNonOwnedProxy(proxy)).map((proxy) => proxy.id)
+      )
+      ids = Array.from(selectedProxyIds.value).filter((id) => !managedIds.has(id))
     } else {
       const allProxies = await fetchAllProxiesForBatch()
-      ids = allProxies.map((proxy) => proxy.id)
+      ids = allProxies.filter((proxy) => !isManagedNonOwnedProxy(proxy)).map((proxy) => proxy.id)
     }
 
     if (ids.length === 0) {
@@ -2152,10 +2219,13 @@ const handleBatchQualityCheck = async () => {
   try {
     let ids: number[] = []
     if (selectedCount.value > 0) {
-      ids = Array.from(selectedProxyIds.value)
+      const managedIds = new Set(
+        proxies.value.filter((proxy) => isManagedNonOwnedProxy(proxy)).map((proxy) => proxy.id)
+      )
+      ids = Array.from(selectedProxyIds.value).filter((id) => !managedIds.has(id))
     } else {
       const allProxies = await fetchAllProxiesForBatch()
-      ids = allProxies.map((proxy) => proxy.id)
+      ids = allProxies.filter((proxy) => !isManagedNonOwnedProxy(proxy)).map((proxy) => proxy.id)
     }
 
     if (ids.length === 0) {

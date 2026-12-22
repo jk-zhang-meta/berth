@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -11,14 +12,18 @@ import (
 )
 
 const (
-	antigravityTokenRefreshSkew = 3 * time.Minute
-	antigravityTokenCacheSkew   = 5 * time.Minute
-	antigravityBackfillCooldown = 5 * time.Minute
+	antigravityTokenRefreshSkew     = 3 * time.Minute
+	antigravityTokenCacheSkew       = 5 * time.Minute
+	antigravityTokenDefaultCacheTTL = 30 * time.Minute
+	antigravityLockWaitMax          = 4 * time.Second
+	antigravityBackfillCooldown     = 5 * time.Minute
 	// antigravityRequestRefreshTimeout 请求路径上 token 刷新的最大等待时间。
 	// 超过此时间直接放弃刷新、标记账号临时不可调度并触发 failover，
 	// 让后台 TokenRefreshService 在下个周期继续重试。
 	antigravityRequestRefreshTimeout = 8 * time.Second
 )
+
+var errAntigravityOAuthAccessTokenExpired = errors.New("antigravity oauth access token is expired")
 
 // AntigravityTokenCache token cache interface.
 type AntigravityTokenCache = GeminiTokenCache
@@ -86,17 +91,22 @@ func (p *AntigravityTokenProvider) GetAccessToken(ctx context.Context, account *
 	}
 
 	cacheKey := AntigravityTokenCacheKey(account)
+	initialToken := strings.TrimSpace(account.GetCredential("access_token"))
+	expiresAt := effectiveOAuthTokenExpiry(account.GetCredentialAsTime("expires_at"), initialToken)
 
-	// 1) Try cache first.
+	// 1) Try cache first, validating expiry before returning.
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && strings.TrimSpace(token) != "" {
-			return token, nil
+			if validToken, ok := validateCachedOAuthToken(ctx, account, p.accountRepo, token, antigravityTokenRefreshSkew, false); ok {
+				return validToken, nil
+			}
+			slog.Debug("antigravity_token_cache_entry_expired_or_stale", "account_id", account.ID)
 		}
 	}
 
 	// 2) Refresh if needed (pre-expiry skew).
-	expiresAt := account.GetCredentialAsTime("expires_at")
 	needsRefresh := expiresAt == nil || time.Until(*expiresAt) <= antigravityTokenRefreshSkew
+	var refreshErr error
 	if needsRefresh && p.refreshAPI != nil && p.executor != nil {
 		// 请求路径使用短超时，避免代理不通时阻塞过久（后台刷新服务会继续重试）
 		refreshCtx, cancel := context.WithTimeout(ctx, antigravityRequestRefreshTimeout)
@@ -108,28 +118,62 @@ func (p *AntigravityTokenProvider) GetAccessToken(ctx context.Context, account *
 			if p.refreshPolicy.OnRefreshError == ProviderRefreshErrorReturn {
 				return "", err
 			}
+			refreshErr = err
 		} else if result.LockHeld {
 			if p.refreshPolicy.OnLockHeld == ProviderLockHeldWaitForCache && p.tokenCache != nil {
-				if token, waitErr := waitForRefreshedTokenWithJitter(ctx, p.tokenCache, cacheKey, 4*time.Second); waitErr == nil && strings.TrimSpace(token) != "" {
-					return token, nil
+				if token, waitErr := waitForRefreshedTokenWithJitter(ctx, p.tokenCache, cacheKey, antigravityLockWaitMax); waitErr == nil && strings.TrimSpace(token) != "" {
+					if validToken, ok := validateLockWaitOAuthToken(ctx, account, p.accountRepo, token, initialToken, expiresAt); ok {
+						return validToken, nil
+					}
+					slog.Warn("antigravity_token_cache_after_wait_expired", "account_id", account.ID)
 				}
 			}
-			// default policy: continue with existing token.
-		} else {
+		} else if result != nil && result.Account != nil {
 			account = result.Account
-			expiresAt = account.GetCredentialAsTime("expires_at")
+			expiresAt = effectiveOAuthTokenExpiry(account.GetCredentialAsTime("expires_at"), account.GetCredential("access_token"))
 		}
 	} else if needsRefresh && p.tokenCache != nil {
 		// Backward-compatible test path when refreshAPI is not injected.
 		locked, err := p.tokenCache.AcquireRefreshLock(ctx, cacheKey, 30*time.Second)
 		if err == nil && locked {
 			defer func() { _ = p.tokenCache.ReleaseRefreshLock(ctx, cacheKey) }()
+		} else if err == nil && p.refreshPolicy.OnLockHeld == ProviderLockHeldWaitForCache {
+			if token, waitErr := waitForRefreshedTokenWithJitter(ctx, p.tokenCache, cacheKey, antigravityLockWaitMax); waitErr == nil && strings.TrimSpace(token) != "" {
+				if validToken, ok := validateLockWaitOAuthToken(ctx, account, p.accountRepo, token, initialToken, expiresAt); ok {
+					return validToken, nil
+				}
+				slog.Warn("antigravity_token_cache_after_wait_expired", "account_id", account.ID)
+			}
 		}
 	}
 
-	accessToken := account.GetCredential("access_token")
-	if strings.TrimSpace(accessToken) == "" {
+	// 3) Check DB version staleness before evaluating expiry and populating cache.
+	versionStale := false
+	if p.accountRepo != nil {
+		if latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo); isStale && latestAccount != nil {
+			versionStale = true
+			slog.Debug("antigravity_token_version_stale_use_latest", "account_id", account.ID)
+			account = latestAccount
+		}
+	}
+
+	accessToken := strings.TrimSpace(account.GetCredential("access_token"))
+	if accessToken == "" {
+		if versionStale {
+			return "", errors.New("access_token not found after version check")
+		}
 		return "", errors.New("access_token not found in credentials")
+	}
+	expiresAt = effectiveOAuthTokenExpiry(account.GetCredentialAsTime("expires_at"), accessToken)
+	// Never return or cache an already-expired access_token.
+	if expiresAt != nil && !time.Now().Before(*expiresAt) {
+		if p.tokenCache != nil {
+			_ = p.tokenCache.DeleteAccessToken(ctx, cacheKey)
+		}
+		if refreshErr != nil {
+			return "", fmt.Errorf("%w: %w", errAntigravityOAuthAccessTokenExpired, refreshErr)
+		}
+		return "", errAntigravityOAuthAccessTokenExpired
 	}
 
 	// Backfill project_id online when missing, with cooldown to avoid hammering.
@@ -148,28 +192,9 @@ func (p *AntigravityTokenProvider) GetAccessToken(ctx context.Context, account *
 		}
 	}
 
-	// 3) Populate cache with TTL.
-	if p.tokenCache != nil {
-		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
-		if isStale && latestAccount != nil {
-			slog.Debug("antigravity_token_version_stale_use_latest", "account_id", account.ID)
-			accessToken = latestAccount.GetCredential("access_token")
-			if strings.TrimSpace(accessToken) == "" {
-				return "", errors.New("access_token not found after version check")
-			}
-		} else {
-			ttl := 30 * time.Minute
-			if expiresAt != nil {
-				until := time.Until(*expiresAt)
-				switch {
-				case until > antigravityTokenCacheSkew:
-					ttl = until - antigravityTokenCacheSkew
-				case until > 0:
-					ttl = until
-				default:
-					ttl = time.Minute
-				}
-			}
+	// 4) Populate cache with capped TTL (never cache expired or inside-skew tokens).
+	if p.tokenCache != nil && !versionStale {
+		if ttl := computeCappedTokenCacheTTL(antigravityTokenDefaultCacheTTL, expiresAt, antigravityTokenCacheSkew); ttl > 0 {
 			_ = p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl)
 		}
 	}

@@ -170,6 +170,8 @@ type CreateAccountRequest struct {
 	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
 	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	SkipDefaultGroupBind    *bool          `json:"skip_default_group_bind"`
+	PersonalScope           *bool          `json:"personal_scope"`
 }
 
 // UpdateAccountRequest represents update account request
@@ -437,6 +439,14 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 		if h.rpmCache != nil && account.GetBaseRPM() > 0 {
 			if rpm, err := h.rpmCache.GetRPM(ctx, account.ID); err == nil {
 				item.CurrentRPM = &rpm
+			}
+		}
+	}
+
+	if h.fingerprintService != nil {
+		if summaries := h.fingerprintService.LatestSummariesForAccounts(ctx, []int64{account.ID}); len(summaries) > 0 {
+			if summary, ok := summaries[account.ID]; ok && summary != nil && item.Account != nil {
+				item.LatestFingerprint = summary
 			}
 		}
 	}
@@ -731,48 +741,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			response.ErrorFrom(c, fetchErr)
 			return
 		}
-		owned := make([]service.Account, 0, len(fetched))
-		searchLower := strings.ToLower(search)
-		for _, acc := range fetched {
-			if acc == nil {
-				continue
-			}
-			if platform != "" && acc.Platform != platform {
-				continue
-			}
-			if accountType != "" && acc.Type != accountType {
-				continue
-			}
-			if status != "" && acc.Status != status {
-				continue
-			}
-			if searchLower != "" && !strings.Contains(strings.ToLower(acc.Name), searchLower) {
-				continue
-			}
-			owned = append(owned, *acc)
-		}
-		desc := strings.ToLower(sortOrder) == "desc"
-		sort.SliceStable(owned, func(i, j int) bool {
-			var less bool
-			switch sortBy {
-			case "name":
-				less = strings.ToLower(owned[i].Name) < strings.ToLower(owned[j].Name)
-			case "priority":
-				less = owned[i].Priority < owned[j].Priority
-			case "status":
-				less = owned[i].Status < owned[j].Status
-			case "created_at":
-				less = owned[i].CreatedAt.Before(owned[j].CreatedAt)
-			case "id":
-				less = owned[i].ID < owned[j].ID
-			default:
-				less = owned[i].ID < owned[j].ID
-			}
-			if desc {
-				return !less
-			}
-			return less
-		})
+		owned := filterAndSortOwnedAccounts(fetched, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder, time.Now())
 		total = int64(len(owned))
 		start := (page - 1) * pageSize
 		if start < 0 {
@@ -1167,6 +1136,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	}
 
 	adminCaller := isAdminCaller(c)
+	personalScope := !adminCaller || isPersonalAccountScope(c) || (req.PersonalScope != nil && *req.PersonalScope)
 	ownerID := getAdminIDFromContext(c)
 	if !adminCaller {
 		var ok bool
@@ -1174,6 +1144,8 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		if !ok {
 			return
 		}
+	}
+	if personalScope {
 		req.GroupIDs = nil
 		req.Priority = 0
 		req.RateMultiplier = nil
@@ -1188,6 +1160,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
+	skipDefaultGroupBind := personalScope || (req.SkipDefaultGroupBind != nil && *req.SkipDefaultGroupBind)
 
 	// 捕获闭包内创建的账号引用，用于创建成功后触发异步探测。
 	// 幂等重放时闭包不会执行 → createdAccount 为 nil → 不重复调度。
@@ -1216,14 +1189,19 @@ func (h *AccountHandler) Create(c *gin.Context) {
 			AutoPauseOnExpired:    req.AutoPauseOnExpired,
 			ProbeEnabled:          req.ProbeEnabled,
 			GroupSyncEnabled:      req.GroupSyncEnabled,
+			SkipDefaultGroupBind:  skipDefaultGroupBind,
 			SkipMixedChannelCheck: skipCheck,
 		}))
 		if execErr != nil {
 			return nil, execErr
 		}
 		if h.stewards != nil {
-			if claimErr := h.stewards.ClaimAccount(ctx, account.ID, ownerID); claimErr != nil && !adminCaller {
-				return nil, claimErr
+			if claimErr := h.stewards.ClaimAccount(ctx, account.ID, ownerID); claimErr != nil {
+				if delErr := h.adminService.DeleteAccount(context.WithoutCancel(ctx), account.ID); delErr != nil {
+					slog.Error("account_create_claim_rollback_failed",
+						"account_id", account.ID, "owner_id", ownerID, "claim_err", claimErr, "delete_err", delErr)
+				}
+				return nil, fmt.Errorf("initialize account ownership and private group: %w", claimErr)
 			}
 		}
 		createdAccount = account
@@ -2689,7 +2667,11 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 				continue
 			}
 			if h.stewards != nil {
-				if claimErr := h.stewards.ClaimAccount(ctx, account.ID, ownerID); claimErr != nil && !adminCaller {
+				if claimErr := h.stewards.ClaimAccount(ctx, account.ID, ownerID); claimErr != nil {
+					if delErr := h.adminService.DeleteAccount(context.WithoutCancel(ctx), account.ID); delErr != nil {
+						slog.Error("account_batch_create_claim_rollback_failed",
+							"account_id", account.ID, "owner_id", ownerID, "claim_err", claimErr, "delete_err", delErr)
+					}
 					failed++
 					results = append(results, gin.H{
 						"name":    item.Name,

@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use berth_edge::VERSION;
@@ -17,12 +19,15 @@ use berth_edge::admission::{AdmissionGate, SliceRefiller, SnapshotRefresher};
 use berth_edge::cage::LandingCageExecutor;
 use berth_edge::central::{CentralClient, HeartbeatReport};
 use berth_edge::config::{
-    Config, ROLE_MGMT_ENTRY, load_node_private_key, parse_ed25519_public_key,
+    Config, ROLE_MGMT_ENTRY, load_node_private_key, normalize_listen_addr,
+    parse_ed25519_public_key,
 };
 use berth_edge::fabric::FabricBridge;
 use berth_edge::mgmt_entry::MgmtEntryProxy;
 use berth_edge::prober::PeerProber;
-use berth_edge::reverse_tunnel::{ReverseTunnelClient, ReverseTunnelHub};
+use berth_edge::reverse_tunnel::{
+    ReverseTunnelClient, ReverseTunnelHub, derive_allowed_hub_node_ids, derive_fabric_hub_node_ids,
+};
 use berth_edge::server::EdgeServer;
 use berth_edge::ssrf::CompatSsrfGuard;
 use berth_edge::wal::{GrantWal, OutboxWal, WalError};
@@ -157,6 +162,41 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Bind ALL mandatory local listeners synchronously BEFORE starting FabricBridge or
+    // spawning the heartbeat task so an occupied port fails fast instead of running headless
+    // while reporting "active" to Central.
+    let mgmt_listener =
+        if cfg.has_role(ROLE_MGMT_ENTRY) && !cfg.mgmt_central_target.trim().is_empty() {
+            let bind_addr = normalize_listen_addr(&cfg.mgmt_entry_listen_addr);
+            Some(
+                TcpListener::bind(&bind_addr)
+                    .await
+                    .with_context(|| format!("bind mgmt_entry listener {bind_addr}"))?,
+            )
+        } else {
+            None
+        };
+    let hub_listener = if !cfg.reverse_tunnel_hub_addr.trim().is_empty() {
+        let bind_addr = normalize_listen_addr(&cfg.reverse_tunnel_hub_addr);
+        Some(
+            TcpListener::bind(&bind_addr)
+                .await
+                .with_context(|| format!("bind reverse_tunnel hub listener {bind_addr}"))?,
+        )
+    } else {
+        None
+    };
+    let data_listener = if !cfg.listen_addr.trim().is_empty() {
+        let bind_addr = normalize_listen_addr(&cfg.listen_addr);
+        Some(
+            TcpListener::bind(&bind_addr)
+                .await
+                .with_context(|| format!("bind data-plane listener {bind_addr}"))?,
+        )
+    } else {
+        None
+    };
+
     let wal_dir = if cfg.wal_dir.trim().is_empty() {
         std::env::temp_dir().join(format!("berth-edge-{}", cfg.node_id))
     } else {
@@ -204,15 +244,33 @@ async fn main() -> Result<()> {
         None
     };
 
+    let fabric_hub_ids = derive_fabric_hub_node_ids(
+        cfg.node_id,
+        cfg.fabric.trunk_hub_peer_node_id.as_deref(),
+        &cfg.fabric.trunk_peer_map,
+    );
+
     let rev_client = if !cfg.reverse_tunnel_dial_addr.trim().is_empty() {
-        Some(ReverseTunnelClient::new_with_fabric_peer(
+        let client = ReverseTunnelClient::new_with_fabric_peer(
             cfg.node_id,
             node_priv.clone(),
             cfg.reverse_tunnel_dial_addr.clone(),
             cfg.fabric.trunk_hub_peer_node_id.clone(),
             initial_peer_keys,
             fabric.clone(),
-        ))
+        );
+        let initial_allowed_hubs = derive_allowed_hub_node_ids(
+            cfg.node_id,
+            &cfg.reverse_tunnel_dial_addr,
+            &cfg.reverse_tunnel_hub_node_ids,
+            &fabric_hub_ids,
+            None,
+            &[],
+        );
+        if !initial_allowed_hubs.is_empty() {
+            client.update_allowed_hub_node_ids(initial_allowed_hubs);
+        }
+        Some(client)
     } else {
         None
     };
@@ -324,7 +382,11 @@ async fn main() -> Result<()> {
         let prober_c = Arc::clone(&prober);
         let hub_c = rev_hub.clone();
         let client_c = rev_client.clone();
+        let node_id = cfg.node_id;
         let node_name = cfg.node_name.clone();
+        let dial_addr_c = cfg.reverse_tunnel_dial_addr.clone();
+        let explicit_hub_ids = cfg.reverse_tunnel_hub_node_ids.clone();
+        let fabric_hub_ids_c = fabric_hub_ids.clone();
         let hb_interval = cfg.heartbeat_duration();
         let sha_c = self_sha256.clone();
         let mut rx = shutdown_rx.clone();
@@ -370,6 +432,19 @@ async fn main() -> Result<()> {
                                     .update_snapshot_and_grant_limits(res.revocation_snapshot, limits_map)
                                 {
                                     warn!("berth-edge[{node_name}] snapshot update warning: {e}");
+                                }
+                                if let Some(ref c) = client_c {
+                                    let allowed_hubs = derive_allowed_hub_node_ids(
+                                        node_id,
+                                        &dial_addr_c,
+                                        &explicit_hub_ids,
+                                        &fabric_hub_ids_c,
+                                        res.peer_roles.as_ref(),
+                                        &res.probe_targets,
+                                    );
+                                    if !allowed_hubs.is_empty() {
+                                        c.update_allowed_hub_node_ids(allowed_hubs);
+                                    }
                                 }
                                 if !res.probe_targets.is_empty() {
                                     prober_c.update_targets(res.probe_targets);
@@ -432,24 +507,23 @@ async fn main() -> Result<()> {
         }));
     }
 
-    // 6. BHE1 Management-Entry TCP proxy.
-    if cfg.has_role(ROLE_MGMT_ENTRY) && !cfg.mgmt_central_target.trim().is_empty() {
+    let mut mandatory_listeners: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
+
+    // 6. BHE1 Management-Entry TCP proxy (pre-bound).
+    if let Some(listener) = mgmt_listener {
         let proxy = MgmtEntryProxy::new_with_fabric(
             cfg.node_id,
             node_priv.clone(),
             cfg.mgmt_central_target.clone(),
             fabric.clone(),
         );
-        let listen = cfg.mgmt_entry_listen_addr.clone();
         let rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = proxy.listen_and_serve(&listen, rx).await {
-                warn!("mgmt_entry stopped: {e}");
-            }
-        }));
+        mandatory_listeners.spawn(async move {
+            ("mgmt_entry", proxy.serve_listener(listener, rx).await)
+        });
     }
 
-    // 7. Reverse-Tunnel Hub (Transit role).
+    // 7. Reverse-Tunnel Hub (Transit role, pre-bound).
     if let Some(hub) = rev_hub {
         if let Some(ref fb) = fabric
             && fb.trunk_enabled()
@@ -464,13 +538,12 @@ async fn main() -> Result<()> {
                     .await;
             }));
         }
-        let listen = cfg.reverse_tunnel_hub_addr.clone();
-        let rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = hub.listen_and_serve(&listen, rx).await {
-                warn!("reverse_tunnel hub stopped: {e}");
-            }
-        }));
+        if let Some(listener) = hub_listener {
+            let rx = shutdown_rx.clone();
+            mandatory_listeners.spawn(async move {
+                ("reverse_tunnel_hub", hub.serve_listener(listener, rx).await)
+            });
+        }
     }
 
     // 8. Reverse-Tunnel Outbound Client (NAT Landing role, BRT2 mutually-authenticated AEAD).
@@ -482,16 +555,13 @@ async fn main() -> Result<()> {
         }));
     }
 
-    // 9. Primary HTTP/1.1 + HTTP/2 (h2c) data-plane listener.
-    if !cfg.listen_addr.trim().is_empty() {
+    // 9. Primary HTTP/1.1 + HTTP/2 (h2c) data-plane listener (pre-bound).
+    if let Some(listener) = data_listener {
         let srv_c = Arc::clone(&srv);
-        let listen = cfg.listen_addr.clone();
         let rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = srv_c.listen_and_serve(&listen, rx).await {
-                warn!("data-plane listener stopped: {e}");
-            }
-        }));
+        mandatory_listeners.spawn(async move {
+            ("data_plane", srv_c.serve_listener(listener, rx).await)
+        });
     }
 
     info!(
@@ -499,9 +569,52 @@ async fn main() -> Result<()> {
         cfg.node_name, cfg.node_id, cfg.roles
     );
 
-    wait_for_shutdown_signal().await;
+    let mut fatal_exit: Option<String> = None;
+    if mandatory_listeners.is_empty() {
+        wait_for_shutdown_signal().await;
+    } else {
+        tokio::select! {
+            _ = wait_for_shutdown_signal() => {}
+            Some(join_res) = mandatory_listeners.join_next() => {
+                let reason = match join_res {
+                    Ok((name, Err(e))) => format!("mandatory listener `{name}` exited with error: {e}"),
+                    Ok((name, Ok(()))) => format!("mandatory listener `{name}` exited unexpectedly"),
+                    Err(e) => format!("mandatory listener task failed: {e}"),
+                };
+                warn!("berth-edge[{}] {reason}; initiating fail-fast shutdown", cfg.node_name);
+                fatal_exit = Some(reason);
+            }
+        }
+    }
+
     info!("berth-edge[{}] shutting down...", cfg.node_name);
     let _ = shutdown_tx.send(true);
+
+    // Brief bounded drain wait for listeners and background tasks BEFORE final outbox flush
+    // so receipts recorded during drain are included in the final flush.
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while !mandatory_listeners.is_empty() {
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            mandatory_listeners.abort_all();
+            break;
+        }
+        if tokio::time::timeout(rem, mandatory_listeners.join_next())
+            .await
+            .is_err()
+        {
+            mandatory_listeners.abort_all();
+            break;
+        }
+    }
+    for t in tasks {
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            t.abort();
+            continue;
+        }
+        let _ = tokio::time::timeout(rem, t).await;
+    }
 
     if let Some(cc) = central {
         let _ = tokio::time::timeout(
@@ -514,11 +627,11 @@ async fn main() -> Result<()> {
         .await;
     }
 
-    for t in tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
-    }
     if let Some(ref fb) = fabric {
         fb.shutdown().await;
+    }
+    if let Some(reason) = fatal_exit {
+        bail!("{reason}");
     }
     Ok(())
 }

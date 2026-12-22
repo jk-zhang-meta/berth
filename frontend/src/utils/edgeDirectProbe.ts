@@ -96,11 +96,41 @@ async function measureIngressPingMs(baseUrl: string): Promise<number | null> {
   }
 }
 
+export interface BrowserDirectEdgeProbeOptions {
+  isAdmin?: boolean
+  landingNodeId?: number
+}
+
 export async function fetchAdminProxyProbePlan(proxyId: number): Promise<EdgeProbeTargetPlan> {
   const { data } = await apiClient.post<EdgeProbeTargetPlan>('/admin/network/probe-plan', {
     proxy_id: proxyId
   })
   return data
+}
+
+export async function fetchUserProxyProbePlan(
+  proxyId: number,
+  landingNodeId?: number
+): Promise<EdgeProbeTargetPlan | null> {
+  const payload: { proxy_id: number; landing_node_id?: number } = { proxy_id: proxyId }
+  if (landingNodeId && landingNodeId > 0) {
+    payload.landing_node_id = landingNodeId
+  }
+  const { data } = await apiClient.post<{ targets?: EdgeProbeTargetPlan[] }>(
+    '/user/landing-nodes/probe-plan',
+    payload
+  )
+  const targets = data?.targets || []
+  if (targets.length === 0) {
+    return null
+  }
+  const byProxy = targets.find((item) => item.proxy_id === proxyId)
+  if (byProxy) return byProxy
+  if (landingNodeId && landingNodeId > 0) {
+    const byNode = targets.find((item) => item.landing_node_id === landingNodeId)
+    if (byNode) return byNode
+  }
+  return targets[0] ?? null
 }
 
 /**
@@ -112,11 +142,14 @@ export async function fetchAdminProxyProbePlan(proxyId: number): Promise<EdgePro
  * transparently fall back to Central's `/admin/proxies/:id/test`.
  */
 export async function runBrowserDirectEdgeProbe(
-  proxyId: number
+  proxyId: number,
+  options?: BrowserDirectEdgeProbeOptions
 ): Promise<DirectEdgeProbeResult | null> {
-  let plan: EdgeProbeTargetPlan
+  let plan: EdgeProbeTargetPlan | null
   try {
-    plan = await fetchAdminProxyProbePlan(proxyId)
+    plan = options?.isAdmin === false
+      ? await fetchUserProxyProbePlan(proxyId, options.landingNodeId)
+      : await fetchAdminProxyProbePlan(proxyId)
   } catch {
     return null
   }

@@ -972,19 +972,17 @@ fn prepare_openai_codex_oauth_http(
                 }
             }
             if !body.is_empty() && method == Method::POST {
-                let mut raw = body.to_vec();
                 if let Some(patched) =
-                    rewrite_codex_body_client_metadata_surgical(&raw, iid, exec_sandbox)?
+                    rewrite_codex_body_client_metadata_surgical(&body, iid, exec_sandbox)?
                 {
-                    raw = patched;
+                    body = Bytes::from(patched);
                 }
-                if up_url.contains("/responses") && !is_compact {
-                    if let Some(with_store) = ensure_json_store_false_surgical(&raw) {
-                        raw = with_store;
-                    }
-                }
-                body = Bytes::from(raw);
             }
+        }
+    }
+    if !body.is_empty() && method == Method::POST && up_url.contains("/responses") && !is_compact {
+        if let Some(with_store) = ensure_json_store_false_surgical(&body) {
+            body = Bytes::from(with_store);
         }
     }
 
@@ -3621,5 +3619,86 @@ mod tests {
         );
         assert!(out_xai.headers.get("x-xai-token-auth").is_none());
         assert!(out_xai.headers.get("x-random-spoof").is_none());
+    }
+
+    #[test]
+    fn openai_oauth_enforces_store_false_unconditionally_when_fp_off_or_no_install_id() {
+        let mut cred_hdrs = HashMap::new();
+        cred_hdrs.insert("Authorization".into(), "Bearer test-codex-token".into());
+
+        // Case 1: codex_fingerprint_mode == "off" with non-empty installation_id
+        let cred_fp_off = UpstreamCredentialDto {
+            account_id: 71,
+            platform: "openai".into(),
+            account_type: "oauth".into(),
+            auth_mode: String::new(),
+            headers: cred_hdrs.clone(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
+            cage_identity: Some(CageIdentityDto {
+                codex_fingerprint_mode: "off".into(),
+                codex_installation_id: "inst-abc".into(),
+                ..Default::default()
+            }),
+        };
+        let out_off = prepare_landing_http_request(
+            Method::POST,
+            "https://chatgpt.com/backend-api/codex/responses",
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"gpt-5.3-codex","store":true,"input":"hi"}"#),
+            &dummy_claims("openai"),
+            Some(&cred_fp_off),
+            false,
+        )
+        .unwrap();
+        let val_off: serde_json::Value = serde_json::from_slice(&out_off.body).unwrap();
+        assert_eq!(val_off["store"], serde_json::json!(false));
+        assert!(out_off.headers.get("x-codex-installation-id").is_none());
+
+        // Case 2: codex_fingerprint_mode == "device" but empty codex_installation_id (slot_install_id == None)
+        let cred_no_iid = UpstreamCredentialDto {
+            account_id: 72,
+            platform: "openai".into(),
+            account_type: "oauth".into(),
+            auth_mode: String::new(),
+            headers: cred_hdrs,
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            expires_at_unix: 9999999999,
+            account_concurrency: 0,
+            policy_version: 0,
+            cage_identity: Some(CageIdentityDto {
+                codex_fingerprint_mode: "device".into(),
+                codex_installation_id: String::new(),
+                ..Default::default()
+            }),
+        };
+        let out_no_iid = prepare_landing_http_request(
+            Method::POST,
+            "https://chatgpt.com/backend-api/codex/responses",
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"gpt-5.3-codex","input":"hello"}"#),
+            &dummy_claims("openai"),
+            Some(&cred_no_iid),
+            false,
+        )
+        .unwrap();
+        let val_no_iid: serde_json::Value = serde_json::from_slice(&out_no_iid.body).unwrap();
+        assert_eq!(val_no_iid["store"], serde_json::json!(false));
+
+        // Case 3: /responses/compact must NOT inject store: false
+        let out_compact = prepare_landing_http_request(
+            Method::POST,
+            "https://chatgpt.com/backend-api/codex/responses/compact",
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"gpt-5.3-codex","input":"hello"}"#),
+            &dummy_claims("openai"),
+            Some(&cred_fp_off),
+            false,
+        )
+        .unwrap();
+        let val_compact: serde_json::Value = serde_json::from_slice(&out_compact.body).unwrap();
+        assert!(val_compact.get("store").is_none());
     }
 }

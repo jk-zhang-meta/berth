@@ -3,10 +3,11 @@ import { reactive } from 'vue'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import ProxiesView from '../ProxiesView.vue'
 
-const { listProxies, getAllWithCount, deleteProxy, listUsers, showError } = vi.hoisted(() => ({
+const { listProxies, getAllWithCount, deleteProxy, updateProxy, listUsers, showError } = vi.hoisted(() => ({
   listProxies: vi.fn(),
   getAllWithCount: vi.fn(),
   deleteProxy: vi.fn(),
+  updateProxy: vi.fn(),
   listUsers: vi.fn(),
   showError: vi.fn(),
 }))
@@ -26,6 +27,7 @@ vi.mock('@/api/admin', () => ({
       list: listProxies,
       getAllWithCount,
       delete: deleteProxy,
+      update: updateProxy,
     },
     users: {
       list: listUsers,
@@ -78,6 +80,10 @@ const mountView = () =>
           props: ['show'],
           emits: ['confirm', 'cancel'],
           template: '<button v-if="show" data-test="confirm-delete" @click="$emit(\'confirm\')">confirm</button>',
+        },
+        BaseDialog: {
+          props: ['show', 'title'],
+          template: '<div v-if="show" :data-dialog="title"><slot /><slot name="footer" /></div>',
         },
         Select: {
           props: ['modelValue', 'options', 'placeholder'],
@@ -180,7 +186,7 @@ describe('ProxiesView personal (/proxies) vs platform admin (/admin/proxies) sep
     )
   })
 
-  it('surfaces exact backend 409 error message when deleting a managed proxy fails', async () => {
+  it('hides delete on managed landing proxy in personal mode and surfaces exact backend 409 error in admin mode', async () => {
     const detail = 'proxy is managed and in use: revoke the landing node grant first'
     deleteProxy.mockRejectedValueOnce({
       status: 409,
@@ -189,7 +195,14 @@ describe('ProxiesView personal (/proxies) vs platform admin (/admin/proxies) sep
       message: detail,
     })
 
+    // Personal mode (/proxies) hides delete for non-owned/managed landing-node rows
     wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.findAll('button').find((btn) => btn.text().includes('common.delete'))).toBeUndefined()
+
+    // Admin platform mode (/admin/proxies) retains delete and surfaces exact 409 backend detail
+    mockRoute.path = '/admin/proxies'
+    mockRoute.meta = { requiresAuth: true, requiresAdmin: true }
     await flushPromises()
 
     await wrapper.findAll('button').find((btn) => btn.text().includes('common.delete'))!.trigger('click')
@@ -198,5 +211,51 @@ describe('ProxiesView personal (/proxies) vs platform admin (/admin/proxies) sep
     await flushPromises()
 
     expect(showError).toHaveBeenCalledWith(detail)
+  })
+
+  it('M3: enforces min=1 max_accounts (clamping 0 -> 1) and hides status selector when editing an edge landing proxy', async () => {
+    updateProxy.mockResolvedValueOnce({ id: 11 })
+    listProxies.mockResolvedValue({
+      items: [
+        {
+          id: 11,
+          name: 'edge-landing-Houston(Host)-u1',
+          protocol: 'https',
+          host: 'node-1.edge.internal',
+          port: 443,
+          status: 'active',
+          is_edge_landing: true,
+          max_accounts: 0,
+          account_count: 0,
+          owner_user_id: 1,
+          owner_label: 'admin@berth.local',
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+
+    mockRoute.path = '/admin/proxies'
+    mockRoute.meta = { requiresAuth: true, requiresAdmin: true }
+    wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.findAll('button').find((btn) => btn.text().includes('common.edit'))!.trigger('click')
+    await flushPromises()
+
+    const maxAccInput = wrapper.get('[data-test="edit-proxy-max-accounts"]')
+    expect(maxAccInput.attributes('min')).toBe('1')
+    expect((maxAccInput.element as HTMLInputElement).value).toBe('1')
+
+    // Even if user types 0, submitting clamps cleanly to >= 1 and omits status.
+    await maxAccInput.setValue('0')
+    await wrapper.get('#edit-proxy-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateProxy).toHaveBeenCalledTimes(1)
+    const [proxyId, payload] = updateProxy.mock.calls[0]
+    expect(proxyId).toBe(11)
+    expect(payload.max_accounts).toBe(1)
+    expect(payload).not.toHaveProperty('status')
   })
 })

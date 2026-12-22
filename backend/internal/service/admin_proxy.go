@@ -135,7 +135,7 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 		}
 	}
 	originalConnection := proxyConnectionIdentity(proxy)
-	origProtocol, origHost, origPort := proxy.Protocol, proxy.Host, proxy.Port
+	origProtocol, origHost, origPort, origStatus := proxy.Protocol, proxy.Host, proxy.Port, proxy.Status
 
 	// Merge only supplied fields, then validate the resulting fallback configuration.
 	mode := proxy.FallbackMode
@@ -145,9 +145,6 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	backupID := proxy.BackupProxyID
 	if input.BackupProxyID != nil || input.ClearBackupID {
 		backupID = input.BackupProxyID
-	}
-	if mode == FallbackModeProxy && backupID == nil {
-		return nil, infraerrors.BadRequest("PROXY_BACKUP_REQUIRED", "backup proxy required when fallback_mode=proxy")
 	}
 	if input.ExpiryWarnDays != nil && *input.ExpiryWarnDays < 0 {
 		return nil, infraerrors.BadRequest("PROXY_WARN_DAYS_INVALID", "expiry_warn_days must be >= 0")
@@ -200,6 +197,33 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	edgeLandingManaged, err := s.enforceEdgeLandingProxyTransport(ctx, proxy, origProtocol, origHost, origPort)
 	if err != nil {
 		return nil, err
+	}
+	if !edgeLandingManaged && proxy.FallbackMode == FallbackModeProxy && proxy.BackupProxyID == nil {
+		return nil, infraerrors.BadRequest("PROXY_BACKUP_REQUIRED", "backup proxy required when fallback_mode=proxy")
+	}
+	if edgeLandingManaged {
+		hasStatus := input.Status != ""
+		if hasStatus && input.Status != origStatus {
+			return nil, ErrLandingGrantStatusManaged
+		}
+		if input.MaxAccounts != nil && *input.MaxAccounts <= 0 {
+			return nil, infraerrors.BadRequest("PROXY_ACCOUNT_CAPACITY_INVALID", "max_accounts must be >= 1 for edge landing grant proxies")
+		}
+		if s.marketplace != nil {
+			hasExpires := input.ExpiresAt != nil || input.ClearExpiresAt
+			hasMaxAccounts := input.MaxAccounts != nil
+			hasMaxRPM := input.MaxRPM != nil
+			hasMaxConcurrency := input.MaxConcurrency != nil
+			handled, err := s.marketplace.SyncEdgeLandingGrantFromProxyUpdate(
+				ctx, proxy, hasStatus, hasExpires, hasMaxAccounts, hasMaxRPM, hasMaxConcurrency,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if handled {
+				return proxy, nil
+			}
+		}
 	}
 
 	var exitInfo *ProxyExitInfo
@@ -320,30 +344,51 @@ func (s *adminServiceImpl) validateVerifiedProxyBindingCapacity(ctx context.Cont
 		}
 	}
 	if additional > 0 {
-		effectiveMax := proxy.MaxAccounts
-		var count int64
-		if s.marketplace != nil {
-			famCount, rootMax, famErr := s.marketplace.PhysicalProxyFamilyCapacity(ctx, *proxyID)
-			if famErr != nil {
-				return famErr
-			}
-			count = famCount
-			if rootMax > 0 && (effectiveMax <= 0 || rootMax < effectiveMax) {
-				effectiveMax = rootMax
+		if err := s.validateProxyCapacityWithProxy(ctx, proxy, additional); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *adminServiceImpl) validateProxyCapacityOnly(ctx context.Context, proxyID *int64, additional int64) error {
+	if proxyID == nil || *proxyID <= 0 || additional <= 0 || s.proxyRepo == nil {
+		return nil
+	}
+	proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
+	if err != nil {
+		return err
+	}
+	return s.validateProxyCapacityWithProxy(ctx, proxy, additional)
+}
+
+func (s *adminServiceImpl) validateProxyCapacityWithProxy(ctx context.Context, proxy *Proxy, additional int64) error {
+	if proxy == nil || proxy.ID <= 0 || additional <= 0 {
+		return nil
+	}
+	effectiveMax := proxy.MaxAccounts
+	var count int64
+	if s.marketplace != nil {
+		famCount, rootMax, famErr := s.marketplace.PhysicalProxyFamilyCapacity(ctx, proxy.ID)
+		if famErr != nil {
+			return famErr
+		}
+		count = famCount
+		if rootMax > 0 && (effectiveMax <= 0 || rootMax < effectiveMax) {
+			effectiveMax = rootMax
+		}
+	}
+	if effectiveMax > 0 {
+		if s.marketplace == nil {
+			var err error
+			count, err = s.proxyRepo.CountAccountsByProxyID(ctx, proxy.ID)
+			if err != nil {
+				return err
 			}
 		}
-		if effectiveMax > 0 {
-			if s.marketplace == nil {
-				var err error
-				count, err = s.proxyRepo.CountAccountsByProxyID(ctx, *proxyID)
-				if err != nil {
-					return err
-				}
-			}
-			if count+additional > int64(effectiveMax) {
-				return infraerrors.BadRequest("PROXY_ACCOUNT_CAPACITY_EXCEEDED",
-					fmt.Sprintf("proxy account capacity exceeded: %d current + %d new > %d max", count, additional, effectiveMax))
-			}
+		if count+additional > int64(effectiveMax) {
+			return infraerrors.BadRequest("PROXY_ACCOUNT_CAPACITY_EXCEEDED",
+				fmt.Sprintf("proxy account capacity exceeded: %d current + %d new > %d max", count, additional, effectiveMax))
 		}
 	}
 	return nil

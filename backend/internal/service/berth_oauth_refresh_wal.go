@@ -656,6 +656,13 @@ func committedWALResult(entry *OAuthRefreshJournalEntry) *WALRefreshResult {
 	return res
 }
 
+func wrapUnknownQuarantinedCause(cause error) error {
+	if cause == nil {
+		return ErrRefreshOutcomeUnknownQuarantined
+	}
+	return fmt.Errorf("%w: %w", ErrRefreshOutcomeUnknownQuarantined, cause)
+}
+
 func (w *BerthOAuthRefreshWAL) abortPendingPreSend(
 	persistCtx context.Context,
 	req WALRefreshRequest,
@@ -687,7 +694,10 @@ func (w *BerthOAuthRefreshWAL) abortPendingPreSend(
 			if w.cageService != nil && cageID > 0 {
 				w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_unknown_quarantined")
 			}
-			return nil, fmt.Errorf("%w: journal_id=%d transitioned to unknown_quarantined before pre-send abort: %v", ErrRefreshOutcomeUnknownQuarantined, journalID, cause)
+			if cause != nil {
+				return nil, fmt.Errorf("%w: journal_id=%d transitioned to unknown_quarantined before pre-send abort: %w", ErrRefreshOutcomeUnknownQuarantined, journalID, cause)
+			}
+			return nil, fmt.Errorf("%w: journal_id=%d transitioned to unknown_quarantined before pre-send abort", ErrRefreshOutcomeUnknownQuarantined, journalID)
 		}
 	}
 	return nil, fmt.Errorf("oauth refresh WAL mark pre_send_aborted failed for journal_id=%d (pending row may remain stranded): %w (cause: %w)", journalID, markErr, cause)
@@ -706,7 +716,7 @@ func (w *BerthOAuthRefreshWAL) quarantineUnknownOutcome(
 		if w.cageService != nil && cageID > 0 {
 			w.cageService.LiveGate(cageID).Quarantine(gateReason)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrRefreshOutcomeUnknownQuarantined, cause)
+		return nil, wrapUnknownQuarantinedCause(cause)
 	}
 	slog.Warn("oauth_refresh_wal.mark_unknown_quarantined_failed",
 		"journal_id", journalID,
@@ -726,10 +736,13 @@ func (w *BerthOAuthRefreshWAL) quarantineUnknownOutcome(
 			if w.cageService != nil && cageID > 0 {
 				w.cageService.LiveGate(cageID).Quarantine(gateReason)
 			}
-			return nil, fmt.Errorf("%w: %v", ErrRefreshOutcomeUnknownQuarantined, cause)
+			return nil, wrapUnknownQuarantinedCause(cause)
 		}
 	}
-	return nil, fmt.Errorf("oauth refresh WAL mark unknown_quarantined failed for journal_id=%d: %w (cause: %v)", journalID, qErr, cause)
+	if cause != nil {
+		return nil, fmt.Errorf("oauth refresh WAL mark unknown_quarantined failed for journal_id=%d: %w (cause: %w)", journalID, qErr, cause)
+	}
+	return nil, fmt.Errorf("oauth refresh WAL mark unknown_quarantined failed for journal_id=%d: %w", journalID, qErr)
 }
 
 func (w *BerthOAuthRefreshWAL) executeSingleFlight(
@@ -785,9 +798,7 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 	if latest != nil {
 		switch latest.Stage {
 		case RefreshJournalStageUnknownQuarantined:
-			if latest.BaseCredentialVersion == baseCredVer {
-				return nil, fmt.Errorf("%w: journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
-			}
+			return nil, fmt.Errorf("%w: journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
 		case RefreshJournalStagePending:
 			refTime := latest.UpdatedAt
 			if refTime.IsZero() {
@@ -881,7 +892,14 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 			return w.abortPendingPreSend(persistCtx, req, tokenFP, journalID, cageID, "pre_send", refreshErr.Error(), nil, refreshErr)
 		}
 
-		// Case 3: ALL post-connect or ambiguous errors -> unknown_quarantined (NEVER retry old RT!).
+		// Case 3: Deterministic shared provider config errors (invalid_client,
+		// unauthorized_client, invalid_scope, unknown scope) are rejected before
+		// token rotation and must NEVER quarantine individual account cages.
+		if isSharedProviderRefreshError(refreshErr) {
+			return w.abortPendingPreSend(persistCtx, req, tokenFP, journalID, cageID, "provider_config", refreshErr.Error(), nil, refreshErr)
+		}
+
+		// Case 4: ALL post-connect or ambiguous errors -> unknown_quarantined (NEVER retry old RT!).
 		return w.quarantineUnknownOutcome(persistCtx, req, tokenFP, journalID, cageID, "outcome_unknown", refreshErr.Error(), "oauth_refresh_unknown_quarantined", refreshErr)
 	}
 
@@ -914,7 +932,81 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 		return nil, fmt.Errorf("wal commit refresh tx: %w", commitErr)
 	}
 	if !applied {
-		return nil, ErrRefreshCredentialVersionConflict
+		// CommitRefreshTx rolled back on CAS/token mismatch, leaving journalID in
+		// stage='pending'. Distinguish genuine token replacement (reauth/rotation by
+		// another worker/admin) from a version-only metadata edit while upstream
+		// ALREADY rotated our refresh_token:
+		// - If the stored refresh_token CHANGED: safe to finalize as superseded pre_send_aborted.
+		// - If the stored refresh_token is UNCHANGED: reconcile/retry once against the
+		//   updated credential_version (still token-guarded FOR UPDATE), and if still
+		//   uncommitted (or unverifiable), fail closed by quarantining unknown_quarantined
+		//   so the already-consumed refresh_token is NEVER resubmitted.
+		if verifier, ok := w.store.(oauthRefreshWALPreDialTokenVerifier); ok {
+			curCageID, curCredVer, curRT, curClientID, loadErr := verifier.LoadActiveCageAndRefreshTokenForAccount(persistCtx, req.AccountID)
+			if loadErr == nil {
+				if !refreshTokenFingerprintMatches(req.ClientID, tokenFP, curClientID, curRT) {
+					return w.abortPendingPreSend(
+						persistCtx,
+						req,
+						tokenFP,
+						journalID,
+						cageID,
+						"cas_conflict",
+						"refresh_token changed before WAL commit (superseded)",
+						nil,
+						ErrRefreshCredentialVersionConflict,
+					)
+				}
+				if curCageID == cageID && curCredVer > baseCredVer {
+					retryVersion, retryApplied, retryErr := w.store.CommitRefreshTx(persistCtx, CommitRefreshTxInput{
+						JournalID:                journalID,
+						AccountID:                req.AccountID,
+						CageID:                   cageID,
+						BaseCredentialVersion:    curCredVer,
+						ExpectedClientID:         req.ClientID,
+						ExpectedTokenFingerprint: tokenFP,
+						NewCredentials:           credsToCommit,
+						NewTokenFingerprint:      newFP,
+					})
+					if retryErr != nil {
+						return nil, fmt.Errorf("wal commit refresh tx retry: %w", retryErr)
+					}
+					if retryApplied {
+						return &WALRefreshResult{
+							Committed:            true,
+							JournalID:            journalID,
+							NewCredentialVersion: retryVersion,
+							NewCredentials:       credsToCommit,
+						}, nil
+					}
+					_, _, afterRT, afterClientID, afterErr := verifier.LoadActiveCageAndRefreshTokenForAccount(persistCtx, req.AccountID)
+					if afterErr == nil && !refreshTokenFingerprintMatches(req.ClientID, tokenFP, afterClientID, afterRT) {
+						return w.abortPendingPreSend(
+							persistCtx,
+							req,
+							tokenFP,
+							journalID,
+							cageID,
+							"cas_conflict",
+							"refresh_token changed before WAL commit retry (superseded)",
+							nil,
+							ErrRefreshCredentialVersionConflict,
+						)
+					}
+				}
+			}
+		}
+		return w.quarantineUnknownOutcome(
+			persistCtx,
+			req,
+			tokenFP,
+			journalID,
+			cageID,
+			"cas_conflict_token_unchanged",
+			"credential_version changed before WAL commit while refresh_token remained unchanged",
+			"oauth_refresh_cas_conflict_quarantined",
+			ErrRefreshCredentialVersionConflict,
+		)
 	}
 
 	return &WALRefreshResult{

@@ -17,11 +17,12 @@ import (
 
 type berthProxyScopeAdminStub struct {
 	service.AdminService
-	allProxies      map[int64]service.Proxy
-	listAll         []service.ProxyWithAccountCount
-	accountsByProxy map[int64][]service.ProxyAccountSummary
-	createdAccount  *service.Account
-	groups          []service.Group
+	allProxies             map[int64]service.Proxy
+	listAll                []service.ProxyWithAccountCount
+	accountsByProxy        map[int64][]service.ProxyAccountSummary
+	getProxyAccountsCalled int
+	createdAccount         *service.Account
+	groups                 []service.Group
 }
 
 func (s *berthProxyScopeAdminStub) ListProxiesWithAccountCount(_ context.Context, _, _ int, _, _, _, _, _ string) ([]service.ProxyWithAccountCount, int64, error) {
@@ -51,6 +52,7 @@ func (s *berthProxyScopeAdminStub) GetProxiesByIDs(_ context.Context, ids []int6
 }
 
 func (s *berthProxyScopeAdminStub) GetProxyAccounts(_ context.Context, proxyID int64) ([]service.ProxyAccountSummary, error) {
+	s.getProxyAccountsCalled++
 	return s.accountsByProxy[proxyID], nil
 }
 
@@ -130,13 +132,25 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 	h := NewProxyHandler(stub)
 	h.SetStewards(stewards)
 
-	t.Run("admin list with owner_user_id=1 unions owned+grant+rental and excludes u25", func(t *testing.T) {
+	t.Run("admin list with owner_user_id=1 unions owned+grant+rental and excludes u25 without N+1 GetProxyAccounts", func(t *testing.T) {
+		stub.getProxyAccountsCalled = 0
 		mock.ExpectQuery(`SELECT proxy_id FROM proxy_stewards`).WithArgs(int64(1)).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id"}).AddRow(int64(10)))
 		mock.ExpectQuery(`FROM berth_marketplace_orders`).WithArgs(int64(1)).
 			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "expires_at"}).AddRow(int64(12), int64(501), nil))
 		mock.ExpectQuery(`FROM berth_landing_node_grants`).WithArgs(int64(1), service.ProxySourceTypeEdgeLandingGrant).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "expires_at"}).AddRow(int64(11), int64(701), nil))
+		// Batched account count query (eliminates N+1 GetProxyAccounts).
+		mock.ExpectQuery(`SELECT proxy_id, COUNT\(\*\)\s+FROM accounts`).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "count"}).
+				AddRow(int64(10), int64(1)).
+				AddRow(int64(11), int64(2)))
+		// Batched source_type metadata query.
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).
+				AddRow(int64(10), service.ProxySourceTypeExternal, int64(0)).
+				AddRow(int64(11), service.ProxySourceTypeEdgeLandingGrant, int64(0)).
+				AddRow(int64(12), service.ProxySourceTypeMarketplaceRental, int64(501)))
 		// LabelsForProxies resolves proxy_stewards, then remaining from grants, then remaining from orders.
 		mock.ExpectQuery(`FROM proxy_stewards s JOIN users u`).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "label"}).AddRow(int64(10), int64(1), "admin@berth.local"))
@@ -147,6 +161,7 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 
 		rec := runAdminRouteTest(http.MethodGet, "/proxies?owner_user_id=1", "", service.RoleAdmin, 1, nil, h.List)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Zero(t, stub.getProxyAccountsCalled, "List must use batched account counts instead of N+1 GetProxyAccounts")
 
 		var resp struct {
 			Data struct {
@@ -166,6 +181,7 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 		require.ElementsMatch(t, []int64{10, 11, 12}, gotIDs)
 		require.NotContains(t, gotIDs, int64(25))
 		require.Equal(t, true, byID[11]["is_edge_landing"])
+		require.Equal(t, float64(2), byID[11]["account_count"])
 		require.Equal(t, float64(1), byID[11]["owner_user_id"])
 		require.Equal(t, "admin@berth.local", byID[11]["owner_label"])
 		require.Equal(t, true, byID[12]["is_rental"])
@@ -174,15 +190,26 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 	})
 
 	t.Run("admin getAll with owner_user_id=1 returns ONLY u1 scoped proxies and excludes u25", func(t *testing.T) {
+		stub.getProxyAccountsCalled = 0
 		mock.ExpectQuery(`SELECT proxy_id FROM proxy_stewards`).WithArgs(int64(1)).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id"}).AddRow(int64(10)))
 		mock.ExpectQuery(`FROM berth_marketplace_orders`).WithArgs(int64(1)).
 			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "expires_at"}).AddRow(int64(12), int64(501), nil))
 		mock.ExpectQuery(`FROM berth_landing_node_grants`).WithArgs(int64(1), service.ProxySourceTypeEdgeLandingGrant).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "expires_at"}).AddRow(int64(11), int64(701), nil))
+		mock.ExpectQuery(`SELECT proxy_id, COUNT\(\*\)\s+FROM accounts`).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "count"}).
+				AddRow(int64(10), int64(1)).
+				AddRow(int64(11), int64(2)))
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).
+				AddRow(int64(10), service.ProxySourceTypeExternal, int64(0)).
+				AddRow(int64(11), service.ProxySourceTypeEdgeLandingGrant, int64(0)).
+				AddRow(int64(12), service.ProxySourceTypeMarketplaceRental, int64(501)))
 
 		rec := runAdminRouteTest(http.MethodGet, "/proxies/all?owner_user_id=1&with_count=true", "", service.RoleAdmin, 1, nil, h.GetAll)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Zero(t, stub.getProxyAccountsCalled, "GetAll must use batched account counts instead of N+1 GetProxyAccounts")
 		require.NotContains(t, rec.Body.String(), "edge-landing-Houston(Host)-u25")
 		require.NotContains(t, rec.Body.String(), "secret-owned-password")
 		require.NotContains(t, rec.Body.String(), "rent-secret-password")
@@ -208,7 +235,13 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("admin list and getAll without owner_user_id return all platform proxies with resolved owner labels", func(t *testing.T) {
+	t.Run("admin list and getAll without owner_user_id return all platform proxies with source metadata and owner labels", func(t *testing.T) {
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).
+				AddRow(int64(10), service.ProxySourceTypeExternal, int64(0)).
+				AddRow(int64(11), service.ProxySourceTypeEdgeLandingGrant, int64(0)).
+				AddRow(int64(12), service.ProxySourceTypeMarketplaceRental, int64(501)).
+				AddRow(int64(25), service.ProxySourceTypeEdgeLandingGrant, int64(0)))
 		mock.ExpectQuery(`FROM proxy_stewards s JOIN users u`).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "label"}).AddRow(int64(10), int64(1), "admin@berth.local"))
 		mock.ExpectQuery(`FROM berth_landing_node_grants g JOIN users u`).
@@ -235,10 +268,20 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 		}
 		require.Equal(t, float64(1), byID[11]["owner_user_id"])
 		require.Equal(t, "admin@berth.local", byID[11]["owner_label"])
+		require.Equal(t, true, byID[11]["is_edge_landing"])
+		require.Equal(t, true, byID[12]["is_rental"], "Platform Ops view must populate is_rental from source_type")
+		require.Equal(t, float64(501), byID[12]["rental_order_id"])
+		require.Equal(t, "JP", byID[12]["country_code"])
 		require.Equal(t, float64(25), byID[25]["owner_user_id"])
 		require.Equal(t, "user25@berth.local", byID[25]["owner_label"])
 		require.NoError(t, mock.ExpectationsWereMet())
 
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).
+				AddRow(int64(10), service.ProxySourceTypeExternal, int64(0)).
+				AddRow(int64(11), service.ProxySourceTypeEdgeLandingGrant, int64(0)).
+				AddRow(int64(12), service.ProxySourceTypeMarketplaceRental, int64(501)).
+				AddRow(int64(25), service.ProxySourceTypeEdgeLandingGrant, int64(0)))
 		recAll := runAdminRouteTest(http.MethodGet, "/proxies/all", "", service.RoleAdmin, 1, nil, h.GetAll)
 		require.Equal(t, http.StatusOK, recAll.Code, recAll.Body.String())
 		var allResp struct {
@@ -246,6 +289,62 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(recAll.Body.Bytes(), &allResp))
 		require.Len(t, allResp.Data, 4)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("non-admin search does NOT match redacted rental or landing proxy host (closes host oracle)", func(t *testing.T) {
+		// User 1 (as non-admin) has owned proxy #10 (10.0.0.10), grant #11 (node-1.edge.internal), rental #12 (rent.secret.host).
+		// Searching for "rent.secret" MUST return 0 rows!
+		mock.ExpectQuery(`SELECT proxy_id FROM proxy_stewards`).WithArgs(int64(1)).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id"}).AddRow(int64(10)))
+		mock.ExpectQuery(`FROM berth_marketplace_orders`).WithArgs(int64(1)).
+			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "expires_at"}).AddRow(int64(12), int64(501), nil))
+		mock.ExpectQuery(`FROM berth_landing_node_grants`).WithArgs(int64(1), service.ProxySourceTypeEdgeLandingGrant).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "expires_at"}).AddRow(int64(11), int64(701), nil))
+
+		recSecret := runAdminRouteTest(http.MethodGet, "/proxies?search=rent.secret", "", service.RoleUser, 1, nil, h.List)
+		require.Equal(t, http.StatusOK, recSecret.Code, recSecret.Body.String())
+		var secretResp struct {
+			Data struct {
+				Items []map[string]any `json:"items"`
+				Total int64            `json:"total"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recSecret.Body.Bytes(), &secretResp))
+		require.Equal(t, int64(0), secretResp.Data.Total, "search must NOT match redacted rental host")
+		require.NoError(t, mock.ExpectationsWereMet())
+
+		// Searching by rental proxy's visible Name ("Tokyo") STILL matches!
+		mock.ExpectQuery(`SELECT proxy_id FROM proxy_stewards`).WithArgs(int64(1)).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id"}).AddRow(int64(10)))
+		mock.ExpectQuery(`FROM berth_marketplace_orders`).WithArgs(int64(1)).
+			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "expires_at"}).AddRow(int64(12), int64(501), nil))
+		mock.ExpectQuery(`FROM berth_landing_node_grants`).WithArgs(int64(1), service.ProxySourceTypeEdgeLandingGrant).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "expires_at"}).AddRow(int64(11), int64(701), nil))
+		mock.ExpectQuery(`SELECT proxy_id, COUNT\(\*\)\s+FROM accounts`).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "count"}))
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).
+				AddRow(int64(12), service.ProxySourceTypeMarketplaceRental, int64(501)))
+		mock.ExpectQuery(`FROM proxy_stewards s JOIN users u`).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "label"}))
+		mock.ExpectQuery(`FROM berth_landing_node_grants g JOIN users u`).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "label"}))
+		mock.ExpectQuery(`FROM berth_marketplace_orders o JOIN users u`).
+			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "label"}).AddRow(int64(12), int64(1), "u1@berth.local"))
+
+		recName := runAdminRouteTest(http.MethodGet, "/proxies?search=Tokyo", "", service.RoleUser, 1, nil, h.List)
+		require.Equal(t, http.StatusOK, recName.Code, recName.Body.String())
+		var nameResp struct {
+			Data struct {
+				Items []map[string]any `json:"items"`
+				Total int64            `json:"total"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recName.Body.Bytes(), &nameResp))
+		require.Equal(t, int64(1), nameResp.Data.Total)
+		require.Equal(t, "", nameResp.Data.Items[0]["host"])
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("non-admin passing owner_user_id=1 stays forcibly locked to own uid=25 on List and GetAll", func(t *testing.T) {
@@ -256,6 +355,10 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "expires_at"}))
 		mock.ExpectQuery(`FROM berth_landing_node_grants`).WithArgs(int64(25), service.ProxySourceTypeEdgeLandingGrant).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "expires_at"}).AddRow(int64(25), int64(725), nil))
+		mock.ExpectQuery(`SELECT proxy_id, COUNT\(\*\)\s+FROM accounts`).
+			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "count"}).AddRow(int64(25), int64(1)))
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).AddRow(int64(25), service.ProxySourceTypeEdgeLandingGrant, int64(0)))
 		mock.ExpectQuery(`FROM proxy_stewards s JOIN users u`).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "label"}))
 		mock.ExpectQuery(`FROM berth_landing_node_grants g JOIN users u`).
@@ -275,6 +378,8 @@ func TestProxyHandlerListAndGetAllOwnerScope(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"rental_proxy_id", "id", "expires_at"}))
 		mock.ExpectQuery(`FROM berth_landing_node_grants`).WithArgs(int64(25), service.ProxySourceTypeEdgeLandingGrant).
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "id", "expires_at"}).AddRow(int64(25), int64(725), nil))
+		mock.ExpectQuery(`SELECT p\.id,\s+COALESCE\(p\.source_type`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "source_type", "order_id"}).AddRow(int64(25), service.ProxySourceTypeEdgeLandingGrant, int64(0)))
 
 		recAll := runAdminRouteTest(http.MethodGet, "/proxies/all?owner_user_id=1", "", service.RoleUser, 25, nil, h.GetAll)
 		require.Equal(t, http.StatusOK, recAll.Code, recAll.Body.String())

@@ -461,3 +461,32 @@ func TestGrokTokenProviderRejectsIneligibleSelectedAccountBeforeWarmCache(t *tes
 		})
 	}
 }
+
+func TestGrokTokenProvider_FreshOneHourTokenHitsWarmCacheWithoutRefreshing(t *testing.T) {
+	// Fresh Grok access token has ~1h TTL (expires_in=3600). With 45m remaining,
+	// it is well outside the 15m skew and must serve directly from warm cache.
+	account := &Account{
+		ID:          140,
+		Platform:    PlatformGrok,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"access_token":  "fresh-1h-token",
+			"refresh_token": "refresh-token",
+			"expires_at":    time.Now().Add(45 * time.Minute).UTC().Format(time.RFC3339),
+		},
+	}
+	repo := &tokenRefreshAccountRepo{}
+	repo.accountsByID = map[int64]*Account{account.ID: account}
+	cache := &grokTokenCacheForProviderTest{token: "fresh-1h-token", lockResult: true}
+	refresher := &tokenRefresherStub{credentials: map[string]any{"access_token": "should-not-refresh"}}
+	provider := NewGrokTokenProvider(repo, cache)
+	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), refresher)
+
+	token, err := provider.GetAccessToken(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, "fresh-1h-token", token)
+	require.Equal(t, 1, cache.getCalls)
+	require.Zero(t, refresher.calls, "fresh 1h Grok token must not trigger refresh storm")
+}

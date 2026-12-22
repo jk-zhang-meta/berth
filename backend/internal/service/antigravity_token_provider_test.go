@@ -4,7 +4,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -93,5 +95,111 @@ func TestAntigravityTokenProvider_GetAccessToken_Guards(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "not an antigravity oauth account")
 		require.Empty(t, token)
+	})
+}
+
+type antigravityProviderTestRepo struct {
+	*authHardeningAccountRepo
+}
+
+func (r *antigravityProviderTestRepo) SetTempUnschedulable(_ context.Context, _ int64, _ time.Time, _ string) error {
+	return nil
+}
+
+func TestAntigravityTokenProvider_LockHeldWaitsForCacheAndRejectsExpiredToken(t *testing.T) {
+	t.Run("lock_held_waits_for_refreshed_cache_token", func(t *testing.T) {
+		cache := newAuthHardeningTokenCache()
+		cache.lockHeld = true
+		account := &Account{
+			ID:       611,
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeOAuth,
+			Status:   StatusActive,
+			Credentials: map[string]any{
+				"access_token":  "expired-ag-at",
+				"refresh_token": "ag-rt",
+				"expires_at":    time.Now().Add(-2 * time.Minute).Format(time.RFC3339),
+			},
+		}
+		repoAccount := &Account{
+			ID:       611,
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeOAuth,
+			Status:   StatusActive,
+			Credentials: map[string]any{
+				"access_token":  "expired-ag-at",
+				"refresh_token": "ag-rt",
+				"expires_at":    time.Now().Add(-2 * time.Minute).Format(time.RFC3339),
+			},
+		}
+		cacheKey := AntigravityTokenCacheKey(account)
+		baseRepo := &authHardeningAccountRepo{account: repoAccount}
+		repo := &antigravityProviderTestRepo{authHardeningAccountRepo: baseRepo}
+		exec := &authHardeningExecutor{cacheKey: cacheKey, canRefresh: true, needsRefresh: true}
+		api := NewOAuthRefreshAPI(repo, cache)
+		provider := NewAntigravityTokenProvider(repo, cache, nil)
+		provider.SetRefreshAPI(api, exec)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			time.Sleep(40 * time.Millisecond)
+			baseRepo.mu.Lock()
+			baseRepo.account = &Account{
+				ID:       611,
+				Platform: PlatformAntigravity,
+				Type:     AccountTypeOAuth,
+				Status:   StatusActive,
+				Credentials: map[string]any{
+					"access_token":  "refreshed-ag-at",
+					"refresh_token": "ag-rt",
+					"expires_at":    time.Now().Add(time.Hour).Format(time.RFC3339),
+				},
+			}
+			baseRepo.mu.Unlock()
+			_ = cache.SetAccessToken(context.Background(), cacheKey, "refreshed-ag-at", 30*time.Minute)
+		}()
+
+		tok, err := provider.GetAccessToken(context.Background(), account)
+		<-done
+		require.NoError(t, err)
+		require.Equal(t, "refreshed-ag-at", tok)
+	})
+
+	t.Run("expired_token_is_never_returned_or_cached_with_1m_fallback", func(t *testing.T) {
+		cache := newAuthHardeningTokenCache()
+		account := &Account{
+			ID:       612,
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeOAuth,
+			Status:   StatusActive,
+			Credentials: map[string]any{
+				"access_token":  "expired-ag-at",
+				"refresh_token": "ag-rt",
+				"expires_at":    time.Now().Add(-time.Minute).Format(time.RFC3339),
+			},
+		}
+		cacheKey := AntigravityTokenCacheKey(account)
+		cache.tokens[cacheKey] = "expired-ag-at"
+		repo := &antigravityProviderTestRepo{authHardeningAccountRepo: &authHardeningAccountRepo{account: account}}
+		exec := &authHardeningExecutor{
+			cacheKey:     cacheKey,
+			canRefresh:   true,
+			needsRefresh: true,
+			refreshErr:   errors.New("upstream 503"),
+		}
+		api := NewOAuthRefreshAPI(repo, cache)
+		provider := NewAntigravityTokenProvider(repo, cache, nil)
+		provider.SetRefreshAPI(api, exec)
+		provider.SetRefreshPolicy(ProviderRefreshPolicy{
+			OnRefreshError: ProviderRefreshErrorUseExistingToken,
+			OnLockHeld:     ProviderLockHeldWaitForCache,
+		})
+
+		tok, err := provider.GetAccessToken(context.Background(), account)
+		require.ErrorIs(t, err, errAntigravityOAuthAccessTokenExpired)
+		require.Empty(t, tok)
+		require.Equal(t, 0, cache.setCalls, "expired Antigravity token must never be cached with 1-minute fallback TTL")
+		require.Empty(t, cache.tokens[cacheKey], "expired cache entry must be purged")
 	})
 }

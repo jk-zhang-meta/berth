@@ -4,12 +4,24 @@ package service
 
 import (
 	"context"
+	"database/sql/driver"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
+
+type floatApproxArg struct {
+	want float64
+	tol  float64
+}
+
+func (a floatApproxArg) Match(v driver.Value) bool {
+	f, ok := v.(float64)
+	return ok && math.Abs(f-a.want) <= a.tol
+}
 
 func TestNormalizeAccountPlanTier(t *testing.T) {
 	require.Equal(t, "max_20x", NormalizeAccountPlanTier(PlatformAnthropic, AccountTypeOAuth, nil, map[string]any{"rate_limit_tier": "default_claude_max_20x"}))
@@ -273,4 +285,182 @@ func TestBerthConcurrencyAdvisor_RecommendForAccountWithSQLMock(t *testing.T) {
 	require.False(t, rec.ProxyOversubscribed)
 	require.Equal(t, "high", rec.Confidence)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBerthConcurrencyAdvisor_T18Fixes(t *testing.T) {
+	t.Run("rollup_sql_computes_base_ttft_p90_and_normalizes_plan_tiers", func(t *testing.T) {
+		require.Contains(t, berthConcurrencyHourlyRollupSQL, "AS base_ttft_p50")
+		require.Contains(t, berthConcurrencyHourlyRollupSQL, "AS base_ttft_p90")
+		require.Contains(t, berthConcurrencyHourlyRollupSQL, "e.first_token_ms / NULLIF(b.base_ttft_p90, 0)")
+		require.Contains(t, berthConcurrencyHourlyRollupSQL, "chatgpt_plan_type")
+		require.Contains(t, berthConcurrencyHourlyRollupSQL, "WHEN raw_tier LIKE '%20x%' THEN 'max_20x'")
+		require.Contains(t, berthConcurrencyHourlyRollupSQL, "WHEN 'google_ai_pro' THEN 'ai_pro'")
+	})
+
+	t.Run("evaluate_skips_ttft_knee_fast_down_at_c1_baseline", func(t *testing.T) {
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		bucket := ConcurrencyBucket{Platform: PlatformAnthropic, AccountType: AccountTypeOAuth, PlanTier: "max_5x"}
+		prior := ColdStartConcurrencyPrior(bucket.Platform, bucket.AccountType, bucket.PlanTier)
+
+		// Even if legacy/noisy c=1 rows have TTFTRatioP90 > 1.65, c=1 IS the baseline
+		// and MUST NOT trigger Gate3TTFTKnee fast-down to 1!
+		rows := []ConcurrencyHourlyRow{
+			{
+				BucketHour:       now.Add(-1 * time.Hour),
+				Platform:         bucket.Platform,
+				AccountType:      bucket.AccountType,
+				PlanTier:         bucket.PlanTier,
+				ConcurrencyLevel: 1,
+				TotalRequests:    300,
+				DistinctAccounts: 4,
+				TTFTSampleCount:  300,
+				TTFTRatioP50:     floatPtr(1.05),
+				TTFTRatioP90:     floatPtr(2.40),
+			},
+		}
+		res := EvaluateBucketTelemetry(bucket, prior, rows, now)
+		require.NotEqual(t, "ttft_knee", res.LimitingFactor, "c=1 baseline must never trigger ttft_knee fast-down")
+		require.True(t, res.Levels[0].Gate3TTFTKnee)
+		require.GreaterOrEqual(t, res.Recommended, 2)
+
+		// At c=2, a genuine TTFT knee MUST still trigger fast-down to c-1 = 1!
+		rowsWithC2Knee := append(rows, ConcurrencyHourlyRow{
+			BucketHour:       now.Add(-1 * time.Hour),
+			Platform:         bucket.Platform,
+			AccountType:      bucket.AccountType,
+			PlanTier:         bucket.PlanTier,
+			ConcurrencyLevel: 2,
+			TotalRequests:    150,
+			DistinctAccounts: 3,
+			TTFTSampleCount:  150,
+			TTFTRatioP50:     floatPtr(1.50),
+			TTFTRatioP90:     floatPtr(2.20),
+		})
+		resKnee := EvaluateBucketTelemetry(bucket, prior, rowsWithC2Knee, now)
+		require.Equal(t, "ttft_knee", resKnee.LimitingFactor)
+		require.Equal(t, 1, resKnee.Recommended)
+	})
+
+	t.Run("recompute_normalizes_historical_raw_plan_tiers", func(t *testing.T) {
+		require.Equal(t, "max_20x", normalizeRawPlanTier(PlatformAnthropic, AccountTypeOAuth, "default_claude_max_20x"))
+		require.Equal(t, "ai_pro", normalizeRawPlanTier(PlatformGemini, AccountTypeOAuth, "google_ai_pro"))
+		require.Equal(t, "ai_ultra", normalizeRawPlanTier(PlatformGemini, AccountTypeOAuth, "google_ai_ultra"))
+		require.Equal(t, "free", normalizeRawPlanTier(PlatformGemini, AccountTypeOAuth, "google_one_free"))
+		require.Equal(t, "supergrok_heavy", normalizeRawPlanTier(PlatformGrok, AccountTypeOAuth, "SuperGrok_Heavy"))
+		require.Equal(t, "team", normalizeRawPlanTier(PlatformOpenAI, AccountTypeOAuth, "team"))
+
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		advisor := NewBerthConcurrencyAdvisor(db)
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+		cols := []string{
+			"bucket_hour", "platform", "account_type", "plan_tier", "concurrency_level",
+			"total_requests", "distinct_accounts", "err_429_count", "err_403_count",
+			"err_529_count", "err_5xx_count", "stream_disconnects",
+			"ttft_sample_count", "ttft_ratio_p50", "ttft_ratio_p90", "avg_duration_ms",
+			"fingerprint_total", "fingerprint_substituted",
+		}
+		mock.ExpectQuery(`FROM berth_concurrency_bucket_hourly`).
+			WillReturnRows(sqlmock.NewRows(cols).AddRow(
+				now.Add(-time.Hour), PlatformAnthropic, AccountTypeOAuth, "default_claude_max_20x", 1,
+				50, 2, 0, 0, 0, 0, 0, 50, 1.0, 1.0, 10000.0, 0, 0,
+			))
+		mock.ExpectExec(`INSERT INTO berth_concurrency_recommendations`).
+			WithArgs(PlatformAnthropic, AccountTypeOAuth, "max_20x",
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`INSERT INTO berth_concurrency_recommendations`).
+			WithArgs(PlatformAnthropic, AccountTypeOAuth, "*",
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, advisor.RecomputeAllRecommendations(context.Background(), now))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rollup_hourly_window_deletes_and_inserts_in_single_tx", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		advisor := NewBerthConcurrencyAdvisor(db)
+
+		from := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+		to := time.Date(2026, 12, 22, 12, 15, 0, 0, time.UTC)
+
+		mock.ExpectBegin()
+		mock.ExpectExec(`DELETE FROM berth_concurrency_bucket_hourly\s+WHERE bucket_hour >= date_trunc\('hour', \$1\)\s+AND bucket_hour < \$2`).
+			WithArgs(from, to).
+			WillReturnResult(sqlmock.NewResult(0, 4))
+		mock.ExpectExec(`INSERT INTO berth_concurrency_bucket_hourly`).
+			WithArgs(from, to).
+			WillReturnResult(sqlmock.NewResult(0, 4))
+		mock.ExpectCommit()
+
+		require.NoError(t, advisor.RollupHourlyWindow(context.Background(), from, to))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("recompute_deduplicates_coexisting_raw_and_canonical_rows_preferring_canonical", func(t *testing.T) {
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		slotHour := now.Add(-time.Hour)
+		cols := []string{
+			"bucket_hour", "platform", "account_type", "plan_tier", "concurrency_level",
+			"total_requests", "distinct_accounts", "err_429_count", "err_403_count",
+			"err_529_count", "err_5xx_count", "stream_disconnects",
+			"ttft_sample_count", "ttft_ratio_p50", "ttft_ratio_p90", "avg_duration_ms",
+			"fingerprint_total", "fingerprint_substituted",
+		}
+
+		for _, canonicalFirst := range []bool{false, true} {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			advisor := NewBerthConcurrencyAdvisor(db)
+
+			rs := sqlmock.NewRows(cols)
+			if canonicalFirst {
+				rs.AddRow(slotHour, PlatformAnthropic, AccountTypeOAuth, "max_20x", 2,
+					250, 4, 0, 0, 0, 0, 0, 250, 1.0, 1.05, 10000.0, 0, 0)
+				rs.AddRow(slotHour, PlatformAnthropic, AccountTypeOAuth, "default_claude_max_20x", 2,
+					150, 3, 0, 0, 0, 0, 0, 150, 1.0, 1.05, 10000.0, 0, 0)
+			} else {
+				rs.AddRow(slotHour, PlatformAnthropic, AccountTypeOAuth, "default_claude_max_20x", 2,
+					150, 3, 0, 0, 0, 0, 0, 150, 1.0, 1.05, 10000.0, 0, 0)
+				rs.AddRow(slotHour, PlatformAnthropic, AccountTypeOAuth, "max_20x", 2,
+					250, 4, 0, 0, 0, 0, 0, 250, 1.0, 1.05, 10000.0, 0, 0)
+			}
+			mock.ExpectQuery(`FROM berth_concurrency_bucket_hourly`).WillReturnRows(rs)
+
+			// Both the bucket row (max_20x) and parent row (*) must see effective_samples ~= 250.0
+			// (canonical row ONLY, NOT 400.0 double-summed!) and distinct_accounts == 4.
+			approx250 := floatApproxArg{want: 250.0, tol: 1e-6}
+			mock.ExpectExec(`INSERT INTO berth_concurrency_recommendations`).
+				WithArgs(
+					PlatformAnthropic, AccountTypeOAuth, "max_20x",
+					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+					sqlmock.AnyArg(), approx250, 4,
+					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+					sqlmock.AnyArg(), sqlmock.AnyArg(),
+				).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(`INSERT INTO berth_concurrency_recommendations`).
+				WithArgs(
+					PlatformAnthropic, AccountTypeOAuth, "*",
+					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+					sqlmock.AnyArg(), approx250, 4,
+					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+					sqlmock.AnyArg(), sqlmock.AnyArg(),
+				).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+
+			require.NoError(t, advisor.RecomputeAllRecommendations(context.Background(), now))
+			require.NoError(t, mock.ExpectationsWereMet())
+			_ = db.Close()
+		}
+	})
 }

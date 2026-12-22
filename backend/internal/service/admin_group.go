@@ -785,6 +785,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		normalizeUpdateGroupInputForSimpleMode(input)
 	}
+	if (input.Platform != "" && input.Platform != group.Platform) || len(input.CopyAccountsFromGroupIDs) > 0 {
+		if err := s.checkManagedPrivateGroupMutation(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
@@ -1214,6 +1219,9 @@ func (s *adminServiceImpl) DeleteGroupIfEmpty(ctx context.Context, id int64) err
 }
 
 func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmpty bool) error {
+	if err := s.checkManagedPrivateGroupMutation(ctx, id); err != nil {
+		return err
+	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		group, err := s.groupRepo.GetByIDLite(ctx, id)
 		if err != nil {

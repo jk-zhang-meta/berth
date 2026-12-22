@@ -59,6 +59,12 @@ func TestBerthEdgeLeaseService_MintRenewRevokeFailoverAndStrictEgress(t *testing
 		MaxBytes:      1024 * 1024,
 	})
 	require.NoError(t, err)
+	grantJP2, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{
+		NodeID:        landingJP2.ID,
+		GranteeUserID: 42,
+		MaxBytes:      1024 * 1024,
+	})
+	require.NoError(t, err)
 
 	// Mint lease for CN user targeting tokyo-1.
 	minted, err := leaseSvc.MintLease(ctx, MintLeaseInput{
@@ -101,7 +107,7 @@ func TestBerthEdgeLeaseService_MintRenewRevokeFailoverAndStrictEgress(t *testing
 		FailedAccountID: 501,
 		StatusCode:      429,
 		Candidates: []FailoverCandidate{
-			{AccountID: 502, CageID: 89, CageEpoch: 1, LandingNodeID: landingJP2.ID, CohortTimezone: "Asia/Tokyo", CohortCountryCode: "JP", CohortLocale: "ja_JP.UTF-8"},
+			{AccountID: 502, CageID: 89, CageEpoch: 1, GrantID: grantJP2.ID, LandingNodeID: landingJP2.ID, CohortTimezone: "Asia/Tokyo", CohortCountryCode: "JP", CohortLocale: "ja_JP.UTF-8"},
 		},
 	})
 	require.NoError(t, err)

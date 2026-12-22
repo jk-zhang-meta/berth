@@ -292,7 +292,7 @@ func parseFlexibleInt64(raw json.RawMessage) int64 {
 }
 
 func (h *BerthEdgeHandler) MintLease(c *gin.Context) {
-	userID, apiKeyID, _, ok := edgeCallerIdentity(c)
+	userID, apiKeyID, isAdmin, ok := edgeCallerIdentity(c)
 	if !ok {
 		return
 	}
@@ -304,6 +304,7 @@ func (h *BerthEdgeHandler) MintLease(c *gin.Context) {
 	req := service.MintLeaseInput{
 		UserID:            userID,
 		APIKeyID:          apiKeyID,
+		IsAdmin:           isAdmin,
 		WorkSessionID:     parseFlexibleInt64(rawBody.WorkSessionID),
 		Agent:             rawBody.Agent,
 		Platform:          rawBody.Platform,
@@ -414,15 +415,21 @@ func (h *BerthEdgeHandler) UserBuildProbePlan(c *gin.Context) {
 		return
 	}
 	var body struct {
+		ProxyID       int64 `json:"proxy_id"`
 		LandingNodeID int64 `json:"landing_node_id"`
 	}
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		_ = c.ShouldBindJSON(&body)
 	}
-	plans, err := h.leases.BuildUserProbePlans(c.Request.Context(), userID, isAdmin, body.LandingNodeID)
+	plans, err := h.leases.BuildUserProbePlansForTarget(c.Request.Context(), userID, isAdmin, body.LandingNodeID, body.ProxyID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if !isAdmin {
+		for i := range plans {
+			plans[i].ExitIP = ""
+		}
 	}
 	response.Success(c, gin.H{"targets": plans})
 }

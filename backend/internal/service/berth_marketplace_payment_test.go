@@ -334,10 +334,10 @@ func TestCompletePaymentIntentSlotRaceMarksCheckoutFailedAndPreservesBalance(t *
 	payMarket := NewMarketplacePaymentService(db, market, nil, nil)
 
 	// Load intent for payment_order_id = 500
-	mock.ExpectQuery("SELECT id,buyer_id,listing_id,checkout_idempotency_key,status FROM berth_marketplace_payment_intents").
+	mock.ExpectQuery("SELECT id,buyer_id,listing_id,checkout_idempotency_key,listing_price_cents,status FROM berth_marketplace_payment_intents").
 		WithArgs(int64(500)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "buyer_id", "listing_id", "checkout_idempotency_key", "status"}).
-			AddRow(int64(99), int64(2), int64(10), "chk-slot-race", "pending"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "buyer_id", "listing_id", "checkout_idempotency_key", "listing_price_cents", "status"}).
+			AddRow(int64(99), int64(2), int64(10), "chk-slot-race", int64(1000), "pending"))
 
 	// Checkout runs and hits capacity limit (active_rentals == capacity)
 	mock.ExpectBegin()
@@ -372,7 +372,7 @@ func TestReconcilePaidMarketplaceIntentsRecoversStrandedCompletedPayment(t *test
 	orderCols := []string{
 		"id", "listing_id", "buyer_id", "seller_id", "title", "resource_type", "resource_id",
 		"rental_mode", "duration_hours", "quota_limit_usd", "quota_used_usd", "quota_reserved_usd",
-		"price_cents", "group_id", "rental_proxy_id", "starts_at", "expires_at",
+		"price_cents", "group_id", "rental_proxy_id", "starts_at", "expires_at", "terminating_at",
 		"status", "completion_reason", "seller_earned_cents", "refund_cents", "settled_at",
 		"created_at", "rent_commission_bps", "platform_commission_cents",
 	}
@@ -389,10 +389,10 @@ func TestReconcilePaidMarketplaceIntentsRecoversStrandedCompletedPayment(t *test
 		WillReturnRows(sqlmock.NewRows([]string{"payment_order_id", "status"}).AddRow(int64(700), OrderStatusCompleted))
 
 	// CompletePaymentIntent reads intent
-	mock.ExpectQuery("SELECT id,buyer_id,listing_id,checkout_idempotency_key,status FROM berth_marketplace_payment_intents").
+	mock.ExpectQuery("SELECT id,buyer_id,listing_id,checkout_idempotency_key,listing_price_cents,status FROM berth_marketplace_payment_intents").
 		WithArgs(int64(700)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "buyer_id", "listing_id", "checkout_idempotency_key", "status"}).
-			AddRow(int64(88), int64(2), int64(10), "chk-crash-recover", "expired"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "buyer_id", "listing_id", "checkout_idempotency_key", "listing_price_cents", "status"}).
+			AddRow(int64(88), int64(2), int64(10), "chk-crash-recover", int64(1000), "expired"))
 
 	// Checkout replays idempotently (or creates order) and returns order #301
 	mock.ExpectBegin()
@@ -402,7 +402,7 @@ func TestReconcilePaidMarketplaceIntentsRecoversStrandedCompletedPayment(t *test
 		WillReturnRows(sqlmock.NewRows(orderCols).AddRow(
 			int64(301), int64(10), int64(2), int64(1), "Recovered Account", "account", int64(11),
 			"quota", nil, 20.0, 0.0, 0.0,
-			int64(1000), int64(90), nil, now, nil,
+			int64(1000), int64(90), nil, now, nil, nil,
 			"active", nil, int64(0), int64(0), nil,
 			now, 0, int64(0),
 		))
@@ -416,5 +416,120 @@ func TestReconcilePaidMarketplaceIntentsRecoversStrandedCompletedPayment(t *test
 	reconciled, err := payMarket.ReconcilePaidMarketplaceIntents(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 1, reconciled)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCompletePaymentIntentPriceChangeMarksCheckoutFailedAndPreservesBalance(t *testing.T) {
+	now := time.Now()
+	listingCols := []string{
+		"id", "resource_type", "resource_id", "seller_id", "title", "description",
+		"rental_mode", "duration_hours", "quota_limit_usd", "price_cents", "capacity",
+		"visibility", "target_buyer_id", "declined_at", "status", "admin_suspended",
+		"created_at", "updated_at", "usage_rate_multiplier", "email", "username", "active_rentals",
+	}
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	market := NewMarketplaceService(db)
+	payMarket := NewMarketplacePaymentService(db, market, nil, nil)
+
+	// Intent locked original price at 1000 cents ($10.00), while seller raised listing price to 1500 cents!
+	mock.ExpectQuery("SELECT id,buyer_id,listing_id,checkout_idempotency_key,listing_price_cents,status FROM berth_marketplace_payment_intents").
+		WithArgs(int64(501)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "buyer_id", "listing_id", "checkout_idempotency_key", "listing_price_cents", "status"}).
+			AddRow(int64(101), int64(2), int64(10), "chk-price-changed", int64(1000), "pending"))
+
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT .+ FROM berth_marketplace_orders WHERE buyer_id=\\$1 AND idempotency_key=\\$2").
+		WithArgs(int64(2), "chk-price-changed").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT resource_type,resource_id FROM berth_marketplace_listings").
+		WithArgs(int64(10)).WillReturnRows(sqlmock.NewRows([]string{"resource_type", "resource_id"}).AddRow("account", int64(11)))
+	mock.ExpectQuery("SELECT COALESCE\\(\\(SELECT user_id FROM account_stewards").
+		WithArgs(int64(11)).WillReturnRows(sqlmock.NewRows([]string{"owner"}).AddRow(int64(1)))
+	mock.ExpectQuery("SELECT .+ FROM berth_marketplace_listings l WHERE id=\\$1 FOR UPDATE OF l").
+		WithArgs(int64(10)).WillReturnRows(sqlmock.NewRows(listingCols).AddRow(
+		int64(10), "account", int64(11), int64(1), "Repriced Account", "",
+		"duration", 24, nil, int64(1500), 2,
+		"public", nil, nil, "active", false,
+		now, now, 1.0, "", "", 0,
+	))
+	mock.ExpectRollback()
+
+	// Price mismatch transitions intent cleanly to terminal checkout_failed while preserving credited balance.
+	mock.ExpectExec("UPDATE berth_marketplace_payment_intents\\s+SET status='checkout_failed'").
+		WithArgs(int64(101), "MARKETPLACE_PRICE_CHANGED", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = payMarket.CompletePaymentIntent(context.Background(), 501)
+	require.NoError(t, err, "price change during fulfillment must mark checkout_failed cleanly without failing balance credit")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestHandleExistingPaymentIntentRejectsStaleExpectedPriceOnPendingReuse(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("b3-stale-pending@example.com").
+		SetPasswordHash("hash").
+		SetUsername("b3-stale-pending").
+		Save(ctx)
+	require.NoError(t, err)
+
+	po, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(10).
+		SetPayAmount(10).
+		SetFeeRate(0).
+		SetRechargeCode("PAY-B3-STALE").
+		SetOutTradeNo("sub2_b3_stale_1").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPending).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	paySvc := &PaymentService{entClient: client}
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	payMarket := NewMarketplacePaymentService(db, NewMarketplaceService(db), paySvc, nil)
+
+	// 1. Mismatched ExpectedPriceCents -> rejected with ErrMarketplaceConflict (never silently reuses stale pending intent).
+	mock.ExpectQuery(`SELECT id,payment_order_id,listing_id,listing_price_cents,shortfall_cents,status,marketplace_order_id`).
+		WithArgs(user.ID, "idem-b3-pending").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "payment_order_id", "listing_id", "listing_price_cents", "shortfall_cents", "status", "marketplace_order_id",
+		}).AddRow(int64(77), po.ID, int64(10), int64(1000), int64(1000), MarketplacePaymentIntentStatusPending, nil))
+
+	newExpected := int64(1500)
+	resp, supersedeID, err := payMarket.handleExistingPaymentIntent(ctx, user.ID, 10, "idem-b3-pending", payment.TypeAlipay, &newExpected)
+	require.ErrorIs(t, err, ErrMarketplaceConflict)
+	require.Nil(t, resp)
+	require.Zero(t, supersedeID)
+
+	// 2. Matching ExpectedPriceCents -> reuses existing unexpired pending intent cleanly.
+	mock.ExpectQuery(`SELECT id,payment_order_id,listing_id,listing_price_cents,shortfall_cents,status,marketplace_order_id`).
+		WithArgs(user.ID, "idem-b3-pending").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "payment_order_id", "listing_id", "listing_price_cents", "shortfall_cents", "status", "marketplace_order_id",
+		}).AddRow(int64(77), po.ID, int64(10), int64(1000), int64(1000), MarketplacePaymentIntentStatusPending, nil))
+
+	sameExpected := int64(1000)
+	resp, supersedeID, err = payMarket.handleExistingPaymentIntent(ctx, user.ID, 10, "idem-b3-pending", payment.TypeAlipay, &sameExpected)
+	require.NoError(t, err)
+	require.Zero(t, supersedeID)
+	require.NotNil(t, resp)
+	require.Equal(t, MarketplaceCheckoutPaymentModePaymentRequired, resp.Mode)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

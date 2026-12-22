@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -208,10 +209,10 @@ func (s *GrokOAuthService) requireOAuthClient() error {
 func (s *GrokOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL, clientID string) (*GrokTokenInfo, error) {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
-		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_NO_REFRESH_TOKEN", "refresh_token is required")
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_NO_REFRESH_TOKEN", "refresh_token is required"))
 	}
 	if err := s.requireOAuthClient(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, err)
 	}
 	tokenResp, err := s.oauthClient.RefreshToken(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
@@ -310,19 +311,19 @@ func validateGrokTokenResponse(tokenResp *xai.TokenResponse) error {
 
 func (s *GrokOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*GrokTokenInfo, error) {
 	if account == nil || account.Platform != PlatformGrok {
-		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT", "account is not a Grok account")
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT", "account is not a Grok account"))
 	}
 	if account.Type != AccountTypeOAuth {
-		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account"))
 	}
 
 	proxyURL, err := s.proxyURL(ctx, account.ProxyID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, err)
 	}
 	refreshToken := account.GetCredential("refresh_token")
 	if strings.TrimSpace(refreshToken) == "" {
-		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_NO_REFRESH_TOKEN", "no refresh token available")
+		return nil, fmt.Errorf("%w: %w", ErrRefreshPreSend, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_NO_REFRESH_TOKEN", "no refresh token available"))
 	}
 
 	clientID := account.GetCredential("client_id")
@@ -448,6 +449,9 @@ func (s *GrokOAuthService) proxyURL(ctx context.Context, proxyID *int64) (string
 	}
 	if proxy == nil {
 		return "", infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_PROXY_NOT_FOUND", "configured proxy was not found")
+	}
+	if proxy.Status != "" && !proxy.IsActive() {
+		return "", infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_PROXY_INACTIVE", "configured proxy is not active")
 	}
 	return proxy.URL(), nil
 }

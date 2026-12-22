@@ -93,6 +93,7 @@ pub struct HeartbeatResult {
     pub node_roles: Vec<String>,
     pub probe_targets: Vec<ProbeTarget>,
     pub peer_public_keys: Option<HashMap<i64, String>>,
+    pub peer_roles: Option<HashMap<i64, Vec<String>>>,
     pub grant_limits: Option<Vec<GrantLimitDto>>,
 }
 
@@ -125,6 +126,8 @@ pub struct OAuthTaskDto {
     pub tls_profile: String,
     #[serde(default)]
     pub header_order: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -315,6 +318,8 @@ impl CentralClient {
             #[serde(default)]
             peer_public_keys: Option<HashMap<i64, String>>,
             #[serde(default)]
+            peer_roles: Option<HashMap<i64, Vec<String>>>,
+            #[serde(default)]
             grant_limits: Option<Vec<GrantLimitDto>>,
         }
         #[derive(Deserialize)]
@@ -332,6 +337,7 @@ impl CentralClient {
             node_roles: roles,
             probe_targets: env.data.probe_targets,
             peer_public_keys: env.data.peer_public_keys,
+            peer_roles: env.data.peer_roles,
             grant_limits: env.data.grant_limits,
         })
     }
@@ -825,10 +831,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(task.tls_profile, "claude_oauth_h1_no_alpn");
+        assert_eq!(task.timeout_ms, 0);
         assert_eq!(
             task.header_order,
             vec!["Host", "Accept", "Content-Type", "User-Agent"]
         );
+
+        let task_probe: OAuthTaskDto = serde_json::from_str(
+            r#"{
+                "task_id": "t-2",
+                "tls_profile": "default_h2_pq",
+                "timeout_ms": 45000
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(task_probe.tls_profile, "default_h2_pq");
+        assert_eq!(task_probe.timeout_ms, 45_000);
 
         let cred: UpstreamCredentialDto = serde_json::from_str(
             r#"{

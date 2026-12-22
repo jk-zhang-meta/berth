@@ -399,7 +399,7 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 
 	refreshToken := account.GetCredential("refresh_token")
 	if strings.TrimSpace(refreshToken) == "" {
-		return nil, fmt.Errorf("无可用的 refresh_token")
+		return nil, fmt.Errorf("%w: 无可用的 refresh_token", ErrRefreshPreSend)
 	}
 
 	proxyURL, proxyErr := resolveRequiredProxyURL(ctx, s.proxyRepo, account.ProxyID, account.Proxy)
@@ -425,8 +425,21 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 		tokenInfo.Email = existingEmail
 	}
 
-	// 每次刷新都调用 LoadCodeAssist 获取 project_id + plan_type，失败时重试
+	// Routine background refresh skips LoadCodeAssist when project_id is already populated
+	// (unless an explicit force_token_refresh marker is set or project_id is missing).
 	existingProjectID := strings.TrimSpace(account.GetCredential("project_id"))
+	if existingProjectID == "" {
+		existingProjectID = strings.TrimSpace(account.GetExtraString("project_id"))
+	}
+	existingPlanType := strings.TrimSpace(account.GetCredential("plan_type"))
+	if existingProjectID != "" && !accountNeedsAntigravityForceTokenRefresh(account) {
+		tokenInfo.ProjectID = existingProjectID
+		if existingPlanType != "" {
+			tokenInfo.PlanType = existingPlanType
+		}
+		return tokenInfo, nil
+	}
+
 	loadResult, loadErr := s.loadProjectIDWithRetry(accountCtx, tokenInfo.AccessToken, proxyURL, 3)
 
 	if loadErr != nil {

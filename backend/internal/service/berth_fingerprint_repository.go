@@ -679,7 +679,7 @@ func nonNilSamples(v []FingerprintSampleRecord) []FingerprintSampleRecord {
 func truncateFingerprintError(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > 1024 {
-		return s[:1024] + "..."
+		return TruncateUTF8Bytes(s, 1024) + "..."
 	}
 	return s
 }

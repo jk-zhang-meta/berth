@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -21,23 +22,26 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tracing::{info, warn};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 use crate::config::normalize_listen_addr;
 use crate::fabric::{
     EarlyDropFeedback, FabricBridge, FabricRouteInstance, FabricStream, FabricStreamLease,
-    FabricTransportIntent, ct_eq_32, decode_channel_binding_hex, dial_stream_with_intent_tracked,
-    make_intent_route_id,
+    FabricTransportIntent, FabricTrunkError, ct_eq_32, decode_channel_binding_hex,
+    dial_stream_with_intent_tracked, make_intent_route_id,
 };
+use crate::prober::ProbeTarget;
 use crate::proto::{NonceGuard, now_unix};
 use fabric_proto::{
-    AcceptTrunkRequest, LinkDirection, NetworkScope, RegisterTrunkServiceRequest,
+    AcceptTrunkRequest, LinkDirection, NetworkScope, RegisterTrunkServiceRequest, TrunkErrorCode,
     TrunkLocalTarget, TrunkProtectionMode,
 };
 
 pub type EdgeBody = BoxBody<Bytes, hyper::Error>;
+
+const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 
 const BRT2_MAGIC: &[u8; 4] = b"BRT2";
 const BRT2_VERSION: u8 = 2;
@@ -386,6 +390,7 @@ pub struct ReverseTunnelHub {
     nonce_guard: NonceGuard,
     tunnels: RwLock<HashMap<i64, TunnelEntry>>,
     handshake_wait: Duration,
+    handshake_sem: Arc<Semaphore>,
     require_trunk_binding: AtomicBool,
 }
 
@@ -402,6 +407,7 @@ impl ReverseTunnelHub {
             nonce_guard: NonceGuard::default_guard(),
             tunnels: RwLock::new(HashMap::new()),
             handshake_wait: Duration::from_secs(10),
+            handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             require_trunk_binding: AtomicBool::new(false),
         })
     }
@@ -508,10 +514,18 @@ impl ReverseTunnelHub {
     pub async fn listen_and_serve(
         self: Arc<Self>,
         listen_addr: &str,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         let bind_addr = normalize_listen_addr(listen_addr);
         let listener = TcpListener::bind(&bind_addr).await?;
+        self.serve_listener(listener, shutdown).await
+    }
+
+    pub async fn serve_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
         info!(
             "reverse_tunnel BRT2 encrypted hub listening on {}",
             listener.local_addr()?
@@ -531,12 +545,20 @@ impl ReverseTunnelHub {
                 res = listener.accept() => {
                     match res {
                         Ok((conn, peer)) => {
+                            let Ok(permit) = Arc::clone(&self.handshake_sem).try_acquire_owned() else {
+                                warn!("reverse_tunnel handshake concurrency limit reached; dropping {peer}");
+                                drop(conn);
+                                continue;
+                            };
                             let me = Arc::clone(&self);
                             tokio::spawn(async move {
-                                me.accept_one(conn, peer).await;
+                                me.accept_one(conn, peer, Some(permit)).await;
                             });
                         }
-                        Err(e) => warn!("reverse_tunnel accept error: {e}"),
+                        Err(e) => {
+                            warn!("reverse_tunnel accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }
@@ -636,8 +658,13 @@ impl ReverseTunnelHub {
         Ok((node_id, generation, s2c_key, c2s_key, wants_binding))
     }
 
-    async fn accept_one(self: Arc<Self>, conn: TcpStream, peer: std::net::SocketAddr) {
-        self.accept_one_inner(FabricStream::Tcp(conn), peer, None, None)
+    async fn accept_one(
+        self: Arc<Self>,
+        conn: TcpStream,
+        peer: std::net::SocketAddr,
+        handshake_permit: Option<OwnedSemaphorePermit>,
+    ) {
+        self.accept_one_inner(FabricStream::Tcp(conn), peer, None, None, handshake_permit)
             .await;
     }
 
@@ -652,8 +679,18 @@ impl ReverseTunnelHub {
         expected_channel_binding: [u8; 32],
         stream_lease: Option<FabricStreamLease>,
     ) {
-        self.accept_one_inner(conn, peer, Some(expected_channel_binding), stream_lease)
-            .await;
+        let Ok(permit) = Arc::clone(&self.handshake_sem).try_acquire_owned() else {
+            warn!("reverse_tunnel trunk handshake concurrency limit reached; dropping {peer}");
+            return;
+        };
+        self.accept_one_inner(
+            conn,
+            peer,
+            Some(expected_channel_binding),
+            stream_lease,
+            Some(permit),
+        )
+        .await;
     }
 
     /// Registers a terminal-local `AcceptPull` trunk service for `service_tag`
@@ -778,15 +815,29 @@ impl ReverseTunnelHub {
                                 }
                             }
                             Err(e) => {
-                                if e.is_hard_deny() {
+                                if is_trunk_accept_idle_timeout(&e) {
+                                    // Normal idle poll timeout (no incoming connection within 5s):
+                                    // stay in accept loop instead of re-registering every 5s!
+                                    continue;
+                                } else if e.is_hard_deny() {
                                     warn!(
                                         service_tag = %service_tag,
                                         error = %e,
                                         "HarborFabric BRT2 trunk accept hard-denied; backing off"
                                     );
-                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                    tokio::select! {
+                                        _ = shutdown.changed() => {
+                                            if *shutdown.borrow() { return; }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                    }
                                 } else {
-                                    // Timeout / transient error -> re-register if service expired.
+                                    // Genuine service-invalidated / stale generation / transport error -> re-register.
+                                    warn!(
+                                        service_tag = %service_tag,
+                                        error = %e,
+                                        "HarborFabric BRT2 trunk accept invalidated; re-registering service"
+                                    );
                                     break;
                                 }
                             }
@@ -803,6 +854,7 @@ impl ReverseTunnelHub {
         peer: std::net::SocketAddr,
         expected_binding: Option<[u8; 32]>,
         stream_lease: Option<FabricStreamLease>,
+        handshake_permit: Option<OwnedSemaphorePermit>,
     ) {
         let _stream_lease = stream_lease;
         conn.tune_if_tcp();
@@ -849,13 +901,24 @@ impl ReverseTunnelHub {
             .keep_alive_timeout(Duration::from_secs(10))
             .keep_alive_while_idle(true);
 
-        let (sender, h2_conn) = match h2_builder.handshake(TokioIo::new(aead_stream)).await {
-            Ok(pair) => pair,
-            Err(e) => {
+        let (sender, h2_conn) = match tokio::time::timeout(
+            self.handshake_wait,
+            h2_builder.handshake(TokioIo::new(aead_stream)),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
                 warn!("reverse_tunnel H2 handshake failed for node {node_id}: {e}");
                 return;
             }
+            Err(_) => {
+                warn!("reverse_tunnel H2 handshake timeout for node {node_id} peer={peer}");
+                return;
+            }
         };
+        // Release handshake concurrency permit once the tunnel session is established.
+        drop(handshake_permit);
 
         let closed = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(Notify::new());
@@ -915,6 +978,7 @@ pub struct ReverseTunnelClient {
     hub_addr: String,
     hub_peer_node_id: RwLock<Option<String>>,
     peer_keys: RwLock<HashMap<i64, VerifyingKey>>,
+    allowed_hub_node_ids: RwLock<HashSet<i64>>,
     generation: AtomicU64,
     connected: AtomicBool,
     fabric: Option<Arc<FabricBridge>>,
@@ -963,6 +1027,7 @@ impl ReverseTunnelClient {
             hub_addr,
             hub_peer_node_id: RwLock::new(hub_peer_node_id),
             peer_keys: RwLock::new(peer_keys),
+            allowed_hub_node_ids: RwLock::new(HashSet::new()),
             generation: AtomicU64::new(seed_gen),
             connected: AtomicBool::new(false),
             fabric,
@@ -979,6 +1044,27 @@ impl ReverseTunnelClient {
     pub fn update_peer_keys(&self, updates: HashMap<i64, VerifyingKey>) {
         let mut map = self.peer_keys.write().unwrap_or_else(|e| e.into_inner());
         *map = updates;
+    }
+
+    /// Updates the authorized set of BRT2 hub/transit node IDs accepted during `ServerHello`
+    /// verification. When non-empty, pure NAT landing peers outside this set are rejected even if
+    /// their Ed25519 keys are present in `peer_keys`.
+    pub fn update_allowed_hub_node_ids(&self, allowed: HashSet<i64>) {
+        let filtered: HashSet<i64> = allowed
+            .into_iter()
+            .filter(|&id| id > 0 && id != self.node_id)
+            .collect();
+        *self
+            .allowed_hub_node_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = filtered;
+    }
+
+    pub fn allowed_hub_node_ids(&self) -> HashSet<i64> {
+        self.allowed_hub_node_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1241,6 +1327,22 @@ impl ReverseTunnelClient {
             ));
         }
         let hub_node_id = i64::from_be_bytes(sh[5..13].try_into().unwrap());
+        if hub_node_id <= 0 || hub_node_id == self.node_id {
+            return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                "invalid BRT2 hub node_id={hub_node_id}"
+            ));
+        }
+        {
+            let allowed = self
+                .allowed_hub_node_ids
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if !allowed.is_empty() && !allowed.contains(&hub_node_id) {
+                return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
+                    "unauthorized BRT2 hub node_id={hub_node_id} (not in allowed hub set)"
+                ));
+            }
+        }
         let mut s_pub_bytes = [0u8; 32];
         s_pub_bytes.copy_from_slice(&sh[13..45]);
         let hub_sig = match Signature::from_slice(&sh[45..109]) {
@@ -1360,4 +1462,475 @@ enum ConnectOutcome {
 fn fast_retry_delay() -> Duration {
     let jitter_ms = u64::from(rand::rngs::OsRng.next_u32() % 31);
     Duration::from_millis(100 + jitter_ms)
+}
+
+fn is_hub_capable_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "transit" | "ingress_relay" | "ingress" | "hub" | "compat"
+    )
+}
+
+fn extract_host_from_addr(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(rest[..end].to_ascii_lowercase());
+    }
+    if let Some((host, _port)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') {
+            return Some(host.to_ascii_lowercase());
+        }
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Resolves persistent hub node IDs from HarborFabric configuration
+/// (`trunk_hub_peer_node_id` + `trunk_peer_map`), excluding non-positive IDs and `self_node_id`.
+pub fn derive_fabric_hub_node_ids(
+    self_node_id: i64,
+    trunk_hub_peer_node_id: Option<&str>,
+    trunk_peer_map: &BTreeMap<String, String>,
+) -> Vec<i64> {
+    let Some(hub_peer) = trunk_hub_peer_node_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<i64> = trunk_peer_map
+        .iter()
+        .filter(|(_, v)| v.trim() == hub_peer)
+        .filter_map(|(k, _)| k.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0 && id != self_node_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Derives the authorized set of BRT2 hub node IDs for `ReverseTunnelClient`:
+/// 1. Explicit operator-pinned `explicit_hub_ids` (if non-empty) take highest precedence.
+/// 2. Persistent HarborFabric-derived `fabric_hub_ids` (`trunk_hub_peer_node_id` via
+///    `trunk_peer_map`, if non-empty) take precedence over heartbeat `peer_roles` and
+///    `probe_targets` inference so heartbeats never wipe out the configured Fabric hub.
+/// 3. Explicit `peer_roles` map from Central (if provided): keeps peers with `transit`/`ingress`/
+///    `hub`/`compat` roles, excluding pure NAT landing peers.
+/// 4. Direct-reachable `probe_targets` from Central (which already exclude `reverse_tunnel` NAT
+///    landing peers!):
+///    - If any target carries `roles`, filter to hub-capable roles.
+///    - Else if `hub_addr` specifies a literal IP matching one or more `probe_targets`, pin to
+///      those matching hub node IDs.
+///    - Else accept all active direct `probe_targets` node IDs (never NAT landing-only peers).
+pub fn derive_allowed_hub_node_ids(
+    self_node_id: i64,
+    hub_addr: &str,
+    explicit_hub_ids: &[i64],
+    fabric_hub_ids: &[i64],
+    peer_roles: Option<&HashMap<i64, Vec<String>>>,
+    probe_targets: &[ProbeTarget],
+) -> HashSet<i64> {
+    if !explicit_hub_ids.is_empty() {
+        return explicit_hub_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0 && id != self_node_id)
+            .collect();
+    }
+    if !fabric_hub_ids.is_empty() {
+        let pinned_fabric: HashSet<i64> = fabric_hub_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0 && id != self_node_id)
+            .collect();
+        if !pinned_fabric.is_empty() {
+            return pinned_fabric;
+        }
+    }
+    if let Some(roles_map) = peer_roles {
+        let by_roles: HashSet<i64> = roles_map
+            .iter()
+            .filter(|&(&id, roles)| {
+                id > 0 && id != self_node_id && roles.iter().any(|r| is_hub_capable_role(r))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if !by_roles.is_empty() {
+            return by_roles;
+        }
+    }
+    if probe_targets.is_empty() {
+        return HashSet::new();
+    }
+    if probe_targets.iter().any(|t| !t.roles.is_empty()) {
+        let role_filtered: HashSet<i64> = probe_targets
+            .iter()
+            .filter(|t| {
+                t.node_id > 0
+                    && t.node_id != self_node_id
+                    && t.roles.iter().any(|r| is_hub_capable_role(r))
+            })
+            .map(|t| t.node_id)
+            .collect();
+        if !role_filtered.is_empty() {
+            return role_filtered;
+        }
+    }
+    if let Some(hub_host) = extract_host_from_addr(hub_addr) {
+        if hub_host.parse::<IpAddr>().is_ok() {
+            let ip_matched: HashSet<i64> = probe_targets
+                .iter()
+                .filter(|t| {
+                    t.node_id > 0
+                        && t.node_id != self_node_id
+                        && extract_host_from_addr(&t.addr).as_deref() == Some(hub_host.as_str())
+                })
+                .map(|t| t.node_id)
+                .collect();
+            if !ip_matched.is_empty() {
+                return ip_matched;
+            }
+        }
+    }
+    probe_targets
+        .iter()
+        .filter(|t| t.node_id > 0 && t.node_id != self_node_id)
+        .map(|t| t.node_id)
+        .collect()
+}
+
+/// Returns `true` when `err` from `FabricBridge::accept_trunk` represents a normal idle long-poll
+/// timeout (no incoming connection within `wait_timeout_ms`), so `run_trunk_accept_loop` keeps
+/// polling without churning `register_trunk_service` every 5 seconds.
+pub(crate) fn is_trunk_accept_idle_timeout(err: &FabricTrunkError) -> bool {
+    match err {
+        FabricTrunkError::AuthorizedFallback {
+            code: Some(TrunkErrorCode::TrunkUnavailable),
+            reason,
+        } => {
+            let lower = reason.to_ascii_lowercase();
+            if lower == "trunk accept deadline expired" {
+                return true;
+            }
+            if lower.contains("service_not_found")
+                || lower.contains("invalid_service")
+                || lower.contains("not found")
+                || lower.contains("expired")
+                || lower.contains("stale_generation")
+                || lower.contains("connection refused")
+                || lower.contains("broken pipe")
+                || lower.contains("reset")
+                || lower.contains("disconnected")
+                || lower.contains("eof")
+            {
+                return false;
+            }
+            lower.contains("timed out") || lower.contains("timeout") || lower.contains("408")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+
+    #[derive(Clone)]
+    struct DummyService;
+
+    impl Service<Request<Incoming>> for DummyService {
+        type Response = Response<EdgeBody>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn call(&self, _req: Request<Incoming>) -> Self::Future {
+            let body: EdgeBody = Full::new(Bytes::from_static(b"ok"))
+                .map_err(|never| match never {})
+                .boxed();
+            std::future::ready(Ok(Response::new(body)))
+        }
+    }
+
+    fn dummy_service() -> DummyService {
+        DummyService
+    }
+
+    #[test]
+    fn trunk_accept_idle_timeout_classifier_distinguishes_idle_timeout_from_invalidation() {
+        assert!(is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "accept wait timed out".into(),
+            }
+        ));
+        assert!(is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "POST /v1/trunk/accept timed out".into(),
+            }
+        ));
+        assert!(is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "trunk accept deadline expired".into(),
+            }
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::StaleGeneration {
+                reason: "stale_generation".into(),
+            }
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::ServiceUnavailable),
+                reason: "service_not_found".into(),
+            }
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "service `berth.brt2` not found or expired".into(),
+            }
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "HTTP 404 (invalid_service): invalid service".into(),
+            }
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "connection refused".into(),
+            }
+        ));
+    }
+
+    #[test]
+    fn derive_allowed_hub_node_ids_pins_hubs_and_excludes_nat_landing_peers() {
+        let targets = vec![
+            ProbeTarget {
+                node_id: 5,
+                node_name: "hyonix-hk".into(),
+                addr: "103.131.130.148:19443".into(),
+                roles: vec![],
+            },
+            ProbeTarget {
+                node_id: 7,
+                node_name: "hyonix-sg".into(),
+                addr: "103.131.130.149:19443".into(),
+                roles: vec![],
+            },
+        ];
+
+        // 1) Explicit hub IDs override everything and exclude self_node_id.
+        let explicit = derive_allowed_hub_node_ids(10, "103.131.130.148:19445", &[7, 10], &[5], None, &targets);
+        assert_eq!(explicit, HashSet::from([7]));
+
+        // 2) Persistent Fabric-derived hub IDs survive heartbeats with empty/None peer_roles
+        //    and unrelated probe_targets, never letting probe inference overwrite the Fabric hub!
+        let trunk_map = BTreeMap::from([
+            ("5".to_string(), "hf-hub-hk".to_string()),
+            ("10".to_string(), "hf-hub-hk".to_string()), // self_node_id excluded
+            ("9".to_string(), "hf-other".to_string()),
+        ]);
+        let fabric_ids = derive_fabric_hub_node_ids(10, Some("hf-hub-hk"), &trunk_map);
+        assert_eq!(fabric_ids, vec![5]);
+        let empty_roles: HashMap<i64, Vec<String>> = HashMap::new();
+        let other_targets = vec![ProbeTarget {
+            node_id: 7,
+            node_name: "hyonix-sg".into(),
+            addr: "103.131.130.149:19443".into(),
+            roles: vec!["transit".into()],
+        }];
+        assert_eq!(
+            derive_allowed_hub_node_ids(10, "103.131.130.149:19445", &[], &fabric_ids, None, &other_targets),
+            HashSet::from([5]),
+            "heartbeat with None peer_roles must preserve Fabric-derived hub ID"
+        );
+        assert_eq!(
+            derive_allowed_hub_node_ids(
+                10,
+                "103.131.130.149:19445",
+                &[],
+                &fabric_ids,
+                Some(&empty_roles),
+                &other_targets
+            ),
+            HashSet::from([5]),
+            "heartbeat with empty peer_roles must preserve Fabric-derived hub ID"
+        );
+
+        // 3) Literal IP hub_addr pins to the matching transit node ID when no explicit/Fabric hub is set.
+        let ip_pinned = derive_allowed_hub_node_ids(10, "103.131.130.148:19445", &[], &[], None, &targets);
+        assert_eq!(ip_pinned, HashSet::from([5]));
+
+        // 4) Hostname hub_addr accepts direct non-reverse_tunnel probe_targets (never NAT landing node 15).
+        let dns_allowed = derive_allowed_hub_node_ids(10, "hub.example.com:19445", &[], &[], None, &targets);
+        assert_eq!(dns_allowed, HashSet::from([5, 7]));
+        assert!(!dns_allowed.contains(&15));
+
+        // 5) Explicit peer_roles filters strictly to transit/ingress/hub/compat peers (never landing-only).
+        let roles_map = HashMap::from([
+            (5, vec!["ingress_relay".into(), "transit".into()]),
+            (15, vec!["landing".into()]),
+        ]);
+        let role_allowed =
+            derive_allowed_hub_node_ids(10, "hub.example.com:19445", &[], &[], Some(&roles_map), &targets);
+        assert_eq!(role_allowed, HashSet::from([5]));
+    }
+
+    #[tokio::test]
+    async fn reverse_tunnel_client_rejects_unauthorized_nat_landing_peer_key_impersonating_hub() {
+        let client_sk = SigningKey::from_bytes(&[1u8; 32]);
+        let legit_hub_sk = SigningKey::from_bytes(&[2u8; 32]);
+        let rogue_landing_sk = SigningKey::from_bytes(&[3u8; 32]);
+
+        let mut peer_keys = HashMap::new();
+        peer_keys.insert(10, client_sk.verifying_key());
+        peer_keys.insert(5, legit_hub_sk.verifying_key());
+        peer_keys.insert(15, rogue_landing_sk.verifying_key()); // NAT landing peer key in cluster map!
+
+        // Spin up a rogue hub using NAT landing peer #15's valid Ed25519 key!
+        let rogue_hub = ReverseTunnelHub::new(15, rogue_landing_sk, peer_keys.clone());
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hub_task = tokio::spawn({
+            let h = Arc::clone(&rogue_hub);
+            async move { h.serve_listener(ln, stop_rx).await }
+        });
+
+        let client = ReverseTunnelClient::new(10, client_sk.clone(), addr.to_string(), peer_keys.clone());
+        // Pin allowed hubs to legitimate transit node #5 only!
+        client.update_allowed_hub_node_ids(HashSet::from([5]));
+
+        let (_c_stop_tx, c_stop_rx) = watch::channel(false);
+        match client.connect_once(dummy_service(), c_stop_rx).await {
+            ConnectOutcome::DialOrHandshakeError(e) => {
+                assert!(
+                    e.to_string().contains("unauthorized BRT2 hub node_id=15"),
+                    "expected hub pinning rejection, got: {e}"
+                );
+            }
+            _ => panic!("client MUST reject rogue NAT landing peer impersonating hub"),
+        }
+        assert!(!client.is_connected());
+        let _ = stop_tx.send(true);
+        let _ = hub_task.await;
+
+        // Now connect to legitimate transit hub #5 (in allowed_hub_node_ids = {5}) -> MUST succeed!
+        let legit_hub = ReverseTunnelHub::new(5, legit_hub_sk, peer_keys.clone());
+        let legit_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legit_addr = legit_ln.local_addr().unwrap();
+        let (legit_stop_tx, legit_stop_rx) = watch::channel(false);
+        let legit_task = tokio::spawn({
+            let h = Arc::clone(&legit_hub);
+            async move { h.serve_listener(legit_ln, legit_stop_rx).await }
+        });
+        let client_ok = ReverseTunnelClient::new(10, client_sk, legit_addr.to_string(), peer_keys);
+        client_ok.update_allowed_hub_node_ids(HashSet::from([5]));
+        let (ok_stop_tx, ok_stop_rx) = watch::channel(false);
+        let c_task = tokio::spawn({
+            let c = Arc::clone(&client_ok);
+            async move { c.run(dummy_service(), ok_stop_rx).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client_ok.is_connected() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "client must connect to authorized transit hub #5"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(legit_hub.connected_node_ids(), vec![10]);
+        let _ = ok_stop_tx.send(true);
+        let _ = legit_stop_tx.send(true);
+        let _ = c_task.await;
+        let _ = legit_task.await;
+    }
+
+    #[tokio::test]
+    async fn reverse_tunnel_hub_enforces_handshake_timeout_and_accept_semaphore() {
+        let hub_sk = SigningKey::from_bytes(&[5u8; 32]);
+        let hub = Arc::new(ReverseTunnelHub {
+            hub_node_id: 5,
+            hub_priv_key: hub_sk,
+            peer_keys: RwLock::new(HashMap::new()),
+            nonce_guard: NonceGuard::default_guard(),
+            tunnels: RwLock::new(HashMap::new()),
+            handshake_wait: Duration::from_millis(150),
+            handshake_sem: Arc::new(Semaphore::new(2)),
+            require_trunk_binding: AtomicBool::new(false),
+        });
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hub_task = tokio::spawn({
+            let h = Arc::clone(&hub);
+            async move { h.serve_listener(ln, stop_rx).await }
+        });
+
+        // 1) Open 2 stalled connections occupying all 2 handshake permits.
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let wait_permits = std::time::Instant::now() + Duration::from_secs(1);
+        while hub.handshake_sem.available_permits() != 0 {
+            assert!(std::time::Instant::now() < wait_permits);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 2) 3rd connection MUST be shed immediately by the accept concurrency semaphore (before 150ms timeout).
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        let mut buf3 = [0u8; 16];
+        let shed_start = std::time::Instant::now();
+        let res3 = tokio::time::timeout(Duration::from_millis(100), s3.read(&mut buf3))
+            .await
+            .expect("3rd connection must be dropped immediately when handshake semaphore is saturated");
+        assert!(matches!(res3, Ok(0) | Err(_)), "expected immediate EOF/reset on shed connection");
+        assert!(shed_start.elapsed() < Duration::from_millis(100));
+
+        // 3) Stalled s1 & s2 MUST time out within handshake_wait and release all permits back to 2.
+        let mut buf = [0u8; 16];
+        let eof1 = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut buf))
+            .await
+            .expect("s1 must time out");
+        let eof2 = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut buf))
+            .await
+            .expect("s2 must time out");
+        assert!(matches!(eof1, Ok(0) | Err(_)));
+        assert!(matches!(eof2, Ok(0) | Err(_)));
+        let wait_restore = std::time::Instant::now() + Duration::from_secs(1);
+        while hub.handshake_sem.available_permits() != 2 {
+            assert!(std::time::Instant::now() < wait_restore);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 4) Verify timeout wraps hyper H2 client handshake cleanly when underlying I/O stalls on flush.
+        let (client_io, _stalled_peer) = tokio::io::duplex(4);
+        let h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        let h2_res = tokio::time::timeout(
+            Duration::from_millis(80),
+            async move {
+                let (_sender, conn) = h2_builder
+                    .handshake::<_, EdgeBody>(TokioIo::new(client_io))
+                    .await?;
+                conn.await
+            },
+        )
+        .await;
+        assert!(h2_res.is_err(), "stalled H2 connection must be bounded by timeout");
+
+        let _ = stop_tx.send(true);
+        let _ = hub_task.await;
+    }
 }

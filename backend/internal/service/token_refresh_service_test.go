@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/config"
+	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1778,4 +1780,199 @@ func TestPathA_DBUpdateFailed(t *testing.T) {
 	require.ErrorIs(t, err, errOAuthRefreshCredentialPersist)
 	require.Equal(t, 1, repo.updateCalls)  // DB 更新被尝试
 	require.Equal(t, 0, invalidator.calls) // DB 失败时不应触发缓存失效
+}
+
+type concurrentDormantTestRepo struct {
+	tokenRefreshAccountRepo
+	mu         sync.Mutex
+	updatedIDs []int64
+}
+
+func (r *concurrentDormantTestRepo) UpdateCredentials(_ context.Context, id int64, _ map[string]any) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updatedIDs = append(r.updatedIDs, id)
+	return nil
+}
+
+func (r *concurrentDormantTestRepo) UpdateExtra(_ context.Context, _ int64, _ map[string]any) error {
+	return nil
+}
+
+type concurrentDormantTestRefresher struct {
+	mu           sync.Mutex
+	refreshedIDs []int64
+}
+
+func (r *concurrentDormantTestRefresher) CanRefresh(_ *Account) bool { return true }
+func (r *concurrentDormantTestRefresher) NeedsRefresh(_ *Account, _ time.Duration) bool {
+	return true
+}
+func (r *concurrentDormantTestRefresher) Refresh(_ context.Context, account *Account) (map[string]any, error) {
+	r.mu.Lock()
+	r.refreshedIDs = append(r.refreshedIDs, account.ID)
+	r.mu.Unlock()
+	return map[string]any{"access_token": "ok"}, nil
+}
+
+func TestTokenRefreshService_LoopJitterAndDormantShortTTLSkip(t *testing.T) {
+	t.Run("jitterRefreshLoopInterval_stays_within_plus_minus_15_percent", func(t *testing.T) {
+		base := 10 * time.Minute
+		minExpected := time.Duration(float64(base) * 0.85)
+		maxExpected := time.Duration(float64(base) * 1.15)
+		seen := make(map[time.Duration]bool)
+		for i := 0; i < 64; i++ {
+			got := jitterRefreshLoopInterval(base)
+			require.GreaterOrEqual(t, got, minExpected)
+			require.LessOrEqual(t, got, maxExpected)
+			seen[got] = true
+		}
+		require.Greater(t, len(seen), 1, "loop interval jitter must vary across iterations")
+	})
+
+	t.Run("processCandidatePage_skips_dormant_short_ttl_accounts_but_preserves_new_active_openai_and_forced", func(t *testing.T) {
+		dormant := time.Now().Add(-36 * time.Hour)
+		recent := time.Now().Add(-2 * time.Hour)
+		accounts := []Account{
+			{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &dormant},
+			{ID: 2, Platform: PlatformGrok, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &dormant},
+			{ID: 3, Platform: PlatformGemini, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &dormant},
+			{ID: 4, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &dormant},
+			{ID: 5, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: nil},   // newly created -> refresh
+			{ID: 6, Platform: PlatformGrok, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &recent},    // active -> refresh
+			{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &dormant}, // OpenAI -> refresh even if idle
+			{ID: 8, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, LastUsedAt: &dormant, Extra: map[string]any{
+				antigravityForceTokenRefreshExtraKey: true,
+				"privacy_mode":                       AntigravityPrivacySet,
+			}}, // explicit force -> refresh
+		}
+		repo := &concurrentDormantTestRepo{}
+		svc := &TokenRefreshService{
+			accountRepo:   repo,
+			refreshPolicy: DefaultBackgroundRefreshPolicy(),
+			cfg:           &config.TokenRefreshConfig{MaxRetries: 1, ProviderConcurrency: 4, ProviderQPS: 100},
+		}
+		refresher := &concurrentDormantTestRefresher{}
+		states := map[string]*tokenRefreshProviderState{}
+		for _, p := range []string{PlatformAnthropic, PlatformGrok, PlatformGemini, PlatformAntigravity, PlatformOpenAI} {
+			states[p] = &tokenRefreshProviderState{
+				service:      svc,
+				registration: tokenRefreshRegistration{platform: p, refresher: refresher},
+				poolGate:     newTokenRefreshConcurrencyGate(4),
+			}
+		}
+
+		stats := svc.processCandidatePage(context.Background(), accounts, states, time.Hour)
+		require.Equal(t, 8, stats.total)
+		require.Equal(t, 8, stats.oauth)
+		require.Equal(t, 4, stats.needsRefresh)
+		require.Equal(t, 4, stats.refreshed)
+		require.Equal(t, 4, stats.skipped)
+		require.ElementsMatch(t, []int64{5, 6, 7, 8}, refresher.refreshedIDs)
+		require.ElementsMatch(t, []int64{5, 6, 7, 8}, repo.updatedIDs)
+	})
+}
+
+func TestTokenRefreshService_AntigravityTerminalGrantErrorsAndStaleSetErrorGuard(t *testing.T) {
+	t.Run("antigravity_terminal_oauth_grant_errors_are_non_retryable_and_do_not_trip_breaker", func(t *testing.T) {
+		for _, code := range []antigravity.TerminalOAuthGrantError{
+			"invalid_rapt",
+			"token_revoked",
+			"refresh_token_revoked",
+			"refresh_token_expired",
+		} {
+			t.Run(string(code), func(t *testing.T) {
+				wrapped := fmt.Errorf("%w: %w", ErrRefreshOutcomeUnknownQuarantined, &antigravity.OAuthHTTPStatusError{
+					Op:            "token refresh failed",
+					StatusCode:    400,
+					Detail:        string(code),
+					TerminalGrant: code,
+				})
+				require.True(t, isNonRetryableRefreshError(wrapped))
+
+				repo := &tokenRefreshAccountRepo{}
+				svc := &TokenRefreshService{
+					accountRepo:   repo,
+					refreshPolicy: DefaultBackgroundRefreshPolicy(),
+					cfg:           &config.TokenRefreshConfig{MaxRetries: 3, ProviderFailureThreshold: 1},
+				}
+				state := &tokenRefreshProviderState{
+					service:  svc,
+					poolGate: newTokenRefreshConcurrencyGate(1),
+				}
+				acc := &Account{ID: 88, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive}
+				refresher := &tokenRefresherStub{err: wrapped}
+				err := svc.refreshWithRetryWithRateGate(context.Background(), acc, refresher, nil, time.Hour, state)
+				state.recordResult(err)
+
+				require.Error(t, err)
+				require.Equal(t, 1, refresher.calls, "terminal grant error must not retry")
+				require.Equal(t, 1, repo.setErrorCalls)
+				require.False(t, state.isTripped(), "per-account terminal grant error must not trip Antigravity provider circuit breaker")
+			})
+		}
+	})
+
+	t.Run("stale_non_grok_set_error_skipped_when_db_account_was_reauthorized", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Account)
+		}{
+			{
+				name: "newer_token_version",
+				mutate: func(a *Account) {
+					a.Credentials["_token_version"] = int64(200)
+				},
+			},
+			{
+				name: "changed_refresh_token",
+				mutate: func(a *Account) {
+					a.Credentials["refresh_token"] = "reauth-rt"
+				},
+			},
+			{
+				name: "changed_access_token",
+				mutate: func(a *Account) {
+					a.Credentials["access_token"] = "reauth-at"
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				attempted := &Account{
+					ID:       901,
+					Platform: PlatformAnthropic,
+					Type:     AccountTypeOAuth,
+					Status:   StatusActive,
+					Credentials: map[string]any{
+						"access_token":   "stale-at",
+						"refresh_token":  "stale-rt",
+						"_token_version": int64(100),
+					},
+				}
+				fresh := snapshotOAuthRefreshAccount(attempted)
+				tc.mutate(fresh)
+
+				repo := &tokenRefreshAccountRepo{}
+				repo.accountsByID = map[int64]*Account{attempted.ID: fresh}
+				invalidator := &tokenCacheInvalidatorStub{}
+				blocker := &tokenRefreshRuntimeBlocker{}
+				svc := &TokenRefreshService{
+					accountRepo:      repo,
+					cacheInvalidator: invalidator,
+					refreshPolicy:    DefaultBackgroundRefreshPolicy(),
+					cfg:              &config.TokenRefreshConfig{MaxRetries: 1},
+				}
+				svc.SetAccountRuntimeBlocker(blocker)
+				refresher := &tokenRefresherStub{err: errors.New("invalid_grant: stale token revoked")}
+
+				err := svc.refreshWithRetry(context.Background(), attempted, refresher, nil, time.Hour)
+				require.ErrorIs(t, err, errRefreshSkipped)
+				require.Zero(t, repo.setErrorCalls, "stale failure must never SetError on a concurrently reauthorized account")
+				require.Zero(t, blocker.blockCalls)
+				require.Zero(t, invalidator.calls)
+			})
+		}
+	})
 }

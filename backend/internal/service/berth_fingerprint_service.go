@@ -186,6 +186,14 @@ func (s *BerthFingerprintService) RunAccountFingerprint(
 		}
 	}
 
+	// Pre-SSE cooldown check: reject cooldown accounts before creating a DB run record
+	// or committing an SSE 200 stream so handlers can return HTTP 429 cleanly.
+	if checker, ok := s.probe.(AccountTextProbePreflightChecker); ok {
+		if err := checker.PreflightCheck(ctx, req.AccountID); err != nil {
+			return nil, err
+		}
+	}
+
 	// Load one immutable validated detector snapshot BEFORE acquiring the per-account run lock
 	// so cold reference-bank downloads do not consume lock TTL.
 	snap, err := s.detectorMgr.GetSnapshot(ctx)
@@ -294,7 +302,9 @@ func (s *BerthFingerprintService) RunAccountFingerprint(
 	})
 
 	outputs := make([]lmfpd.Output, 0, len(challenges))
-	var firstFatalErr error
+	var firstProbeErr error
+	var fatalStopErr error
+	var firstRefusalMsg string
 	var maxObservedConc int
 	cancelled := false
 	lockedUpstreamModel := ""
@@ -366,11 +376,13 @@ func (s *BerthFingerprintService) RunAccountFingerprint(
 				Model:  record.RequestedModel,
 				Sample: &doneCopy,
 			})
-			if firstFatalErr == nil {
-				firstFatalErr = probeErr
+			if firstProbeErr == nil {
+				firstProbeErr = probeErr
 			}
-			// Stop subsequent challenges immediately on auth, rate limit, quarantine, busy, or unsupported target.
+			// Stop subsequent challenges immediately on auth, rate limit, cooldown, quarantine, busy, or unsupported target.
+			// Record the terminating fatal error with strict precedence over earlier transient sample errors.
 			if isFatalFingerprintStopError(probeErr) {
+				fatalStopErr = probeErr
 				for j := i + 1; j < len(record.Samples); j++ {
 					record.Samples[j].State = "cancelled"
 					record.Samples[j].Error = "skipped after fatal upstream error"
@@ -393,7 +405,22 @@ func (s *BerthFingerprintService) RunAccountFingerprint(
 
 		parsedNums := lmfpd.ParseNumbers(probeRes.Text)
 		sample.ParsedNumbers = len(parsedNums)
-		if probeRes.Truncated {
+		if strings.EqualFold(probeRes.FinishReason, "refusal") || (strings.TrimSpace(probeRes.Refusal) != "" && len(parsedNums) < sample.MinimumNumbers) {
+			sample.State = "failed"
+			sample.Accepted = false
+			refusalSnippet := strings.TrimSpace(probeRes.Refusal)
+			if len(refusalSnippet) > 200 {
+				refusalSnippet = TruncateUTF8Bytes(refusalSnippet, 200) + "..."
+			}
+			if refusalSnippet != "" {
+				sample.Error = fmt.Sprintf("model refused challenge: %s", refusalSnippet)
+			} else {
+				sample.Error = "model refused challenge (finish_reason=refusal)"
+			}
+			if firstRefusalMsg == "" {
+				firstRefusalMsg = sample.Error
+			}
+		} else if probeRes.Truncated {
 			// Truncated provider responses are excluded from scoring AND never overwrite locked routing metadata.
 			sample.State = "truncated"
 			sample.Accepted = false
@@ -408,7 +435,7 @@ func (s *BerthFingerprintService) RunAccountFingerprint(
 			sample.Accepted = false
 			sample.Error = driftErr.Error()
 			driftReason = reason
-			firstFatalErr = driftErr
+			fatalStopErr = driftErr
 			doneCopy := *sample
 			notify(FingerprintProgressEvent{
 				Type:   "sample_completed",
@@ -537,18 +564,30 @@ func (s *BerthFingerprintService) RunAccountFingerprint(
 		record.Decision = "error"
 		record.Verdict = FingerprintVerdictFailed
 		record.VerdictReason = driftReason
-		record.ErrorMessage = sanitizeProbeError(firstFatalErr)
+		record.ErrorMessage = sanitizeProbeError(fatalStopErr)
 		return finalizeOrFail("failed")
 	}
 
 	if len(outputs) == 0 {
-		if firstFatalErr != nil {
+		effectiveErr := fatalStopErr
+		if effectiveErr == nil {
+			effectiveErr = firstProbeErr
+		}
+		if effectiveErr != nil {
 			record.Status = "failed"
 			record.Decision = "error"
 			record.Verdict = FingerprintVerdictFailed
-			record.VerdictReason = classifyFailureReason(firstFatalErr)
-			record.ErrorMessage = sanitizeProbeError(firstFatalErr)
+			record.VerdictReason = classifyFailureReason(effectiveErr)
+			record.ErrorMessage = sanitizeProbeError(effectiveErr)
 			return finalizeOrFail("failed")
+		}
+		if firstRefusalMsg != "" {
+			record.Status = "completed"
+			record.Decision = "unscorable"
+			record.Verdict = FingerprintVerdictUnscorable
+			record.VerdictReason = "model_refused"
+			record.ErrorMessage = firstRefusalMsg
+			return finalizeOrFail("completed")
 		}
 		record.Status = "completed"
 		record.Decision = "unscorable"
@@ -784,6 +823,7 @@ func dubiasMinimumNumbers(expectedCount int) int {
 
 func isFatalFingerprintStopError(err error) bool {
 	return errors.Is(err, ErrFingerprintAccountBusy) ||
+		errors.Is(err, ErrFingerprintAccountCooldown) ||
 		errors.Is(err, ErrFingerprintAccountUnavailable) ||
 		errors.Is(err, ErrFingerprintCageQuarantined) ||
 		errors.Is(err, ErrFingerprintUnsupportedTarget) ||
@@ -795,6 +835,8 @@ func classifyFailureReason(err error) string {
 	switch {
 	case errors.Is(err, ErrFingerprintAccountBusy):
 		return "account_busy"
+	case errors.Is(err, ErrFingerprintAccountCooldown):
+		return "account_cooldown"
 	case errors.Is(err, ErrFingerprintCageQuarantined):
 		return "cage_quarantined"
 	case errors.Is(err, ErrFingerprintAccountUnavailable):
@@ -816,7 +858,7 @@ func sanitizeProbeError(err error) string {
 	}
 	msg := strings.TrimSpace(err.Error())
 	if len(msg) > 512 {
-		return msg[:512] + "..."
+		return TruncateUTF8Bytes(msg, 512) + "..."
 	}
 	return msg
 }

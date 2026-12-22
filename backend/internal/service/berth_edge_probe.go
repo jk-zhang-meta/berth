@@ -260,10 +260,65 @@ func (s *BerthEdgeLeaseService) BuildUserProbePlans(
 	isAdmin bool,
 	requestedLandingNodeID int64,
 ) ([]EdgeProbeTargetPlan, error) {
+	return s.BuildUserProbePlansForTarget(ctx, userID, isAdmin, requestedLandingNodeID, 0)
+}
+
+// BuildUserProbePlansForTarget resolves signed probe plans for userID filtered by
+// optional requestedLandingNodeID and/or requestedProxyID, redacting admin landing
+// node exit IPs whenever !isAdmin.
+func (s *BerthEdgeLeaseService) BuildUserProbePlansForTarget(
+	ctx context.Context,
+	userID int64,
+	isAdmin bool,
+	requestedLandingNodeID int64,
+	requestedProxyID int64,
+) ([]EdgeProbeTargetPlan, error) {
 	if s == nil || s.zones == nil {
 		return nil, fmt.Errorf("berth edge service unavailable")
 	}
+
+	if requestedProxyID > 0 && requestedLandingNodeID <= 0 {
+		if isAdmin {
+			plan, err := s.BuildProbePlanForProxy(ctx, userID, requestedProxyID)
+			if err != nil {
+				return nil, err
+			}
+			return []EdgeProbeTargetPlan{*plan}, nil
+		}
+		if s.grants == nil {
+			return []EdgeProbeTargetPlan{{
+				Mode:    "central_fallback",
+				ProxyID: requestedProxyID,
+				Entries: []EdgeProbeEntry{},
+			}}, nil
+		}
+		grants, err := s.grants.ListUserGrants(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC()
+		for _, g := range grants {
+			if g.Status != GrantStatusActive || (g.ExpiresAt != nil && !g.ExpiresAt.After(now)) {
+				continue
+			}
+			if g.ProxyID != nil && *g.ProxyID == requestedProxyID {
+				plan, pErr := s.BuildProbePlanForLandingNode(ctx, userID, requestedProxyID, g.NodeID)
+				if pErr != nil {
+					return nil, pErr
+				}
+				plan.ExitIP = ""
+				return []EdgeProbeTargetPlan{*plan}, nil
+			}
+		}
+		return []EdgeProbeTargetPlan{{
+			Mode:    "central_fallback",
+			ProxyID: requestedProxyID,
+			Entries: []EdgeProbeEntry{},
+		}}, nil
+	}
+
 	allowedIDs := make(map[int64]bool)
+	proxyIDByNode := make(map[int64]int64)
 	if !isAdmin {
 		if s.grants == nil {
 			return []EdgeProbeTargetPlan{}, nil
@@ -272,9 +327,13 @@ func (s *BerthEdgeLeaseService) BuildUserProbePlans(
 		if err != nil {
 			return nil, err
 		}
+		now := time.Now().UTC()
 		for _, g := range grants {
-			if g.Status == GrantStatusActive && (g.ExpiresAt == nil || g.ExpiresAt.After(time.Now().UTC())) {
+			if g.Status == GrantStatusActive && (g.ExpiresAt == nil || g.ExpiresAt.After(now)) {
 				allowedIDs[g.NodeID] = true
+				if g.ProxyID != nil && *g.ProxyID > 0 && proxyIDByNode[g.NodeID] == 0 {
+					proxyIDByNode[g.NodeID] = *g.ProxyID
+				}
 			}
 		}
 		if len(allowedIDs) == 0 {
@@ -300,9 +359,16 @@ func (s *BerthEdgeLeaseService) BuildUserProbePlans(
 		if requestedLandingNodeID > 0 && n.ID != requestedLandingNodeID {
 			continue
 		}
-		plan, pErr := s.BuildProbePlanForLandingNode(ctx, userID, 0, n.ID)
+		proxyID := requestedProxyID
+		if proxyID <= 0 {
+			proxyID = proxyIDByNode[n.ID]
+		}
+		plan, pErr := s.BuildProbePlanForLandingNode(ctx, userID, proxyID, n.ID)
 		if pErr != nil {
 			continue
+		}
+		if !isAdmin {
+			plan.ExitIP = ""
 		}
 		plans = append(plans, *plan)
 	}

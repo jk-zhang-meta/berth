@@ -209,3 +209,42 @@ func TestAccountListItemFromAccount_PropagatesLatestFingerprint(t *testing.T) {
 	require.Equal(t, service.FingerprintVerdictMatched, lite.LatestFingerprint.Verdict)
 	_ = context.Background()
 }
+
+type cooldownPreflightProbeStub struct{}
+
+func (cooldownPreflightProbeStub) Run(_ context.Context, _ service.TextProbeInput) (*service.TextProbeResult, error) {
+	return nil, errors.New("Run must not be called when PreflightCheck rejects cooldown")
+}
+
+func (cooldownPreflightProbeStub) PreflightCheck(_ context.Context, _ int64) error {
+	return service.ErrFingerprintAccountCooldown
+}
+
+func TestBerthFingerprintHandler_M7_CooldownReturnsHTTP429BeforeSSE(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	fpRepo := service.NewBerthFingerprintRepository(db)
+	fpSvc := service.NewBerthFingerprintService(fpRepo, service.NewFingerprintDetectorManager(service.FingerprintDetectorOptions{}), cooldownPreflightProbeStub{}, nil)
+	h := NewBerthFingerprintHandler(fpSvc, service.NewStewardStore(db))
+
+	w := httptest.NewRecorder()
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(string(middleware2.ContextKeyUserRole), service.RoleAdmin)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1})
+		c.Next()
+	})
+	r.POST("/accounts/:id/fingerprint-tests", h.RunAccountFingerprint)
+
+	req := httptest.NewRequest(http.MethodPost, "/accounts/42/fingerprint-tests", strings.NewReader(`{"model_id":"claude-opus-4-6"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusTooManyRequests, w.Code, "cooldown account must return HTTP 429 before committing SSE 200")
+	require.NotContains(t, w.Header().Get("Content-Type"), "text/event-stream")
+	require.NoError(t, mock.ExpectationsWereMet())
+}

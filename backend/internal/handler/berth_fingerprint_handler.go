@@ -187,7 +187,8 @@ func (h *BerthFingerprintHandler) RunAccountFingerprint(c *gin.Context) {
 			response.Error(c, http.StatusForbidden, err.Error())
 		case errors.Is(err, service.ErrFingerprintUnsupportedTarget):
 			response.BadRequest(c, err.Error())
-		case errors.Is(err, service.ErrFingerprintAccountBusy):
+		case errors.Is(err, service.ErrFingerprintAccountBusy),
+			errors.Is(err, service.ErrFingerprintAccountCooldown):
 			response.Error(c, http.StatusTooManyRequests, err.Error())
 		default:
 			response.Error(c, http.StatusServiceUnavailable, err.Error())

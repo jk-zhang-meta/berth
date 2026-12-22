@@ -152,6 +152,7 @@ func AcquireEdgeAccountPermitForLease(
 	if acc.Concurrency <= 0 {
 		return nil, fmt.Errorf("%w: account %d has non-positive concurrency %d", ErrEdgePermitUnavailable, acc.ID, acc.Concurrency)
 	}
+	effectiveConc := DefaultAIMDLimiter().EffectiveLimit(acc.ID, acc.Concurrency)
 
 	var parentID int64
 	var parentConc int
@@ -168,7 +169,7 @@ func AcquireEdgeAccountPermitForLease(
 			return nil, fmt.Errorf("%w: parent account %d has non-positive concurrency %d", ErrEdgePermitUnavailable, parent.ID, parent.Concurrency)
 		}
 		parentID = parent.ID
-		parentConc = parent.Concurrency
+		parentConc = DefaultAIMDLimiter().EffectiveLimit(parent.ID, parent.Concurrency)
 		if pv := parent.UpdatedAt.UnixNano(); pv > policyVersion {
 			policyVersion = pv
 		}
@@ -178,7 +179,7 @@ func AcquireEdgeAccountPermitForLease(
 	acquired, current, err := permits.AcquireEdgeAccountPermit(
 		ctx,
 		acc.ID,
-		acc.Concurrency,
+		effectiveConc,
 		parentID,
 		parentConc,
 		member,
@@ -189,7 +190,8 @@ func AcquireEdgeAccountPermitForLease(
 	}
 	if acquired {
 		// Post-acquire revalidation closes the SQL->Redis TOCTOU window when an operator shrinks
-		// Account.Concurrency (e.g. 2 -> 1) or disables the account concurrently with acquisition.
+		// Account.Concurrency (e.g. 2 -> 1), AIMD throttles the account, or the account is
+		// disabled concurrently with acquisition.
 		freshAcc, fErr := lookup.GetAccount(ctx, accountID)
 		if fErr != nil || freshAcc == nil || freshAcc.Status != StatusActive || freshAcc.Concurrency <= 0 {
 			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
@@ -201,13 +203,14 @@ func AcquireEdgeAccountPermitForLease(
 		if pv := freshAcc.UpdatedAt.UnixNano(); pv > policyVersion {
 			policyVersion = pv
 		}
-		if current > freshAcc.Concurrency {
+		freshEffectiveConc := DefaultAIMDLimiter().EffectiveLimit(freshAcc.ID, freshAcc.Concurrency)
+		if current > freshEffectiveConc {
 			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
 			return &EdgeAccountPermitResult{
 				Acquired:           false,
 				AccountID:          freshAcc.ID,
 				ParentAccountID:    parentID,
-				MaxConcurrency:     freshAcc.Concurrency,
+				MaxConcurrency:     freshEffectiveConc,
 				CurrentConcurrency: current - 1,
 				TTLSeconds:         EdgeAccountPermitTTLSeconds,
 				PolicyVersion:      policyVersion,
@@ -223,7 +226,7 @@ func AcquireEdgeAccountPermitForLease(
 				Acquired:           false,
 				AccountID:          freshAcc.ID,
 				ParentAccountID:    freshParentID,
-				MaxConcurrency:     freshAcc.Concurrency,
+				MaxConcurrency:     freshEffectiveConc,
 				CurrentConcurrency: current - 1,
 				TTLSeconds:         EdgeAccountPermitTTLSeconds,
 				PolicyVersion:      policyVersion,
@@ -241,14 +244,15 @@ func AcquireEdgeAccountPermitForLease(
 			if pv := freshParent.UpdatedAt.UnixNano(); pv > policyVersion {
 				policyVersion = pv
 			}
-			if freshParent.Concurrency < parentConc {
-				// Parent cap shrank during acquire; fail closed so the caller retries under the fresh cap.
+			freshParentConc := DefaultAIMDLimiter().EffectiveLimit(freshParent.ID, freshParent.Concurrency)
+			if freshParentConc < parentConc {
+				// Parent cap shrank (Web edit or AIMD throttle) during acquire; fail closed so caller retries.
 				_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
 				return &EdgeAccountPermitResult{
 					Acquired:           false,
 					AccountID:          freshAcc.ID,
 					ParentAccountID:    parentID,
-					MaxConcurrency:     freshParent.Concurrency,
+					MaxConcurrency:     freshParentConc,
 					CurrentConcurrency: current - 1,
 					TTLSeconds:         EdgeAccountPermitTTLSeconds,
 					PolicyVersion:      policyVersion,
@@ -256,12 +260,13 @@ func AcquireEdgeAccountPermitForLease(
 			}
 		}
 		acc = freshAcc
+		effectiveConc = freshEffectiveConc
 	}
 	return &EdgeAccountPermitResult{
 		Acquired:           acquired,
 		AccountID:          acc.ID,
 		ParentAccountID:    parentID,
-		MaxConcurrency:     acc.Concurrency,
+		MaxConcurrency:     effectiveConc,
 		CurrentConcurrency: current,
 		TTLSeconds:         EdgeAccountPermitTTLSeconds,
 		PolicyVersion:      policyVersion,

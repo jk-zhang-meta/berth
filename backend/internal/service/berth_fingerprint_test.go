@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	lmfpd "github.com/Ikaleio/dubias/sdk/go"
@@ -26,6 +27,9 @@ func testReferenceBankMap() map[string]FingerprintReferenceModel {
 	models := []FingerprintReferenceModel{
 		{ID: "claude-opus-4.6", DisplayName: "claude-opus-4.6", Family: "claude", FamilyName: "Claude"},
 		{ID: "claude-sonnet-4.6", DisplayName: "claude-sonnet-4.6", Family: "claude", FamilyName: "Claude"},
+		{ID: "claude-3.5-sonnet", DisplayName: "claude-3.5-sonnet", Family: "claude", FamilyName: "Claude"},
+		{ID: "claude-3.7-sonnet", DisplayName: "claude-3.7-sonnet", Family: "claude", FamilyName: "Claude"},
+		{ID: "gpt-5", DisplayName: "gpt-5", Family: "gpt", FamilyName: "GPT"},
 		{ID: "gpt-6-astra", DisplayName: "gpt-6-astra/6.1-sol", Family: "gpt", FamilyName: "GPT"},
 		{ID: "qwen3.8-max-0902", DisplayName: "qwen3.8-max-0902", Family: "qwen", FamilyName: "Qwen"},
 		{ID: "deepseek-v4-pro-0813", DisplayName: "deepseek-v4-pro-0813", Family: "deepseek", FamilyName: "DeepSeek"},
@@ -53,6 +57,10 @@ func TestResolveExpectedIdentity_ExactAliasesAndMapping(t *testing.T) {
 	}{
 		{"exact date-tagged model preserved", "qwen3.8-max-0902", "qwen3.8-max-0902", "qwen3.8-max-0902", true, false},
 		{"claude dash to dot", "claude-opus-4-6", "claude-opus-4-6", "claude-opus-4.6", true, false},
+		{"claude 3-5 dash to dot with date", "claude-3-5-sonnet-20241022", "claude-3-5-sonnet-20241022", "claude-3.5-sonnet", true, false},
+		{"claude 3-7 dash to dot with thinking suffix", "claude-3-7-sonnet-20250219:thinking", "claude-3-7-sonnet-20250219:thinking", "claude-3.7-sonnet", true, false},
+		{"hyphenated ISO date stripped", "gpt-5-2025-08-07", "gpt-5-2025-08-07", "gpt-5", true, false},
+		{"hyphenated ISO date with effort suffix", "gpt-5-2026-11-17:high", "gpt-5-2026-11-17:high", "gpt-5", true, false},
 		{"claude with date suffix", "claude-opus-4-6-20260205", "claude-opus-4-6-20260205", "claude-opus-4.6", true, false},
 		{"bedrock ARN model", "us.anthropic.claude-opus-4-6-20260205-v1:0", "us.anthropic.claude-opus-4-6-20260205-v1:0", "claude-opus-4.6", true, false},
 		{"vendor prefix + thinking suffix", "anthropic/claude-sonnet-4-6:thinking", "anthropic/claude-sonnet-4-6:thinking", "claude-sonnet-4.6", true, false},
@@ -536,7 +544,7 @@ func newStubDetectorManager(scorer fingerprintScorer) *FingerprintDetectorManage
 func validNumbersText(count int) string {
 	nums := make([]string, count)
 	for i := 0; i < count; i++ {
-		nums[i] = fmtInt(((i * 37 + 13) % 355) + 1)
+		nums[i] = fmtInt(((i*37 + 13) % 355) + 1)
 	}
 	return strings.Join(nums, " ")
 }
@@ -743,15 +751,15 @@ func TestBerthFingerprintService_LifecycleAndRound2Guards(t *testing.T) {
 		mgr := newStubDetectorManager(&stubFingerprintScorer{
 			fn: func(outputs []lmfpd.Output, strict bool) (*lmfpd.Analysis, error) {
 				return &lmfpd.Analysis{
-					Decision:          "scored",
-					Prediction:        "claude-opus-4.6",
-					PredictionName:    "claude-opus-4.6",
+					Decision:             "scored",
+					Prediction:           "claude-opus-4.6",
+					PredictionName:       "claude-opus-4.6",
 					FamilyPrediction:     "claude",
 					FamilyPredictionName: "Claude",
-					Probability:       fp(0.96),
-					ProbabilityStatus: "reference_calibrated",
-					ProbabilityScope:  &scope,
-					UsedOutputs:       3,
+					Probability:          fp(0.96),
+					ProbabilityStatus:    "reference_calibrated",
+					ProbabilityScope:     &scope,
+					UsedOutputs:          3,
 					Results: []lmfpd.AnalysisResult{
 						{Model: "claude-opus-4.6", DisplayName: "claude-opus-4.6", Family: "claude", FamilyName: "Claude", Probability: fp(0.96)},
 					},
@@ -1193,6 +1201,148 @@ func TestBerthFingerprintService_LifecycleAndRound2Guards(t *testing.T) {
 		require.Nil(t, rec)
 		require.Equal(t, "failed", events[len(events)-1].Type)
 		require.NotEqual(t, "cancelled", events[len(events)-1].Type)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("T4.4 terminating fatal error (429/401/cooldown) takes precedence over earlier transient 500", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			secondErr  error
+			wantReason string
+		}{
+			{"429 overrides transient 500", ErrFingerprintUpstreamRateLimit, "upstream_rate_limited"},
+			{"401 overrides transient 500", ErrFingerprintUpstreamAuth, "upstream_auth_error"},
+			{"cooldown overrides transient 500", ErrFingerprintAccountCooldown, "account_cooldown"},
+		}
+		for idx, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, mock, err := sqlmock.New()
+				require.NoError(t, err)
+				defer func() { _ = db.Close() }()
+
+				acctID := int64(150 + idx)
+				mock.ExpectExec(`UPDATE berth_fingerprint_tests[\s\S]*WHERE account_id = \$1 AND status = 'running' AND updated_at < \$2`).
+					WithArgs(acctID, sqlmock.AnyArg()).
+					WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectQuery(`INSERT INTO berth_fingerprint_tests`).
+					WillReturnRows(sqlmock.NewRows([]string{"id", "started_at", "created_at", "updated_at"}).AddRow(int64(500+idx), now, now, now))
+				mock.ExpectQuery(`UPDATE berth_fingerprint_tests`).
+					WillReturnRows(sqlmock.NewRows([]string{"finished_at", "updated_at"}).AddRow(now, now))
+
+				probe := &stubTextProbe{
+					handler: func(ctx context.Context, call int, input TextProbeInput) (*TextProbeResult, error) {
+						if call == 1 {
+							return nil, errors.New("upstream HTTP 500: internal error")
+						}
+						return nil, tc.secondErr
+					},
+				}
+				mgr := newStubDetectorManager(&stubFingerprintScorer{})
+				svc := NewBerthFingerprintService(NewBerthFingerprintRepository(db), mgr, probe, nil)
+				rec, err := svc.RunAccountFingerprint(context.Background(), FingerprintRunRequest{
+					AccountID: acctID,
+					ModelID:   "claude-opus-4-6",
+				}, nil)
+				require.NoError(t, err)
+				require.Equal(t, 2, probe.calls)
+				require.Equal(t, "failed", rec.Status)
+				require.Equal(t, tc.wantReason, rec.VerdictReason)
+				require.Equal(t, "cancelled", rec.Samples[2].State)
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	})
+
+	t.Run("T4.5 refusal responses classified cleanly instead of parsed 0 numbers", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectExec(`UPDATE berth_fingerprint_tests[\s\S]*WHERE account_id = \$1 AND status = 'running' AND updated_at < \$2`).
+			WithArgs(int64(160), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`INSERT INTO berth_fingerprint_tests`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "started_at", "created_at", "updated_at"}).AddRow(int64(510), now, now, now))
+		mock.ExpectQuery(`UPDATE berth_fingerprint_tests`).
+			WillReturnRows(sqlmock.NewRows([]string{"finished_at", "updated_at"}).AddRow(now, now))
+
+		probe := &stubTextProbe{
+			handler: func(ctx context.Context, call int, input TextProbeInput) (*TextProbeResult, error) {
+				return &TextProbeResult{
+					Text:           "",
+					Refusal:        "I cannot comply with that request.",
+					FinishReason:   "refusal",
+					RequestedModel: "gpt-5.2",
+					UpstreamModel:  "gpt-5.2",
+					Protocol:       "openai_responses",
+					PromptProfile:  "openai_responses_default",
+				}, nil
+			},
+		}
+		mgr := newStubDetectorManager(&stubFingerprintScorer{})
+		svc := NewBerthFingerprintService(NewBerthFingerprintRepository(db), mgr, probe, nil)
+		rec, err := svc.RunAccountFingerprint(context.Background(), FingerprintRunRequest{
+			AccountID: 160,
+			ModelID:   "gpt-5.2",
+		}, nil)
+		require.NoError(t, err)
+		require.Equal(t, "completed", rec.Status)
+		require.Equal(t, FingerprintVerdictUnscorable, rec.Verdict)
+		require.Equal(t, "model_refused", rec.VerdictReason)
+		require.Contains(t, rec.ErrorMessage, "model refused challenge")
+		for _, s := range rec.Samples {
+			require.Equal(t, "failed", s.State)
+			require.Contains(t, s.Error, "model refused challenge")
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("M8: multi-byte UTF-8 refusal snippet and error truncation preserve valid UTF-8", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectExec(`UPDATE berth_fingerprint_tests[\s\S]*WHERE account_id = \$1 AND status = 'running' AND updated_at < \$2`).
+			WithArgs(int64(161), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`INSERT INTO berth_fingerprint_tests`).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "started_at", "created_at", "updated_at"}).AddRow(int64(511), now, now, now))
+		mock.ExpectQuery(`UPDATE berth_fingerprint_tests`).
+			WillReturnRows(sqlmock.NewRows([]string{"finished_at", "updated_at"}).AddRow(now, now))
+
+		// 3-byte Chinese characters where byte index 200 falls squarely inside a multi-byte rune (200 % 3 == 2).
+		longChineseRefusal := strings.Repeat("拒绝执行此请求", 20)
+		require.Greater(t, len(longChineseRefusal), 200)
+
+		probe := &stubTextProbe{
+			handler: func(ctx context.Context, call int, input TextProbeInput) (*TextProbeResult, error) {
+				return &TextProbeResult{
+					Text:           "",
+					Refusal:        longChineseRefusal,
+					FinishReason:   "refusal",
+					RequestedModel: "gpt-5.2",
+					UpstreamModel:  "gpt-5.2",
+					Protocol:       "openai_responses",
+					PromptProfile:  "openai_responses_default",
+				}, nil
+			},
+		}
+		mgr := newStubDetectorManager(&stubFingerprintScorer{})
+		svc := NewBerthFingerprintService(NewBerthFingerprintRepository(db), mgr, probe, nil)
+		rec, err := svc.RunAccountFingerprint(context.Background(), FingerprintRunRequest{
+			AccountID: 161,
+			ModelID:   "gpt-5.2",
+		}, nil)
+		require.NoError(t, err)
+		require.Equal(t, "model_refused", rec.VerdictReason)
+		require.True(t, utf8.ValidString(rec.ErrorMessage), "rec.ErrorMessage must remain valid UTF-8")
+		require.True(t, strings.HasSuffix(rec.ErrorMessage, "..."))
+		for _, s := range rec.Samples {
+			require.True(t, utf8.ValidString(s.Error), "sample refusal error must remain valid UTF-8")
+		}
+		// Also verify sanitizeProbeError and truncateFingerprintError preserve valid UTF-8.
+		require.True(t, utf8.ValidString(sanitizeProbeError(errors.New(strings.Repeat("上游返回错误", 100)))))
+		require.True(t, utf8.ValidString(truncateFingerprintError(strings.Repeat("数据库记录截断测试", 100))))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

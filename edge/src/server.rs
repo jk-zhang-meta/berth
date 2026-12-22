@@ -26,7 +26,8 @@ use tracing::{error, info, warn};
 
 use crate::admission::{AdmissionError, AdmissionGate, AdmittedStream};
 use crate::cage::{
-    LandingCageExecutor, TlsProfile, rewrite_url_for_credential_base_with_mode,
+    LandingCageExecutor, TlsProfile, resolve_oauth_timeout,
+    rewrite_url_for_credential_base_with_mode,
 };
 use crate::central::{CentralClient, CredentialError, PermitError, UpstreamCredentialDto};
 use crate::config::{
@@ -884,7 +885,10 @@ impl EdgeServer {
                                     .await;
                             });
                         }
-                        Err(e) => warn!("data-plane accept error: {e}"),
+                        Err(e) => {
+                            warn!("data-plane accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }
@@ -1463,6 +1467,13 @@ impl EdgeServer {
                     {
                         match alt {
                             FailoverAction::Switched { token, route, claims } => {
+                                drop(resp);
+                                // Re-admit switched lease so revocation & cage-epoch monitoring tracks the NEW lease!
+                                let next_admitted = match self.gate.admit(&token, 0).await {
+                                    Ok(a) => a,
+                                    Err(e) => return admission_error_response(&e),
+                                };
+                                cur_admitted = next_admitted;
                                 cur_lease_token = token;
                                 cur_route = route;
                                 if let Some(c) = claims {
@@ -1600,6 +1611,17 @@ impl EdgeServer {
                 Ok(a) => a,
                 Err(e) => return admission_error_response(&e),
             };
+            if let Err(e) = landing_admitted.ensure_grant_capacity().await {
+                self.record_receipt(
+                    landing_admitted.claims(),
+                    0,
+                    0,
+                    e.http_status_and_code().0,
+                    0,
+                    Duration::ZERO,
+                );
+                return admission_error_response(&e);
+            }
             let target_dialed = match self
                 .ssrf_guard
                 .dial_validated_public_tcp_tracked(&connect_target)
@@ -1668,41 +1690,62 @@ impl EdgeServer {
             let (mut client_r, mut client_w) = tokio::io::split(TokioIo::new(upgraded));
             let mut cancel_rx = admitted.cancel_receiver();
             let mut down_body = bridge_resp.into_body();
+            let act_c2u = SpliceActivity::new();
+            let act_u2c = SpliceActivity::new();
 
             let c2u = async {
                 let mut buf = [0u8; 32 * 1024];
-                loop {
+                let exit = loop {
                     match client_r.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break SpliceDirExit::CleanEof,
+                        Err(_) => break SpliceDirExit::Abort,
                         Ok(n) => {
+                            act_c2u.touch();
                             if up_tx
                                 .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..n]))))
                                 .await
                                 .is_err()
                             {
-                                break;
+                                break SpliceDirExit::Abort;
                             }
+                            act_c2u.touch();
                         }
                     }
-                }
+                };
                 drop(up_tx);
+                exit
             };
             let u2c = async {
+                let mut exit = SpliceDirExit::CleanEof;
                 while let Some(frame_res) = down_body.frame().await {
-                    let Ok(frame) = frame_res else { break };
+                    let Ok(frame) = frame_res else {
+                        exit = SpliceDirExit::Abort;
+                        break;
+                    };
                     if let Some(data) = frame.data_ref() {
-                        if !data.is_empty() && client_w.write_all(data).await.is_err() {
-                            break;
+                        if !data.is_empty() {
+                            act_u2c.touch();
+                            if client_w.write_all(data).await.is_err() {
+                                exit = SpliceDirExit::Abort;
+                                break;
+                            }
+                            act_u2c.touch();
                         }
                     }
                 }
                 let _ = client_w.shutdown().await;
+                exit
             };
 
-            tokio::select! {
-                _ = wait_revoked(&mut cancel_rx) => {}
-                _ = async { tokio::join!(c2u, u2c) } => {}
-            }
+            run_bidirectional_splice(
+                c2u,
+                &act_c2u,
+                u2c,
+                &act_u2c,
+                &mut cancel_rx,
+                CONNECT_HALF_CLOSE_IDLE_TIMEOUT,
+            )
+            .await;
             drop(admitted);
         });
 
@@ -1743,6 +1786,17 @@ impl EdgeServer {
                 Err(e) => return admission_error_response(&e),
             };
             let claims = landing_admitted.claims().clone();
+            if let Err(e) = landing_admitted.ensure_grant_capacity().await {
+                self.record_receipt(
+                    &claims,
+                    0,
+                    0,
+                    e.http_status_and_code().0,
+                    0,
+                    start.elapsed(),
+                );
+                return admission_error_response(&e);
+            }
             let mut up_url = target_url;
             let cred = match self.resolve_upstream_credential(&claims).await {
                 Ok(c) => c,
@@ -3221,58 +3275,81 @@ impl EdgeServer {
             let mut cancel_rx = admitted.cancel_receiver();
             let ingress_bytes = AtomicI64::new(0);
             let egress_bytes = AtomicI64::new(0);
+            let act_c2t = SpliceActivity::new();
+            let act_t2c = SpliceActivity::new();
 
             let c2t = async {
+                let mut exit = SpliceDirExit::CleanEof;
                 while let Some(frame_res) = req_body.frame().await {
-                    let Ok(frame) = frame_res else { break };
+                    let Ok(frame) = frame_res else {
+                        exit = SpliceDirExit::Abort;
+                        break;
+                    };
                     if let Some(data) = frame.data_ref() {
                         if data.is_empty() {
                             continue;
                         }
+                        act_c2t.touch();
                         if admitted.pre_debit(data.len() as i64).await.is_err() {
+                            exit = SpliceDirExit::Abort;
                             break;
                         }
                         if target_w.write_all(data).await.is_err() {
+                            exit = SpliceDirExit::Abort;
                             break;
                         }
+                        act_c2t.touch();
                         ingress_bytes.fetch_add(data.len() as i64, Ordering::Relaxed);
                     }
                 }
                 let _ = target_w.shutdown().await;
+                exit
             };
 
             let t2c = async {
                 let mut buf = vec![0u8; chunk_sz];
-                loop {
+                let exit = loop {
                     match target_r.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => match admitted.pre_debit_up_to(n as i64).await {
-                            Ok(allowed) => {
-                                let k = (allowed as usize).min(n);
-                                if k > 0 {
-                                    if tx
-                                        .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..k]))))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
+                        Ok(0) => break SpliceDirExit::CleanEof,
+                        Err(_) => break SpliceDirExit::Abort,
+                        Ok(n) => {
+                            act_t2c.touch();
+                            match admitted.pre_debit_up_to(n as i64).await {
+                                Ok(allowed) => {
+                                    let k = (allowed as usize).min(n);
+                                    if k > 0 {
+                                        if tx
+                                            .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..k]))))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break SpliceDirExit::Abort;
+                                        }
+                                        act_t2c.touch();
+                                        egress_bytes.fetch_add(k as i64, Ordering::Relaxed);
                                     }
-                                    egress_bytes.fetch_add(k as i64, Ordering::Relaxed);
+                                    if k < n {
+                                        break SpliceDirExit::Abort;
+                                    }
                                 }
-                                if k < n {
-                                    break;
-                                }
+                                Err(_) => break SpliceDirExit::Abort,
                             }
-                            Err(_) => break,
-                        },
+                        }
                     }
-                }
+                };
+                drop(tx);
+                exit
             };
 
-            tokio::select! {
-                _ = wait_revoked(&mut cancel_rx) => {}
-                _ = async { tokio::join!(c2t, t2c) } => {}
-            }
+            run_bidirectional_splice(
+                c2t,
+                &act_c2t,
+                t2c,
+                &act_t2c,
+                &mut cancel_rx,
+                CONNECT_HALF_CLOSE_IDLE_TIMEOUT,
+            )
+            .await;
             me.record_receipt(
                 &claims,
                 ingress_bytes.load(Ordering::Relaxed),
@@ -3926,9 +4003,10 @@ impl EdgeServer {
             }
         }
         let tls_profile = TlsProfile::for_oauth(&task.tls_profile);
+        let timeout = resolve_oauth_timeout(task.timeout_ms);
         match self
             .upstream
-            .do_oauth_http(
+            .do_oauth_http_with_timeout(
                 method,
                 &task.target_url,
                 headers,
@@ -3939,6 +4017,7 @@ impl EdgeServer {
                 task.follow_redirects,
                 tls_profile,
                 &task.header_order,
+                timeout,
             )
             .await
         {
@@ -4575,8 +4654,102 @@ async fn collect_capped(mut body: Incoming, max_bytes: usize) -> Result<Bytes, C
     Ok(Bytes::from(out))
 }
 
-async fn splice_upgraded_with_target(
-    upgraded: TokioIo<hyper::upgrade::Upgraded>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpliceDirExit {
+    /// Clean EOF from the read side (normal TCP/H2 half-close).
+    CleanEof,
+    /// Terminal I/O error or landing grant exhaustion requiring immediate cross-cancellation.
+    Abort,
+}
+
+const CONNECT_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct SpliceActivity {
+    epoch: Instant,
+    last_activity_us: AtomicU64,
+}
+
+impl SpliceActivity {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_activity_us: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_us = self.epoch.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.last_activity_us
+            .fetch_max(elapsed_us, Ordering::AcqRel);
+    }
+
+    fn last_instant(&self) -> Instant {
+        self.epoch + Duration::from_micros(self.last_activity_us.load(Ordering::Acquire))
+    }
+}
+
+async fn wait_until_idle(activity: &SpliceActivity, idle_timeout: Duration) {
+    // Anchor idle countdown at the moment half-close begins, then extend on every forwarded chunk.
+    activity.touch();
+    loop {
+        let deadline = activity.last_instant() + idle_timeout;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        tokio::time::sleep(rem).await;
+    }
+}
+
+async fn run_bidirectional_splice<F1, F2>(
+    dir_a: F1,
+    act_a: &SpliceActivity,
+    dir_b: F2,
+    act_b: &SpliceActivity,
+    cancel_rx: &mut watch::Receiver<Option<String>>,
+    half_close_idle: Duration,
+) where
+    F1: Future<Output = SpliceDirExit>,
+    F2: Future<Output = SpliceDirExit>,
+{
+    tokio::pin!(dir_a);
+    tokio::pin!(dir_b);
+
+    enum FirstDone {
+        Revoked,
+        A(SpliceDirExit),
+        B(SpliceDirExit),
+    }
+
+    let first = tokio::select! {
+        _ = wait_revoked(cancel_rx) => FirstDone::Revoked,
+        res = &mut dir_a => FirstDone::A(res),
+        res = &mut dir_b => FirstDone::B(res),
+    };
+
+    match first {
+        FirstDone::Revoked
+        | FirstDone::A(SpliceDirExit::Abort)
+        | FirstDone::B(SpliceDirExit::Abort) => {}
+        FirstDone::A(SpliceDirExit::CleanEof) => {
+            tokio::select! {
+                _ = wait_revoked(cancel_rx) => {}
+                _ = &mut dir_b => {}
+                _ = wait_until_idle(act_b, half_close_idle) => {}
+            }
+        }
+        FirstDone::B(SpliceDirExit::CleanEof) => {
+            tokio::select! {
+                _ = wait_revoked(cancel_rx) => {}
+                _ = &mut dir_a => {}
+                _ = wait_until_idle(act_a, half_close_idle) => {}
+            }
+        }
+    }
+}
+
+async fn splice_upgraded_with_target<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    upgraded: T,
     target: tokio::net::TcpStream,
     admitted: &AdmittedStream,
 ) -> (i64, i64) {
@@ -4585,54 +4758,71 @@ async fn splice_upgraded_with_target(
     let mut cancel_rx = admitted.cancel_receiver();
     let in_bytes = AtomicI64::new(0);
     let out_bytes = AtomicI64::new(0);
+    let act_c2t = SpliceActivity::new();
+    let act_t2c = SpliceActivity::new();
 
     let c2t = async {
         let mut buf = [0u8; 32 * 1024];
-        loop {
+        let exit = loop {
             match cr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break SpliceDirExit::CleanEof,
+                Err(_) => break SpliceDirExit::Abort,
                 Ok(n) => {
+                    act_c2t.touch();
                     if admitted.pre_debit(n as i64).await.is_err() {
-                        break;
+                        break SpliceDirExit::Abort;
                     }
                     if tw.write_all(&buf[..n]).await.is_err() {
-                        break;
+                        break SpliceDirExit::Abort;
                     }
+                    act_c2t.touch();
                     in_bytes.fetch_add(n as i64, Ordering::Relaxed);
                 }
             }
-        }
+        };
         let _ = tw.shutdown().await;
+        exit
     };
     let t2c = async {
         let mut buf = [0u8; 32 * 1024];
-        loop {
+        let exit = loop {
             match tr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => match admitted.pre_debit_up_to(n as i64).await {
-                    Ok(allowed) => {
-                        let k = (allowed as usize).min(n);
-                        if k > 0 {
-                            if cw.write_all(&buf[..k]).await.is_err() {
-                                break;
+                Ok(0) => break SpliceDirExit::CleanEof,
+                Err(_) => break SpliceDirExit::Abort,
+                Ok(n) => {
+                    act_t2c.touch();
+                    match admitted.pre_debit_up_to(n as i64).await {
+                        Ok(allowed) => {
+                            let k = (allowed as usize).min(n);
+                            if k > 0 {
+                                if cw.write_all(&buf[..k]).await.is_err() {
+                                    break SpliceDirExit::Abort;
+                                }
+                                act_t2c.touch();
+                                out_bytes.fetch_add(k as i64, Ordering::Relaxed);
                             }
-                            out_bytes.fetch_add(k as i64, Ordering::Relaxed);
+                            if k < n {
+                                break SpliceDirExit::Abort;
+                            }
                         }
-                        if k < n {
-                            break;
-                        }
+                        Err(_) => break SpliceDirExit::Abort,
                     }
-                    Err(_) => break,
-                },
+                }
             }
-        }
+        };
         let _ = cw.shutdown().await;
+        exit
     };
 
-    tokio::select! {
-        _ = wait_revoked(&mut cancel_rx) => {}
-        _ = async { tokio::join!(c2t, t2c) } => {}
-    }
+    run_bidirectional_splice(
+        c2t,
+        &act_c2t,
+        t2c,
+        &act_t2c,
+        &mut cancel_rx,
+        CONNECT_HALF_CLOSE_IDLE_TIMEOUT,
+    )
+    .await;
     (
         in_bytes.load(Ordering::Relaxed),
         out_bytes.load(Ordering::Relaxed),
@@ -4796,5 +4986,318 @@ mod failover_tests {
             br#"{"type":"response.canceled","response_id":"resp_2"}"#,
             &mut st
         ));
+    }
+
+    #[tokio::test]
+    async fn connect_bidirectional_splice_aborts_immediately_on_error_and_bounds_half_close_drain() {
+        let (_tx, mut cancel_rx) = watch::channel(None);
+
+        // 1) Error/Abort in dir_a cancels an infinitely pending dir_b immediately (NOT waiting for idle timeout!).
+        let act_a = SpliceActivity::new();
+        let act_b = SpliceActivity::new();
+        let start = Instant::now();
+        run_bidirectional_splice(
+            async { SpliceDirExit::Abort },
+            &act_a,
+            async {
+                futures_util::future::pending::<()>().await;
+                SpliceDirExit::CleanEof
+            },
+            &act_b,
+            &mut cancel_rx,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "Abort must cancel opposite direction immediately without waiting for idle timeout"
+        );
+
+        // 2) Clean half-close EOF in dir_a lets an actively streaming dir_b survive WELL PAST
+        //    the idle timeout window (5 chunks * 40ms = 200ms > 80ms idle timeout)!
+        let act_a2 = SpliceActivity::new();
+        let act_b2 = SpliceActivity::new();
+        let chunks_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunks_c = Arc::clone(&chunks_sent);
+        let start_stream = Instant::now();
+        run_bidirectional_splice(
+            async { SpliceDirExit::CleanEof },
+            &act_a2,
+            async {
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    act_b2.touch();
+                    chunks_c.fetch_add(1, Ordering::SeqCst);
+                }
+                SpliceDirExit::CleanEof
+            },
+            &act_b2,
+            &mut cancel_rx,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(
+            chunks_sent.load(Ordering::SeqCst),
+            5,
+            "steady half-closed stream must survive past idle timeout window without truncation"
+        );
+        assert!(
+            start_stream.elapsed() >= Duration::from_millis(180),
+            "stream should have run for full 200ms across multiple idle windows"
+        );
+
+        // 3) Clean half-close EOF with truly stalled peer exits promptly once idle timeout expires.
+        let act_a3 = SpliceActivity::new();
+        let act_b3 = SpliceActivity::new();
+        let start_hc = Instant::now();
+        run_bidirectional_splice(
+            async { SpliceDirExit::CleanEof },
+            &act_a3,
+            async {
+                futures_util::future::pending::<()>().await;
+                SpliceDirExit::CleanEof
+            },
+            &act_b3,
+            &mut cancel_rx,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(
+            start_hc.elapsed() >= Duration::from_millis(70)
+                && start_hc.elapsed() < Duration::from_secs(1),
+            "stalled reverse direction must be closed promptly by idle timeout"
+        );
+
+        // 4) Revocation cancels an actively half-closed stream immediately.
+        let (rev_tx, mut rev_rx) = watch::channel(None);
+        let act_a4 = SpliceActivity::new();
+        let act_b4 = SpliceActivity::new();
+        let start_rev = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = rev_tx.send(Some("revoked".into()));
+        });
+        run_bidirectional_splice(
+            async { SpliceDirExit::CleanEof },
+            &act_a4,
+            async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    act_b4.touch();
+                }
+                #[allow(unreachable_code)]
+                SpliceDirExit::CleanEof
+            },
+            &act_b4,
+            &mut rev_rx,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            start_rev.elapsed() < Duration::from_secs(1),
+            "revocation must cancel active half-closed stream immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_upgraded_with_target_cancels_reverse_direction_on_grant_exhaustion() {
+        use crate::proto::{RevocationSnapshot, sign_lease, sign_revocation_snapshot};
+        use crate::wal::GrantWal;
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Arc::new(GrantWal::open(dir.path().join("grant.wal")).unwrap());
+        let now = now_unix();
+        wal.add_slice("s1", 55, 10, now + 3600).unwrap();
+
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), Some(wal), None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
+        gate.update_snapshot(snap).unwrap();
+
+        let claims = SessionLeaseClaims {
+            lease_id: "l-connect".into(),
+            jti: "j-connect".into(),
+            user_id: 1,
+            api_key_id: 1,
+            work_session_id: 1,
+            platform: "anthropic".into(),
+            account_id: 1,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 55,
+            ingress_node_id: 7,
+            landing_node_id: 7,
+            route_chain: vec![],
+            cohort_timezone: String::new(),
+            cohort_country_code: String::new(),
+            cohort_locale: String::new(),
+            rev_seq: 1,
+            lease_epoch: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let tok = sign_lease(&sk, "k1", &claims).unwrap();
+        let admitted = gate.admit(&tok, 7).await.unwrap();
+
+        // Target server stays open silently (never sends or closes), simulating half-open peer.
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let _srv = tokio::spawn(async move {
+            let (_s, _) = ln.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let target = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client_side, upgraded) = tokio::io::duplex(4096);
+
+        // Client sends 32 bytes (> 10-byte grant balance) -> c2t hits grant exhaustion (Abort)
+        // and MUST cancel the silent t2c direction immediately (no 15s hang)!
+        client_side.write_all(&[b'A'; 32]).await.unwrap();
+        let start = Instant::now();
+        let (in_b, out_b) = splice_upgraded_with_target(upgraded, target, &admitted).await;
+        assert_eq!(in_b, 0);
+        assert_eq!(out_b, 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "grant exhaustion in c2t must cancel stuck t2c immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_landing_connect_and_ws_reject_zero_grant_capacity_before_dialing_upstream() {
+        use crate::proto::{RevocationSnapshot, sign_lease, sign_revocation_snapshot};
+        use crate::wal::GrantWal;
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Grant WAL with ZERO balance for grant_id=88 (and no refiller).
+        let wal = Arc::new(GrantWal::open(dir.path().join("grant_empty.wal")).unwrap());
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let now = now_unix();
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), Some(wal), None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
+        gate.update_snapshot(snap).unwrap();
+
+        // Upstream dummy listener that counts dials (MUST remain 0!).
+        let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_ln.local_addr().unwrap();
+        let up_dials = Arc::new(AtomicUsize::new(0));
+        let up_dials_c = Arc::clone(&up_dials);
+        let _up_task = tokio::spawn(async move {
+            while let Ok((_s, _)) = up_ln.accept().await {
+                up_dials_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.node_id = 7;
+        cfg.node_name = "self-land-7".into();
+        cfg.roles = vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()];
+        cfg.test_allow_loopback_hosts = vec![up_addr.to_string()];
+        cfg.apply_defaults();
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[up_addr.to_string()]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, None, Arc::clone(&gate), None, None, exec, guard);
+
+        let srv_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&srv);
+            async move { s.serve_listener(srv_ln, stop_rx).await }
+        });
+
+        let claims = SessionLeaseClaims {
+            lease_id: "l-empty".into(),
+            jti: "j-empty".into(),
+            user_id: 1,
+            api_key_id: 1,
+            work_session_id: 1,
+            platform: "openai".into(),
+            account_id: 1,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 88,
+            ingress_node_id: 7,
+            landing_node_id: 7,
+            route_chain: vec![RouteHop {
+                node_id: 7,
+                node_name: "self-land-7".into(),
+                role: "landing".into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: String::new(),
+            cohort_country_code: String::new(),
+            cohort_locale: String::new(),
+            rev_seq: 1,
+            lease_epoch: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let lease_tok = sign_lease(&sk, "k1", &claims).unwrap();
+
+        // 1) Self-landing CONNECT with exhausted grant -> 403 BEFORE dialing upstream!
+        let mut s_conn = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        let connect_req = format!(
+            "CONNECT {up_addr} HTTP/1.1\r\nHost: {up_addr}\r\nX-Berth-Lease: {lease_tok}\r\n\r\n"
+        );
+        s_conn.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp_buf = vec![0u8; 2048];
+        let n = s_conn.read(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403"),
+            "self-landing CONNECT must fail with 403 on zero grant capacity, got: {resp_str}"
+        );
+
+        // 2) Self-landing WebSocket upgrade with exhausted grant -> 403 BEFORE dialing upstream!
+        let mut s_ws = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        let ws_req = format!(
+            "GET /v1/responses HTTP/1.1\r\nHost: {up_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Berth-Lease: {lease_tok}\r\nX-Berth-Upstream-URL: ws://{up_addr}/v1/responses\r\n\r\n"
+        );
+        s_ws.write_all(ws_req.as_bytes()).await.unwrap();
+        let n2 = s_ws.read(&mut resp_buf).await.unwrap();
+        let resp_ws = String::from_utf8_lossy(&resp_buf[..n2]);
+        assert!(
+            resp_ws.starts_with("HTTP/1.1 403"),
+            "self-landing WS must fail with 403 on zero grant capacity, got: {resp_ws}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            up_dials.load(Ordering::SeqCst),
+            0,
+            "exhausted grant MUST reject self-landing CONNECT & WS BEFORE dialing upstream"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = srv_task.await;
     }
 }

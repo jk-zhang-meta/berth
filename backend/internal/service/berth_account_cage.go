@@ -1393,7 +1393,186 @@ func (s *BerthAccountCageService) BackfillMissingCages(ctx context.Context) (int
 			created++
 		}
 	}
+	if _, syncErr := s.SyncStaleAppVersions(ctx); syncErr != nil {
+		log.Printf("Warning: berth-v2 sync stale cage app versions failed: %v", syncErr)
+	}
 	return created, nil
+}
+
+func formatCodexCageOSArch(clientOS, clientOSVersion, clientArch string) (string, string) {
+	osLower := strings.ToLower(strings.TrimSpace(clientOS))
+	ver := strings.TrimSpace(clientOSVersion)
+	archLower := strings.ToLower(strings.TrimSpace(clientArch))
+
+	var codexOS string
+	switch {
+	case strings.Contains(osLower, "mac") || strings.Contains(osLower, "darwin"):
+		if ver != "" {
+			codexOS = "Mac OS " + ver
+		} else {
+			codexOS = "Mac OS 15.3.1"
+		}
+	case strings.Contains(osLower, "win"):
+		codexOS = "Windows 11"
+	default:
+		codexOS = "Ubuntu 24.04"
+	}
+
+	codexArch := "x86_64"
+	if archLower == "arm64" || archLower == "aarch64" {
+		codexArch = "arm64"
+	}
+	return codexOS, codexArch
+}
+
+func formatGrokCageOSArch(clientOS, clientArch string) (string, string) {
+	osLower := strings.ToLower(strings.TrimSpace(clientOS))
+	archLower := strings.ToLower(strings.TrimSpace(clientArch))
+
+	rustOS := "linux"
+	switch {
+	case strings.Contains(osLower, "mac") || strings.Contains(osLower, "darwin"):
+		rustOS = "macos"
+	case strings.Contains(osLower, "win"):
+		rustOS = "windows"
+	}
+
+	rustArch := "x86_64"
+	if archLower == "arm64" || archLower == "aarch64" {
+		rustArch = "aarch64"
+	}
+	return rustOS, rustArch
+}
+
+func canonicalCageAppVersionAndUA(platform, clientOS, clientOSVersion, clientArch string) (appVer, uaInference, uaOAuth string, updateOAuthUA bool) {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case PlatformAnthropic, "claude":
+		appVer = strings.TrimSpace(claude.CLIVersion())
+		if appVer == "" {
+			appVer = claude.CLICurrentVersion
+		}
+		// Keep Claude OAuth User-Agent (axios/1.15.2) untouched.
+		return appVer, fmt.Sprintf("claude-cli/%s (external, cli)", appVer), "", false
+	case PlatformOpenAI, "codex":
+		appVer = maxNonEmptySemver(CodexCanonicalClientVersion(), codexUpstreamMinVersion)
+		if appVer == "" {
+			appVer = codexUpstreamMinVersion
+		}
+		codexOS, codexArch := formatCodexCageOSArch(clientOS, clientOSVersion, clientArch)
+		ua := fmt.Sprintf("codex_cli_rs/%s (%s; %s)", appVer, codexOS, codexArch)
+		return appVer, ua, ua, true
+	case PlatformAntigravity:
+		appVer = strings.TrimSpace(antigravity.GetDefaultUserAgentVersion())
+		if appVer == "" {
+			appVer = antigravity.DefaultUserAgentVersion
+		}
+		ua := antigravity.BuildUserAgentForPlatform(appVer, clientOS, clientArch)
+		return appVer, ua, ua, true
+	case PlatformGrok, "xai":
+		appVer = strings.TrimSpace(xai.ResolveCLIVersion())
+		if appVer == "" {
+			appVer = xai.CLIClientVersion
+		}
+		rustOS, rustArch := formatGrokCageOSArch(clientOS, clientArch)
+		ua := fmt.Sprintf("grok-pager/%s grok-shell/%s (%s; %s)", appVer, appVer, rustOS, rustArch)
+		return appVer, ua, ua, true
+	default:
+		return "", "", "", false
+	}
+}
+
+// SyncStaleAppVersions monotonically upgrades stale client_app_version and
+// derived User-Agent strings on active account_cages for anthropic, openai,
+// antigravity, and grok without touching convergence_seed, device IDs,
+// client_os/client_os_version/client_arch, or hostname_alias.
+func (s *BerthAccountCageService) SyncStaleAppVersions(ctx context.Context) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.id, LOWER(a.platform), COALESCE(c.client_app_version, ''),
+		       COALESCE(c.client_os, ''), COALESCE(c.client_os_version, ''), COALESCE(c.client_arch, '')
+		  FROM account_cages c
+		  JOIN accounts a ON a.id = c.account_id
+		 WHERE c.deleted_at IS NULL
+		   AND a.deleted_at IS NULL
+		   AND LOWER(a.platform) IN ('anthropic', 'claude', 'openai', 'codex', 'antigravity', 'grok', 'xai')
+		 ORDER BY c.id ASC`)
+	if err != nil {
+		return 0, err
+	}
+	type staleCandidate struct {
+		cageID          int64
+		platform        string
+		currentAppVer   string
+		clientOS        string
+		clientOSVersion string
+		clientArch      string
+	}
+	var candidates []staleCandidate
+	for rows.Next() {
+		var c staleCandidate
+		if scanErr := rows.Scan(&c.cageID, &c.platform, &c.currentAppVer, &c.clientOS, &c.clientOSVersion, &c.clientArch); scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		candidates = append(candidates, c)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, closeErr
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return 0, rowsErr
+	}
+
+	updated := 0
+	for _, c := range candidates {
+		canonicalVer, uaInference, uaOAuth, updateOAuthUA := canonicalCageAppVersionAndUA(c.platform, c.clientOS, c.clientOSVersion, c.clientArch)
+		if canonicalVer == "" {
+			continue
+		}
+		currentVer := strings.TrimSpace(c.currentAppVer)
+		if currentVer != "" && CompareVersions(canonicalVer, currentVer) <= 0 {
+			continue
+		}
+		if updateOAuthUA {
+			res, execErr := s.db.ExecContext(ctx, `
+				UPDATE account_cages
+				   SET client_app_version = $2,
+				       user_agent_inference = $3,
+				       user_agent_oauth = $4,
+				       updated_at = NOW()
+				 WHERE id = $1
+				   AND deleted_at IS NULL
+				   AND COALESCE(client_app_version, '') = $5`,
+				c.cageID, canonicalVer, uaInference, uaOAuth, c.currentAppVer,
+			)
+			if execErr != nil {
+				return updated, execErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				updated++
+			}
+		} else {
+			res, execErr := s.db.ExecContext(ctx, `
+				UPDATE account_cages
+				   SET client_app_version = $2,
+				       user_agent_inference = $3,
+				       updated_at = NOW()
+				 WHERE id = $1
+				   AND deleted_at IS NULL
+				   AND COALESCE(client_app_version, '') = $4`,
+				c.cageID, canonicalVer, uaInference, c.currentAppVer,
+			)
+			if execErr != nil {
+				return updated, execErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				updated++
+			}
+		}
+	}
+	return updated, nil
 }
 
 // Thin adminServiceImpl hooks keeping upstream admin_account.go edits minimal.

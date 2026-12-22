@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/config"
+	"github.com/jk-zhang-meta/berth/internal/pkg/antigravity"
 	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/jk-zhang-meta/berth/internal/util/logredact"
 )
@@ -35,6 +37,7 @@ const (
 	defaultTokenRefreshCycleTimeout             = 4 * time.Minute
 	maxTokenRefreshCycleTimeout                 = time.Hour
 	defaultTokenRefreshCleanupTimeout           = 2 * time.Second
+	shortTTLBackgroundIdleCutoff                = 24 * time.Hour
 )
 
 type tokenRefreshRegistration struct {
@@ -226,6 +229,40 @@ func (s *TokenRefreshService) Stop() {
 	slog.Info("token_refresh.service_stopped")
 }
 
+// jitterRefreshLoopInterval applies ±15% randomized jitter to base so background
+// refresh sweeps do not fire on robotic exact-minute intervals.
+func jitterRefreshLoopInterval(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	factor := 0.85 + mathrand.Float64()*0.30
+	jittered := time.Duration(float64(base) * factor)
+	if jittered <= 0 {
+		return base
+	}
+	return jittered
+}
+
+// shouldSkipDormantBackgroundRefresh reports whether a short-TTL OAuth account
+// has been idle for more than 24 hours and should skip background proactive
+// refresh (it will still refresh on-demand when traffic returns). Newly created
+// accounts (LastUsedAt == nil), active accounts, OpenAI long-TTL accounts, and
+// Antigravity accounts with an explicit force-refresh marker are never skipped.
+func shouldSkipDormantBackgroundRefresh(account *Account, now time.Time) bool {
+	if account == nil || account.LastUsedAt == nil || account.LastUsedAt.IsZero() {
+		return false
+	}
+	if accountNeedsAntigravityForceTokenRefresh(account) {
+		return false
+	}
+	switch account.Platform {
+	case PlatformAnthropic, PlatformGrok, PlatformGemini, PlatformAntigravity:
+		return now.Sub(*account.LastUsedAt) > shortTTLBackgroundIdleCutoff
+	default:
+		return false
+	}
+}
+
 // refreshLoop 刷新循环
 func (s *TokenRefreshService) refreshLoop() {
 	defer s.wg.Done()
@@ -240,19 +277,29 @@ func (s *TokenRefreshService) refreshLoop() {
 		checkInterval = 5 * time.Minute
 	}
 
-	ticker := time.NewTicker(checkInterval)
-	defer ticker.Stop()
-
 	// 启动时立即执行一次检查
 	s.processRefreshContext(ctx)
 
 	for {
+		timer := time.NewTimer(jitterRefreshLoopInterval(checkInterval))
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 			s.processRefreshContext(ctx)
 		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			return
 		case <-s.stopCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			return
 		}
 	}
@@ -614,6 +661,7 @@ func (s *TokenRefreshService) processCandidatePage(
 	refreshWindow time.Duration,
 ) tokenRefreshPageStats {
 	stats := tokenRefreshPageStats{total: len(accounts)}
+	now := time.Now()
 	groups := make(map[string][]*Account)
 	for i := range accounts {
 		account := &accounts[i]
@@ -622,6 +670,10 @@ func (s *TokenRefreshService) processCandidatePage(
 			continue
 		}
 		stats.oauth++
+		if shouldSkipDormantBackgroundRefresh(account, now) {
+			stats.skipped++
+			continue
+		}
 		if !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
 			continue
 		}
@@ -1004,6 +1056,13 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
 			isGrokOAuth := account.IsGrokOAuth()
 			if !isGrokOAuth {
+				if s.isNonGrokAccountCredentialsAdvanced(ctx, account) {
+					slog.Info("token_refresh.error_status_skipped_stale_credentials",
+						"account_id", account.ID,
+						"platform", account.Platform,
+					)
+					return errRefreshSkipped
+				}
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			}
 			s.clearAntigravityForceTokenRefresh(ctx, account, "non_retryable")
@@ -1420,12 +1479,42 @@ func isSharedProviderRefreshError(err error) bool {
 	return false
 }
 
+// isNonGrokAccountCredentialsAdvanced re-reads the durable account row before
+// applying an unconditional SetError so a stale background refresh failure can
+// never disable an account that was concurrently reauthorized or refreshed.
+func (s *TokenRefreshService) isNonGrokAccountCredentialsAdvanced(ctx context.Context, attempted *Account) bool {
+	if s == nil || s.accountRepo == nil || attempted == nil {
+		return false
+	}
+	fresh, err := s.accountRepo.GetByID(ctx, attempted.ID)
+	if err != nil || fresh == nil {
+		return false
+	}
+	if fresh.GetCredentialAsInt64("_token_version") > attempted.GetCredentialAsInt64("_token_version") {
+		return true
+	}
+	attemptedRT := strings.TrimSpace(attempted.GetCredential("refresh_token"))
+	freshRT := strings.TrimSpace(fresh.GetCredential("refresh_token"))
+	if freshRT != "" && freshRT != attemptedRT {
+		return true
+	}
+	attemptedAT := strings.TrimSpace(attempted.GetCredential("access_token"))
+	freshAT := strings.TrimSpace(fresh.GetCredential("access_token"))
+	if freshAT != "" && freshAT != attemptedAT {
+		return true
+	}
+	return false
+}
+
 // isNonRetryableRefreshError 判断是否为不可重试的刷新错误
 // 这些错误通常表示凭证已失效或配置确实缺失，需要用户重新授权
 // 注意：missing_project_id 错误只在真正缺失（从未获取过）时返回，临时获取失败不会返回此错误
 func isNonRetryableRefreshError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if antigravity.IsTerminalOAuthGrantError(err) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	nonRetryable := []string{

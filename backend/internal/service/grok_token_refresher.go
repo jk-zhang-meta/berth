@@ -9,18 +9,18 @@ import (
 )
 
 // Base warm window: refresh when access token lifetime remaining is below this.
-// Grok access tokens are typically ~1h; refreshing up to 1h early keeps the pool
-// warm for request path cache misses.
-const grokTokenRefreshSkew = time.Hour
+// Grok access tokens have ~1h TTL (expires_in=3600); refreshing 15m early keeps
+// the pool warm without triggering a 5-minute refresh storm or per-request cache misses.
+const grokTokenRefreshSkew = 15 * time.Minute
 
 // Stampede spread: each account's effective warm window is reduced by a
-// deterministic offset in [0, grokTokenRefreshJitterMax] so co-imported accounts
+// deterministic offset in [0, grokTokenRefreshJitterMax) so co-imported accounts
 // do not all refresh in the same TokenRefreshService cycle (grok2api-style
 // RefreshDueAt scatter).
-const grokTokenRefreshJitterMax = 3 * time.Minute
+const grokTokenRefreshJitterMax = 2 * time.Minute
 
 // Floor so jitter cannot shrink the window below a useful threshold.
-const grokTokenRefreshSkewMin = 30 * time.Minute
+const grokTokenRefreshSkewMin = 10 * time.Minute
 
 type GrokTokenRefresher struct {
 	grokOAuthService GrokOAuthTokenService
@@ -50,13 +50,13 @@ func (r *GrokTokenRefresher) NeedsRefresh(account *Account, refreshWindow time.D
 	if expiresAt == nil {
 		return true
 	}
-	if refreshWindow < grokTokenRefreshSkew {
-		refreshWindow = grokTokenRefreshSkew
-	}
-	// Deterministic per-account jitter: spread warm refreshes without random
-	// non-determinism in tests (hash of account id).
-	refreshWindow = grokTokenRefreshWindowWithJitter(account.ID, refreshWindow)
-	return time.Until(*expiresAt) < refreshWindow
+	// Grok access tokens have ~1h TTL (expires_in=3600). Pin the warm refresh
+	// window to grokTokenRefreshSkew (15m) with deterministic per-account jitter
+	// so a larger global refresh_before_expiry_hours cannot reintroduce a 5-minute
+	// refresh storm, and so GrokTokenProvider and GrokTokenRefresher share the
+	// exact same boundary.
+	effectiveWindow := grokTokenRefreshWindowWithJitter(account.ID, grokTokenRefreshSkew)
+	return time.Until(*expiresAt) <= effectiveWindow
 }
 
 // grokTokenRefreshWindowWithJitter returns refreshWindow minus a stable offset

@@ -522,8 +522,10 @@ const usersLoadFailed = ref(false)
 const availableNodes = ref<BerthAvailableLandingNode[]>([])
 const userGrants = ref<BerthLandingGrant[]>([])
 
-// Strictly filter to landing-role nodes ONLY (pure forwarding/transit nodes belong in 节点管理).
-const landingNodes = computed(() => allNodes.value.filter((n) => (n.roles || []).includes('landing')))
+// Filter to landing-capable nodes (landing or compat; pure forwarding/transit nodes belong in 节点管理).
+const landingNodes = computed(() =>
+  allNodes.value.filter((n) => (n.roles || []).includes('landing') || (n.roles || []).includes('compat'))
+)
 const onlineLandingCount = computed(() => landingNodes.value.filter((n) => n.status === 'active').length)
 const pendingGrantsCount = computed(() => adminGrants.value.filter((g) => g.status === 'pending').length)
 

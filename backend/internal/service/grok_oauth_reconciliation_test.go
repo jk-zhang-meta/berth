@@ -340,7 +340,7 @@ func grokReconcileFixtures() []Account {
 			Type:        AccountTypeOAuth,
 			Status:      StatusActive,
 			Schedulable: true,
-			Credentials: map[string]any{"access_token": "access-secret", "refresh_token": "refresh-secret", "expires_at": now.Add(30 * time.Minute).Format(time.RFC3339)},
+			Credentials: map[string]any{"access_token": "access-secret", "refresh_token": "refresh-secret", "expires_at": now.Add(10 * time.Minute).Format(time.RFC3339)},
 		},
 		{
 			ID:          4,

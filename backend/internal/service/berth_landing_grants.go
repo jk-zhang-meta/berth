@@ -10,11 +10,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
-	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
+	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/lib/pq"
 )
 
@@ -42,6 +43,7 @@ var (
 	ErrLandingGrantExpired        = infraerrors.New(http.StatusForbidden, "LANDING_GRANT_EXPIRED", "Landing grant has expired")
 	ErrLandingGrantInactive       = infraerrors.New(http.StatusForbidden, "LANDING_GRANT_INACTIVE", "Landing grant is not active")
 	ErrLandingGrantPendingExists  = infraerrors.New(http.StatusConflict, "LANDING_GRANT_PENDING_EXISTS", "A pending application for this landing node already exists")
+	ErrLandingGrantActiveExists   = infraerrors.New(http.StatusConflict, "LANDING_GRANT_ACTIVE_EXISTS", "An active grant for this landing node already exists")
 	ErrLandingGrantNotPending     = infraerrors.New(http.StatusBadRequest, "LANDING_GRANT_NOT_PENDING", "Landing grant is not in pending state")
 )
 
@@ -195,8 +197,9 @@ type BerthLandingGrantStore interface {
 // user-bindable proxies rows, atomic disjoint byte-slice reservation, and
 // idempotent usage settlement.
 type BerthLandingGrantService struct {
-	store          BerthLandingGrantStore
-	onGrantRevoked func(ctx context.Context, grantID int64, newRevSeq int64)
+	store               BerthLandingGrantStore
+	onGrantRevoked      func(ctx context.Context, grantID int64, newRevSeq int64)
+	lastExpirySweepUnix atomic.Int64
 }
 
 // NewBerthLandingGrantService constructs a PostgreSQL-backed BerthLandingGrantService.
@@ -237,6 +240,49 @@ func (s *BerthLandingGrantService) ListActiveNodeGrantLimits(ctx context.Context
 
 type landingGrantExpirySyncStore interface {
 	RefreshGrantExpiry(ctx context.Context, grantID, nodeID int64, now time.Time) (*GrantSliceReservation, error)
+}
+
+type landingGrantExpirySweepStore interface {
+	ExpireDueGrants(ctx context.Context, now time.Time) (int, error)
+}
+
+// ExpireDueGrants transitions expired active grants to 'expired', releases their unused
+// reserved_bytes back to berth_edge_nodes.reserved_bytes_month (node-before-grant lock order),
+// deactivates linked proxies, and bumps rev_seq.
+func (s *BerthLandingGrantService) ExpireDueGrants(ctx context.Context, now time.Time) (int, error) {
+	if s == nil || s.store == nil {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if sweepStore, ok := s.store.(landingGrantExpirySweepStore); ok {
+		return sweepStore.ExpireDueGrants(ctx, now)
+	}
+	return 0, nil
+}
+
+// SweepExpiredGrantsIfDue runs ExpireDueGrants at most once per minInterval so
+// idle expired grants release reserved node bandwidth promptly without adding hot-path contention.
+func (s *BerthLandingGrantService) SweepExpiredGrantsIfDue(ctx context.Context, now time.Time, minInterval time.Duration) (int, error) {
+	if s == nil || s.store == nil {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if minInterval <= 0 {
+		minInterval = 30 * time.Second
+	}
+	nowSec := now.Unix()
+	prev := s.lastExpirySweepUnix.Load()
+	if prev > 0 && nowSec-prev < int64(minInterval.Seconds()) {
+		return 0, nil
+	}
+	if !s.lastExpirySweepUnix.CompareAndSwap(prev, nowSec) {
+		return 0, nil
+	}
+	return s.ExpireDueGrants(ctx, now)
 }
 
 // RefreshGrantExpiry returns the authoritative active grant expiry with 0 newly reserved bytes
@@ -499,6 +545,43 @@ func (s *sqlLandingGrantStore) CreateGrant(ctx context.Context, in CreateLanding
 		return nil, fmt.Errorf("%w: node %s does not have landing role", ErrLandingGrantInvalid, nodeName)
 	}
 
+	// Prevent duplicate active landing grants & proxies for the same (grantee_user_id, node_id).
+	var activeCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM berth_landing_node_grants
+		WHERE grantee_user_id = $1 AND node_id = $2
+		  AND status = 'active'
+		  AND (expires_at IS NULL OR expires_at > NOW())`,
+		in.GranteeUserID, in.NodeID).Scan(&activeCount); err != nil {
+		return nil, err
+	}
+	if activeCount > 0 {
+		return nil, ErrLandingGrantActiveExists
+	}
+
+	var adminID sql.NullInt64
+	if in.GrantedByAdminID > 0 {
+		adminID = sql.NullInt64{Int64: in.GrantedByAdminID, Valid: true}
+	}
+
+	// Auto-supersede any pending application for the same (grantee_user_id, node_id) so
+	// approving it later can never materialize a second duplicate edge-landing proxy.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE berth_landing_node_grants
+		SET status = 'rejected',
+		    granted_by_admin_id = COALESCE(granted_by_admin_id, $3),
+		    review_note = CASE
+		        WHEN COALESCE(review_note, '') = '' THEN 'superseded by direct admin grant'
+		        ELSE review_note || ' | superseded by direct admin grant'
+		    END,
+		    reviewed_at = COALESCE(reviewed_at, NOW()),
+		    updated_at = NOW()
+		WHERE grantee_user_id = $1 AND node_id = $2 AND status = 'pending'`,
+		in.GranteeUserID, in.NodeID, adminID); err != nil {
+		return nil, err
+	}
+
 	// Materialize a redacted, credential-free user-bindable proxies projection.
 	proxyName := formatEdgeLandingProxyName(nodeName, in.GranteeUserID)
 	proxyHost := EdgeInternalProxyHost(in.NodeID)
@@ -517,11 +600,6 @@ func (s *sqlLandingGrantStore) CreateGrant(ctx context.Context, in CreateLanding
 	).Scan(&proxyID)
 	if err != nil {
 		return nil, err
-	}
-
-	var adminID sql.NullInt64
-	if in.GrantedByAdminID > 0 {
-		adminID = sql.NullInt64{Int64: in.GrantedByAdminID, Valid: true}
 	}
 
 	var grant LandingNodeGrant
@@ -872,6 +950,21 @@ func (s *sqlLandingGrantStore) ApproveGrant(ctx context.Context, in ApproveLandi
 		return nil, ErrLandingGrantNotPending
 	}
 
+	// Guard against materializing a duplicate active grant/proxy for the same (grantee_user_id, node_id).
+	var activeCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM berth_landing_node_grants
+		WHERE grantee_user_id = $1 AND node_id = $2 AND id <> $3
+		  AND status = 'active'
+		  AND (expires_at IS NULL OR expires_at > NOW())`,
+		granteeUserID, nodeID, in.GrantID).Scan(&activeCount); err != nil {
+		return nil, err
+	}
+	if activeCount > 0 {
+		return nil, ErrLandingGrantActiveExists
+	}
+
 	maxBytes := curMaxBytes
 	if in.MaxBytes != nil {
 		maxBytes = *in.MaxBytes
@@ -1071,7 +1164,7 @@ func (s *sqlLandingGrantStore) RevokeGrant(ctx context.Context, grantID int64, r
 	}
 
 	if proxyID.Valid {
-		if _, err := tx.ExecContext(ctx, `UPDATE proxies SET status = 'disabled', updated_at = NOW() WHERE id = $1`, proxyID.Int64); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE proxies SET status = 'inactive', updated_at = NOW() WHERE id = $1`, proxyID.Int64); err != nil {
 			return 0, err
 		}
 	}
@@ -1139,16 +1232,24 @@ func (s *sqlLandingGrantStore) RefreshGrantExpiry(
 	if gNodeID != nodeID {
 		return nil, ErrLandingGrantForbidden
 	}
-	if gStatus != GrantStatusActive {
-		return nil, ErrLandingGrantInactive
-	}
-	if gExp.Valid && !now.Before(gExp.Time) {
-		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'expired', updated_at = NOW() WHERE id = $1`, grantID)
+	if (gStatus == GrantStatusActive || gStatus == GrantStatusPaused) && gExp.Valid && !now.Before(gExp.Time) {
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'expired', reserved_bytes = 0, updated_at = NOW() WHERE id = $1`, grantID)
+		if gRes > 0 {
+			_, _ = tx.ExecContext(ctx, `UPDATE berth_edge_nodes SET reserved_bytes_month = GREATEST(0, reserved_bytes_month - $2), updated_at = NOW() WHERE id = $1`, nodeID, gRes)
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE proxies SET status = 'inactive', updated_at = NOW() WHERE grant_id = $1 AND status = 'active'`, grantID)
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_edge_revocation_state SET rev_seq = rev_seq + 1, updated_at = NOW() WHERE id = 1`)
 		_ = tx.Commit()
 		return nil, ErrLandingGrantExpired
 	}
+	if gStatus != GrantStatusActive {
+		return nil, ErrLandingGrantInactive
+	}
 	if gMax > 0 && gUsed >= gMax {
-		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'quota_exhausted', updated_at = NOW() WHERE id = $1`, grantID)
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'quota_exhausted', reserved_bytes = 0, updated_at = NOW() WHERE id = $1`, grantID)
+		if gRes > 0 {
+			_, _ = tx.ExecContext(ctx, `UPDATE berth_edge_nodes SET reserved_bytes_month = GREATEST(0, reserved_bytes_month - $2), updated_at = NOW() WHERE id = $1`, nodeID, gRes)
+		}
 		_ = tx.Commit()
 		return nil, ErrLandingGrantQuotaExhausted
 	}
@@ -1275,13 +1376,18 @@ func (s *sqlLandingGrantStore) ReserveGrantByteSliceWithOp(
 		}
 	}
 
-	if gStatus != GrantStatusActive {
-		return nil, ErrLandingGrantInactive
-	}
-	if gExp.Valid && !now.Before(gExp.Time) {
-		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'expired', updated_at = NOW() WHERE id = $1`, grantID)
+	if (gStatus == GrantStatusActive || gStatus == GrantStatusPaused) && gExp.Valid && !now.Before(gExp.Time) {
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'expired', reserved_bytes = 0, updated_at = NOW() WHERE id = $1`, grantID)
+		if gRes > 0 {
+			_, _ = tx.ExecContext(ctx, `UPDATE berth_edge_nodes SET reserved_bytes_month = GREATEST(0, reserved_bytes_month - $2), updated_at = NOW() WHERE id = $1`, nodeID, gRes)
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE proxies SET status = 'inactive', updated_at = NOW() WHERE grant_id = $1 AND status = 'active'`, grantID)
+		_, _ = tx.ExecContext(ctx, `UPDATE berth_edge_revocation_state SET rev_seq = rev_seq + 1, updated_at = NOW() WHERE id = 1`)
 		_ = tx.Commit()
 		return nil, ErrLandingGrantExpired
+	}
+	if gStatus != GrantStatusActive {
+		return nil, ErrLandingGrantInactive
 	}
 
 	slice := requestedBytes
@@ -1294,7 +1400,10 @@ func (s *sqlLandingGrantStore) ReserveGrantByteSliceWithOp(
 		grantRemBefore = gMax - gUsed - gRes
 		if grantRemBefore <= 0 {
 			if gUsed >= gMax {
-				_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'quota_exhausted', updated_at = NOW() WHERE id = $1`, grantID)
+				_, _ = tx.ExecContext(ctx, `UPDATE berth_landing_node_grants SET status = 'quota_exhausted', reserved_bytes = 0, updated_at = NOW() WHERE id = $1`, grantID)
+				if gRes > 0 {
+					_, _ = tx.ExecContext(ctx, `UPDATE berth_edge_nodes SET reserved_bytes_month = GREATEST(0, reserved_bytes_month - $2), updated_at = NOW() WHERE id = $1`, nodeID, gRes)
+				}
 				_ = tx.Commit()
 			}
 			return nil, ErrLandingGrantQuotaExhausted
@@ -1460,12 +1569,12 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 		durMs = sql.NullInt64{Int64: receipt.DurationMs, Valid: true}
 	}
 	var acctStatsCost sql.NullFloat64
-	if receipt.AccountStatsCost > 0 || receipt.TotalCost > 0 {
-		v := receipt.AccountStatsCost
-		if v <= 0 {
-			v = receipt.TotalCost
+	if receipt.AccountStatsCost < 0 {
+		if receipt.TotalCost > 0 {
+			acctStatsCost = sql.NullFloat64{Float64: receipt.TotalCost, Valid: true}
 		}
-		acctStatsCost = sql.NullFloat64{Float64: v, Valid: true}
+	} else if receipt.AccountStatsCost > 0 || receipt.TotalCost > 0 {
+		acctStatsCost = sql.NullFloat64{Float64: receipt.AccountStatsCost, Valid: true}
 	}
 	var usageLogID sql.NullInt64
 	if receipt.UsageLogID > 0 {
@@ -1611,6 +1720,144 @@ func (s *sqlLandingGrantStore) CommitGrantUsageReceipt(ctx context.Context, rece
 	}, nil
 }
 
+func (s *sqlLandingGrantStore) ExpireDueGrants(ctx context.Context, now time.Time) (int, error) {
+	return expireDueLandingGrantsSQL(ctx, s.db, now)
+}
+
+func expireDueLandingGrantsSQL(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
+	if db == nil {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT node_id
+		FROM berth_landing_node_grants
+		WHERE status IN ('active', 'paused') AND expires_at IS NOT NULL AND expires_at <= $1
+		ORDER BY node_id ASC`, now)
+	if err != nil {
+		if isUndefinedTableErr(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var nodeIDs []int64
+	for rows.Next() {
+		var nid int64
+		if scanErr := rows.Scan(&nid); scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		nodeIDs = append(nodeIDs, nid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+	if len(nodeIDs) == 0 {
+		return 0, nil
+	}
+
+	expiredTotal := 0
+	for _, nodeID := range nodeIDs {
+		n, err := expireDueLandingGrantsForNodeSQL(ctx, db, nodeID, now)
+		if err != nil {
+			return expiredTotal, err
+		}
+		expiredTotal += n
+	}
+	return expiredTotal, nil
+}
+
+func expireDueLandingGrantsForNodeSQL(ctx context.Context, db *sql.DB, nodeID int64, now time.Time) (int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Exact lock hierarchy matching RevokeGrant: berth_edge_nodes -> berth_landing_node_grants.
+	var lockedNodeID int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT id FROM berth_edge_nodes WHERE id = $1 FOR UPDATE`, nodeID).Scan(&lockedNodeID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, proxy_id, reserved_bytes
+		FROM berth_landing_node_grants
+		WHERE node_id = $1 AND status IN ('active', 'paused') AND expires_at IS NOT NULL AND expires_at <= $2
+		ORDER BY id ASC
+		FOR UPDATE`, nodeID, now)
+	if err != nil {
+		return 0, err
+	}
+	var grantIDs []int64
+	var proxyIDs []int64
+	var releaseBytes int64
+	for rows.Next() {
+		var gid, gRes int64
+		var pid sql.NullInt64
+		if scanErr := rows.Scan(&gid, &pid, &gRes); scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		grantIDs = append(grantIDs, gid)
+		if pid.Valid && pid.Int64 > 0 {
+			proxyIDs = append(proxyIDs, pid.Int64)
+		}
+		if gRes > 0 {
+			releaseBytes += gRes
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+	if len(grantIDs) == 0 {
+		return 0, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE berth_landing_node_grants
+		SET status = 'expired', reserved_bytes = 0, updated_at = NOW()
+		WHERE id = ANY($1)`, pq.Array(grantIDs)); err != nil {
+		return 0, err
+	}
+	if releaseBytes > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE berth_edge_nodes
+			SET reserved_bytes_month = GREATEST(0, reserved_bytes_month - $2), updated_at = NOW()
+			WHERE id = $1`, nodeID, releaseBytes); err != nil {
+			return 0, err
+		}
+	}
+	if len(proxyIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE proxies
+			SET status = 'inactive', updated_at = NOW()
+			WHERE id = ANY($1) AND status = 'active'`, pq.Array(proxyIDs)); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE berth_edge_revocation_state
+		SET rev_seq = rev_seq + 1, updated_at = NOW()
+		WHERE id = 1`); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(grantIDs), nil
+}
+
 func clampNonNegativeInt64(v int64) int64 {
 	if v < 0 {
 		return 0
@@ -1640,14 +1887,23 @@ type MemoryProxyProjection struct {
 }
 
 type MemoryLandingGrantStore struct {
-	mu           sync.Mutex
-	zones        *MemoryZoneStore
-	revSeqPtr    *int64
-	nextGrantID  int64
-	nextProxyID  int64
-	grants       map[int64]*LandingNodeGrant
-	proxies      map[int64]*MemoryProxyProjection
-	seenReceipts map[string]edgeproto.UsageReceipt
+	mu                  sync.Mutex
+	zones               *MemoryZoneStore
+	revSeqPtr           *int64
+	nextGrantID         int64
+	nextProxyID         int64
+	grants              map[int64]*LandingNodeGrant
+	proxies             map[int64]*MemoryProxyProjection
+	seenReceipts        map[string]edgeproto.UsageReceipt
+	enforceUniqueActive bool
+}
+
+// SetEnforceUniqueActive enables strict rejection of duplicate active grants for the same
+// (grantee_user_id, node_id) on CreateGrant (matching sqlLandingGrantStore production behavior).
+func (m *MemoryLandingGrantStore) SetEnforceUniqueActive(enforce bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.enforceUniqueActive = enforce
 }
 
 func NewMemoryLandingGrantStore(zones *MemoryZoneStore, revSeqPtr *int64) *MemoryLandingGrantStore {
@@ -1689,11 +1945,28 @@ func (m *MemoryLandingGrantStore) CreateGrant(ctx context.Context, in CreateLand
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
+	if m.enforceUniqueActive {
+		for _, existing := range m.grants {
+			if existing.GranteeUserID == in.GranteeUserID && existing.NodeID == in.NodeID &&
+				existing.Status == GrantStatusActive && (existing.ExpiresAt == nil || existing.ExpiresAt.After(now)) {
+				return nil, ErrLandingGrantActiveExists
+			}
+		}
+	}
+	for _, existing := range m.grants {
+		if existing.GranteeUserID == in.GranteeUserID && existing.NodeID == in.NodeID && existing.Status == GrantStatusPending {
+			existing.Status = GrantStatusRejected
+			existing.ReviewNote = "superseded by direct admin grant"
+			t := now
+			existing.ReviewedAt = &t
+			existing.UpdatedAt = now
+		}
+	}
 	m.nextGrantID++
 	m.nextProxyID++
 	pid := m.nextProxyID
 	gid := m.nextGrantID
-	now := time.Now()
 
 	m.proxies[pid] = &MemoryProxyProjection{
 		ID:             pid,
@@ -1842,6 +2115,13 @@ func (m *MemoryLandingGrantStore) ApproveGrant(ctx context.Context, in ApproveLa
 	if g.Status != GrantStatusPending {
 		return nil, ErrLandingGrantNotPending
 	}
+	now := time.Now()
+	for _, existing := range m.grants {
+		if existing.ID != g.ID && existing.GranteeUserID == g.GranteeUserID && existing.NodeID == g.NodeID &&
+			existing.Status == GrantStatusActive && (existing.ExpiresAt == nil || existing.ExpiresAt.After(now)) {
+			return nil, ErrLandingGrantActiveExists
+		}
+	}
 	node, err := m.zones.GetNode(ctx, g.NodeID)
 	if err != nil {
 		return nil, err
@@ -1870,7 +2150,6 @@ func (m *MemoryLandingGrantStore) ApproveGrant(ctx context.Context, in ApproveLa
 	}
 	g.ExpiresAt = in.ExpiresAt
 	g.ReviewNote = in.ReviewNote
-	now := time.Now()
 	g.ReviewedAt = &now
 	g.UpdatedAt = now
 	aid := in.AdminID
@@ -1982,11 +2261,51 @@ func (m *MemoryLandingGrantStore) RevokeGrant(_ context.Context, grantID int64, 
 	g.computeRemaining()
 	if g.ProxyID != nil {
 		if p, ok := m.proxies[*g.ProxyID]; ok {
-			p.Status = "disabled"
+			p.Status = "inactive"
 		}
 	}
 	*m.revSeqPtr++
 	return *m.revSeqPtr, nil
+}
+
+func (m *MemoryLandingGrantStore) expireGrantLocked(g *LandingNodeGrant, now time.Time) {
+	if g == nil || (g.Status != GrantStatusActive && g.Status != GrantStatusPaused) {
+		return
+	}
+	if g.ReservedBytes > 0 {
+		m.zones.mu.Lock()
+		if n, ok := m.zones.nodes[g.NodeID]; ok {
+			n.ReservedBytesMonth = clampNonNegativeInt64(n.ReservedBytesMonth - g.ReservedBytes)
+			m.zones.nodes[g.NodeID] = n
+		}
+		m.zones.mu.Unlock()
+	}
+	g.Status = GrantStatusExpired
+	g.ReservedBytes = 0
+	g.UpdatedAt = now
+	g.computeRemaining()
+	if g.ProxyID != nil {
+		if p, ok := m.proxies[*g.ProxyID]; ok && p.Status == "active" {
+			p.Status = "inactive"
+		}
+	}
+	*m.revSeqPtr++
+}
+
+func (m *MemoryLandingGrantStore) ExpireDueGrants(_ context.Context, now time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if now.IsZero() {
+		now = time.Now()
+	}
+	expired := 0
+	for _, g := range m.grants {
+		if (g.Status == GrantStatusActive || g.Status == GrantStatusPaused) && g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
+			m.expireGrantLocked(g, now)
+			expired++
+		}
+	}
+	return expired, nil
 }
 
 func (m *MemoryLandingGrantStore) RefreshGrantExpiry(_ context.Context, grantID, nodeID int64, now time.Time) (*GrantSliceReservation, error) {
@@ -1999,15 +2318,25 @@ func (m *MemoryLandingGrantStore) RefreshGrantExpiry(_ context.Context, grantID,
 	if g.NodeID != nodeID {
 		return nil, ErrLandingGrantForbidden
 	}
+	if (g.Status == GrantStatusActive || g.Status == GrantStatusPaused) && g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
+		m.expireGrantLocked(g, now)
+		return nil, ErrLandingGrantExpired
+	}
 	if g.Status != GrantStatusActive {
 		return nil, ErrLandingGrantInactive
 	}
-	if g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
-		g.Status = GrantStatusExpired
-		return nil, ErrLandingGrantExpired
-	}
 	if g.MaxBytes > 0 && g.UsedBytes >= g.MaxBytes {
+		if g.ReservedBytes > 0 {
+			m.zones.mu.Lock()
+			if n, ok := m.zones.nodes[g.NodeID]; ok {
+				n.ReservedBytesMonth = clampNonNegativeInt64(n.ReservedBytesMonth - g.ReservedBytes)
+				m.zones.nodes[g.NodeID] = n
+			}
+			m.zones.mu.Unlock()
+			g.ReservedBytes = 0
+		}
 		g.Status = GrantStatusQuotaExhausted
+		g.computeRemaining()
 		return nil, ErrLandingGrantQuotaExhausted
 	}
 	m.zones.mu.Lock()
@@ -2058,12 +2387,12 @@ func (m *MemoryLandingGrantStore) ReserveGrantByteSlice(_ context.Context, grant
 	if g.NodeID != nodeID {
 		return nil, ErrLandingGrantForbidden
 	}
+	if (g.Status == GrantStatusActive || g.Status == GrantStatusPaused) && g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
+		m.expireGrantLocked(g, now)
+		return nil, ErrLandingGrantExpired
+	}
 	if g.Status != GrantStatusActive {
 		return nil, ErrLandingGrantInactive
-	}
-	if g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
-		g.Status = GrantStatusExpired
-		return nil, ErrLandingGrantExpired
 	}
 
 	m.zones.mu.Lock()
@@ -2086,7 +2415,13 @@ func (m *MemoryLandingGrantStore) ReserveGrantByteSlice(_ context.Context, grant
 		grantRemBefore = g.MaxBytes - g.UsedBytes - g.ReservedBytes
 		if grantRemBefore <= 0 {
 			if g.UsedBytes >= g.MaxBytes {
+				if g.ReservedBytes > 0 {
+					n.ReservedBytesMonth = clampNonNegativeInt64(n.ReservedBytesMonth - g.ReservedBytes)
+					m.zones.nodes[nodeID] = n
+					g.ReservedBytes = 0
+				}
 				g.Status = GrantStatusQuotaExhausted
+				g.computeRemaining()
 			}
 			return nil, ErrLandingGrantQuotaExhausted
 		}
