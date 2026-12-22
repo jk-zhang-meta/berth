@@ -130,6 +130,7 @@ export async function listWithEtag(
     privacy_mode?: string
     lite?: string
     include_scheduler_score?: string
+    owner_user_id?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },

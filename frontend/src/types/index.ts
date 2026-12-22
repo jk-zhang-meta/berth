@@ -675,6 +675,9 @@ export interface AdminGroup extends Group {
 
   // 分组排序
   sort_order: number
+
+  // Managed private Berth account group owner (1:1 binding in berth_account_groups)
+  private_owner_account_id?: number | null
 }
 
 export interface ModelAllowlist {
@@ -1007,6 +1010,8 @@ export interface Proxy {
   is_rental?: boolean
   is_edge_landing?: boolean
   rental_order_id?: number | null
+  owner_user_id?: number
+  owner_label?: string
   expiry_warn_days: number
   created_at: string
   updated_at: string

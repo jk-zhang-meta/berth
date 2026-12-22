@@ -3745,9 +3745,12 @@ interface Props {
   account: Account | null
   proxies: Proxy[]
   groups: AdminGroup[]
+  adminMode?: boolean | null
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  adminMode: null
+})
 const emit = defineEmits<{
   close: []
   updated: [account: Account]
@@ -3755,11 +3758,24 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
-const isAdmin = computed(() => useAuthStore().isAdmin === true)
+const authStore = useAuthStore()
+const isAdmin = computed(() =>
+  props.adminMode != null ? props.adminMode : authStore.isAdmin === true
+)
 const browserTimeZone = getBrowserTimeZone()
 
 const selectableGroups = computed(() => {
-  const groups = new Map<number, Group>(props.groups.map(group => [group.id, group]))
+  const currentAccountId = props.account?.id ?? null
+  const groups = new Map<number, Group>()
+  for (const group of props.groups) {
+    if (
+      group.private_owner_account_id != null &&
+      group.private_owner_account_id !== currentAccountId
+    ) {
+      continue
+    }
+    groups.set(group.id, group)
+  }
   const assignedIds = new Set(props.account?.group_ids ?? [])
   for (const group of props.account?.groups ?? []) {
     if (assignedIds.has(group.id) && !groups.has(group.id)) {
@@ -4462,13 +4478,20 @@ const {
 } = useQuotaNotifyState()
 
 // Global settings are administrator-only; owned-account editing uses defaults.
-if (isAdmin.value) {
-  adminAPI.settings.getWebSearchEmulationConfig().then(cfg => {
-    webSearchGlobalEnabled.value = cfg?.enabled === true && (cfg?.providers?.length ?? 0) > 0
-  }).catch(() => { webSearchGlobalEnabled.value = false })
+let adminGlobalSettingsLoaded = false
+watch(
+  isAdmin,
+  (enabled) => {
+    if (!enabled || adminGlobalSettingsLoaded) return
+    adminGlobalSettingsLoaded = true
+    adminAPI.settings.getWebSearchEmulationConfig().then(cfg => {
+      webSearchGlobalEnabled.value = cfg?.enabled === true && (cfg?.providers?.length ?? 0) > 0
+    }).catch(() => { webSearchGlobalEnabled.value = false })
 
-  loadQuotaNotifyGlobal()
-}
+    loadQuotaNotifyGlobal()
+  },
+  { immediate: true }
+)
 const editQuotaLimit = ref<number | null>(null)
 const editQuotaDailyLimit = ref<number | null>(null)
 const editQuotaWeeklyLimit = ref<number | null>(null)

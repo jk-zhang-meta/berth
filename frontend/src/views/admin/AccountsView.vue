@@ -6,9 +6,9 @@
           <AccountTableFilters
             v-model:searchQuery="params.search"
             :filters="params"
-            :groups="authStore.isAdmin ? groups : []"
-            :owners="authStore.isAdmin ? ownerOptions : []"
-            :show-group-filter="authStore.isAdmin"
+            :groups="isAdminView ? groups : []"
+            :owners="isAdminView ? ownerOptions : []"
+            :show-group-filter="isAdminView"
             @update:filters="(newFilters) => Object.assign(params, newFilters)"
             @change="debouncedReload"
             @update:searchQuery="debouncedReload"
@@ -70,7 +70,7 @@
               </div>
 
               <!-- More Tools Dropdown -->
-              <div v-if="authStore.isAdmin" class="relative" ref="accountToolsDropdownRef">
+              <div v-if="isAdminView" class="relative" ref="accountToolsDropdownRef">
                 <button
                   ref="accountToolsTriggerRef"
                   @click="toggleAccountToolsDropdown"
@@ -162,8 +162,8 @@
       </template>
       <template #table>
         <AccountBulkActionsBar
-          v-if="authStore.isAdmin || selIds.length > 0"
-          :pool-admin="authStore.isAdmin"
+          v-if="isAdminView || selIds.length > 0"
+          :pool-admin="isAdminView"
           :selected-ids="selIds"
           :total-results="pagination.total"
           :selecting-all="selectingAllResults"
@@ -196,7 +196,7 @@
               :batched-usage-loading="usageBatchLoadingByAccountId[String(row.id)] === true"
               :request-batched-usage="queueBatchedUsage"
               :toggling-schedulable="togglingSchedulable === row.id"
-              :show-pool-controls="authStore.isAdmin"
+              :show-pool-controls="isAdminView"
               @edit="handleEdit"
               @delete="handleDelete"
               @more="(account, event) => openMenu(account, event)"
@@ -490,14 +490,14 @@
       </template>
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
-    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
+    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="isAdminView ? groups : []" :admin-mode="isAdminView" @close="showCreate = false" @created="handleAccountsCreated" />
+    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="isAdminView ? groups : []" :admin-mode="isAdminView" @close="showEdit = false" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <AccountFingerprintModal :show="showFingerprint" :account="fingerprintAcc" @close="closeFingerprintModal" @updated="handleFingerprintUpdated" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
-    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" :show-admin-ops="authStore.isAdmin" @close="menu.show = false" @test="handleTest" @fingerprint="handleFingerprint" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" />
+    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" :show-admin-ops="isAdminView" @close="menu.show = false" @test="handleTest" @fingerprint="handleFingerprint" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" />
     <SyncFromCrsModal :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
@@ -507,7 +507,7 @@
       :selected-types="selTypes"
       :target="bulkEditTarget ?? undefined"
       :proxies="proxies"
-      :groups="groups"
+      :groups="isAdminView ? groups : []"
       @close="showBulkEdit = false"
       @updated="handleBulkUpdated"
     />
@@ -528,6 +528,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -581,8 +582,22 @@ import { formatMultiplier } from '@/utils/formatters'
 import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
 
 const { t } = useI18n()
+const route = useRoute()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+
+const isAdminView = computed(() => {
+  if (!authStore.isAdmin) return false
+  if (!route) return true
+  if (typeof route.meta?.requiresAdmin === 'boolean') {
+    return route.meta.requiresAdmin
+  }
+  return route.path?.startsWith('/admin') ?? false
+})
+const isPersonalScope = computed(() => !isAdminView.value)
+const personalOwnerUserId = computed(() =>
+  isPersonalScope.value && authStore.user?.id ? String(authStore.user.id) : undefined
+)
 
 const proxies = ref<AccountProxy[]>([])
 const groups = ref<AdminGroup[]>([])
@@ -608,6 +623,7 @@ type AccountBulkEditTarget =
         type?: string
         status?: string
         group?: string
+        owner_user_id?: string
         search?: string
         privacy_mode?: string
         sort_by?: string
@@ -677,11 +693,16 @@ let proxiesAppliedSeq = 0
 const loadProxies = async (): Promise<void> => {
   const seq = ++proxiesLoadSeq
   try {
+    const ownerUserId = personalOwnerUserId.value
     const list: AccountProxy[] =
       typeof adminAPI.proxies?.getAllWithCount === 'function'
-        ? await adminAPI.proxies.getAllWithCount()
+        ? ownerUserId
+          ? await adminAPI.proxies.getAllWithCount(ownerUserId)
+          : await adminAPI.proxies.getAllWithCount()
         : typeof adminAPI.proxies?.getAll === 'function'
-          ? await adminAPI.proxies.getAll()
+          ? ownerUserId
+            ? await adminAPI.proxies.getAll(ownerUserId)
+            : await adminAPI.proxies.getAll()
           : []
     if (seq > proxiesAppliedSeq) {
       proxiesAppliedSeq = seq
@@ -1157,11 +1178,15 @@ const setAutoRefreshInterval = (seconds: (typeof autoRefreshIntervals)[number]) 
 }
 
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)
-const shouldIncludeSchedulerScore = () => isColumnVisible('scheduler_score')
+const shouldIncludeSchedulerScore = () => isAdminView.value && isColumnVisible('scheduler_score')
 const syncAccountListDerivedParams = () => {
   // Keep every load path, including auto-refresh and sorting, aligned with the current column visibility.
   const requestParams = params as any
   requestParams.include_scheduler_score = shouldIncludeSchedulerScore() ? '1' : '0'
+  if (isPersonalScope.value) {
+    requestParams.owner_user_id = personalOwnerUserId.value ?? ''
+    requestParams.group = ''
+  }
 }
 
 const {
@@ -1181,7 +1206,7 @@ const {
     type: '',
     privacy_mode: '',
     group: '',
-    owner_user_id: '',
+    owner_user_id: personalOwnerUserId.value ?? '',
     search: '',
     lite: '1',
     include_scheduler_score: shouldIncludeSchedulerScore() ? '1' : '0',
@@ -1345,7 +1370,7 @@ const applyUpstreamBillingRateSnapshots = async (
 }
 
 const refreshUpstreamBillingRates = async (force = false) => {
-  if (!authStore.isAdmin) return
+  if (!isAdminView.value) return
   if (upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
   if (!force && (
     probingUpstreamBilling.size > 0 ||
@@ -1570,6 +1595,7 @@ const refreshAccountsIncrementally = async () => {
         status?: string
         privacy_mode?: string
         group?: string
+        owner_user_id?: string
         search?: string
         sort_by?: string
         sort_order?: AccountSortOrder
@@ -1600,7 +1626,7 @@ const refreshAccountsIncrementally = async () => {
 const handleManualRefresh = async () => {
   await Promise.all([
     load({ forceTodayStats: true }),
-    authStore.isAdmin ? loadUpstreamBillingProbeGlobalState() : Promise.resolve()
+    isAdminView.value ? loadUpstreamBillingProbeGlobalState() : Promise.resolve()
   ])
   // Force usage cells to refetch /usage on explicit user refresh.
   usageManualRefreshToken.value += 1
@@ -1937,7 +1963,7 @@ const allColumns = computed(() => {
     { key: 'notes', label: t('admin.accounts.columns.notes'), sortable: false },
     { key: 'actions', label: t('admin.accounts.columns.actions'), sortable: false }
   )
-  if (authStore.isAdmin) return c
+  if (isAdminView.value) return c
   return c.filter(col => !ADMIN_ONLY_COLUMN_KEYS.has(col.key))
 })
 
@@ -2175,6 +2201,7 @@ const handleBulkToggleSchedulable = async (schedulable: boolean) => {
 const buildBulkEditFilterSnapshot = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const sortOrder: AccountSortOrder = rawParams.sort_order === 'desc' ? 'desc' : 'asc'
+  const ownerUserId = typeof rawParams.owner_user_id === 'string' ? rawParams.owner_user_id : ''
   return {
     platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
     type: typeof rawParams.type === 'string' ? rawParams.type : '',
@@ -2182,6 +2209,7 @@ const buildBulkEditFilterSnapshot = () => {
     group: typeof rawParams.group === 'string' ? rawParams.group : '',
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
+    ...(ownerUserId ? { owner_user_id: ownerUserId } : {}),
     sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
     sort_order: sortOrder
   }
@@ -2596,7 +2624,7 @@ const handleSetPrivacy = async (a: Account) => {
     }
   } catch (error: any) {
     console.error('Failed to set privacy:', error)
-    appStore.showError(error?.response?.data?.message || t('admin.accounts.privacyFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.privacyFailed')))
   }
 }
 const onRevertFallback = async (a: Account) => {
@@ -2606,7 +2634,7 @@ const onRevertFallback = async (a: Account) => {
     reload()
   } catch (error: any) {
     console.error('Failed to revert proxy fallback:', error)
-    appStore.showError(error?.response?.data?.message || t('admin.accounts.revertProxyFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.revertProxyFailed')))
   }
 }
 const handleCreateSparkShadow = (a: Account) => {
@@ -2624,11 +2652,22 @@ const confirmCreateSparkShadow = async () => {
     reload()
   } catch (error: any) {
     console.error('Failed to create spark shadow:', error)
-    appStore.showError(error?.response?.data?.message || t('admin.accounts.createSparkShadowFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.createSparkShadowFailed')))
   }
 }
 const handleDelete = (a: Account) => { deletingAcc.value = a; showDeleteDialog.value = true }
-const confirmDelete = async () => { if(!deletingAcc.value) return; try { await adminAPI.accounts.delete(deletingAcc.value.id); showDeleteDialog.value = false; deletingAcc.value = null; reload() } catch (error) { console.error('Failed to delete account:', error) } }
+const confirmDelete = async () => {
+  if (!deletingAcc.value) return
+  try {
+    await adminAPI.accounts.delete(deletingAcc.value.id)
+    showDeleteDialog.value = false
+    deletingAcc.value = null
+    reload()
+  } catch (error) {
+    console.error('Failed to delete account:', error)
+    appStore.showError(extractApiErrorMessage(error, t('common.error')))
+  }
+}
 const handleToggleSchedulable = async (a: Account) => {
   const nextSchedulable = !a.schedulable
   togglingSchedulable.value = a.id
@@ -2698,26 +2737,16 @@ const handleClickOutside = (event: MouseEvent) => {
   }
 }
 
-onMounted(async () => {
-  if (typeof window !== 'undefined') {
-    desktopViewportMediaQuery = window.matchMedia(desktopViewportQuery)
-    isDesktopViewport.value = desktopViewportMediaQuery.matches
-    desktopViewportListener = (event: MediaQueryListEvent) => {
-      isDesktopViewport.value = event.matches
-    }
-    if (typeof desktopViewportMediaQuery.addEventListener === 'function') {
-      desktopViewportMediaQuery.addEventListener('change', desktopViewportListener)
-    } else {
-      desktopViewportMediaQuery.addListener(desktopViewportListener)
-    }
+const loadAdminMetadata = async (): Promise<void> => {
+  if (!isAdminView.value) {
+    groups.value = []
+    ownerOptions.value = []
+    return
   }
-
-  load()
-  if (authStore.isAdmin) loadUpstreamBillingProbeGlobalState()
-  const [, groupsResult, usersResult] = await Promise.allSettled([
-    loadProxies(),
-    authStore.isAdmin ? adminAPI.groups.getAll() : Promise.resolve([]),
-    authStore.isAdmin && typeof adminAPI.users?.list === 'function'
+  loadUpstreamBillingProbeGlobalState()
+  const [groupsResult, usersResult] = await Promise.allSettled([
+    adminAPI.groups.getAll(),
+    typeof adminAPI.users?.list === 'function'
       ? adminAPI.users.list(1, 200)
       : Promise.resolve({ items: [] })
   ])
@@ -2733,6 +2762,40 @@ onMounted(async () => {
       label: user.email || user.username || `#${user.id}`,
     }))
   }
+}
+
+watch([isAdminView, personalOwnerUserId], ([nextIsAdmin], [prevIsAdmin]) => {
+  const requestParams = params as any
+  if (nextIsAdmin !== prevIsAdmin) {
+    clearSelection()
+    requestParams.group = ''
+    requestParams.owner_user_id = nextIsAdmin ? '' : (personalOwnerUserId.value ?? '')
+    pagination.page = 1
+  } else if (!nextIsAdmin) {
+    requestParams.owner_user_id = personalOwnerUserId.value ?? ''
+    pagination.page = 1
+  }
+  void loadAdminMetadata()
+  void loadProxies()
+  void reload()
+})
+
+onMounted(async () => {
+  if (typeof window !== 'undefined') {
+    desktopViewportMediaQuery = window.matchMedia(desktopViewportQuery)
+    isDesktopViewport.value = desktopViewportMediaQuery.matches
+    desktopViewportListener = (event: MediaQueryListEvent) => {
+      isDesktopViewport.value = event.matches
+    }
+    if (typeof desktopViewportMediaQuery.addEventListener === 'function') {
+      desktopViewportMediaQuery.addEventListener('change', desktopViewportListener)
+    } else {
+      desktopViewportMediaQuery.addListener(desktopViewportListener)
+    }
+  }
+
+  load()
+  await Promise.allSettled([loadProxies(), loadAdminMetadata()])
   window.addEventListener('scroll', handleScroll, true)
   window.addEventListener('resize', handleViewportResize)
   document.addEventListener('click', handleClickOutside)

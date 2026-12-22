@@ -124,6 +124,9 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 	refreshWAL := service.NewBerthOAuthRefreshWAL(walStore, cageService)
 	deps.oAuthRefreshAPI.SetRefreshWAL(refreshWAL)
 	if deps.handlers.Admin != nil {
+		if deps.handlers.Admin.Group != nil {
+			deps.handlers.Admin.Group.SetStewards(deps.stewardStore)
+		}
 		if deps.handlers.Admin.Account != nil {
 			deps.handlers.Admin.Account.SetOAuthRefreshAPI(deps.oAuthRefreshAPI)
 		}

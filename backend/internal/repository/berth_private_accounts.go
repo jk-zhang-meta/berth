@@ -71,6 +71,46 @@ func querySingleInt64(ctx context.Context, exec sqlExecutor, query string, args 
 	return v, rows.Err()
 }
 
+// ValidateAccountGroupWrite enforces Berth's private-group boundary before
+// writes (including pre-create with accountID == 0, where any group_id present
+// in berth_account_groups is rejected with 403 PRIVATE_GROUP_FORBIDDEN).
+func (r *accountRepository) ValidateAccountGroupWrite(
+	ctx context.Context,
+	accountID int64,
+	groupIDs []int64,
+) error {
+	if r == nil || r.sql == nil || len(groupIDs) == 0 {
+		return nil
+	}
+	var foreign bool
+	var err error
+	if accountID > 0 {
+		foreign, err = querySingleBool(ctx, r.sql, `
+			SELECT EXISTS(
+				SELECT 1 FROM berth_account_groups
+				WHERE group_id = ANY($1) AND account_id <> $2
+			)`, pq.Array(groupIDs), accountID)
+	} else {
+		foreign, err = querySingleBool(ctx, r.sql, `
+			SELECT EXISTS(
+				SELECT 1 FROM berth_account_groups
+				WHERE group_id = ANY($1)
+			)`, pq.Array(groupIDs))
+	}
+	if err != nil {
+		// Ignore undefined_table in minimal upstream unit tests without Berth migrations.
+		var pqErr *pq.Error
+		if !errors.As(err, &pqErr) || string(pqErr.Code) != "42P01" {
+			return err
+		}
+		return nil
+	}
+	if foreign {
+		return errForeignPrivateAccountGroup
+	}
+	return nil
+}
+
 // validateAccountGroupWrite enforces Berth's private-group boundary (A-1):
 // 1. Rejects binding accountID into a berth_account_groups group belonging to another account.
 // 2. When preserveOwn is true (used by BindGroups full replacement), preserves accountID's
@@ -84,23 +124,8 @@ func (r *accountRepository) validateAndNormalizeAccountGroups(
 	if r == nil || r.sql == nil || accountID <= 0 {
 		return groupIDs, nil
 	}
-	if len(groupIDs) > 0 {
-		foreign, err := querySingleBool(ctx, r.sql, `
-			SELECT EXISTS(
-				SELECT 1 FROM berth_account_groups
-				WHERE group_id = ANY($1) AND account_id <> $2
-			)`, pq.Array(groupIDs), accountID)
-		if err != nil {
-			// Ignore undefined_table in minimal upstream unit tests without Berth migrations.
-			var pqErr *pq.Error
-			if !errors.As(err, &pqErr) || string(pqErr.Code) != "42P01" {
-				return nil, err
-			}
-			return groupIDs, nil
-		}
-		if foreign {
-			return nil, errForeignPrivateAccountGroup
-		}
+	if err := r.ValidateAccountGroupWrite(ctx, accountID, groupIDs); err != nil {
+		return nil, err
 	}
 	if !preserveOwn {
 		return groupIDs, nil

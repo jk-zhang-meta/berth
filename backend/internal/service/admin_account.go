@@ -739,6 +739,12 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		if err == nil {
 			for _, g := range groups {
 				if g.Name == defaultGroupName {
+					if privErr := s.validatePrivateAccountGroupWrite(ctx, 0, []int64{g.ID}); privErr != nil {
+						if infraerrors.Reason(privErr) == ErrForeignPrivateAccountGroup.Reason {
+							continue
+						}
+						return nil, privErr
+					}
 					groupIDs = []int64{g.ID}
 					break
 				}
@@ -775,6 +781,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		return nil, err
 	}
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
+		return nil, err
+	}
+	if err := s.validatePrivateAccountGroupWrite(ctx, 0, groupIDs); err != nil {
 		return nil, err
 	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
@@ -1207,6 +1216,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err := s.ValidateAccountGroupBindings(ctx, *input.GroupIDs); err != nil {
 			return nil, err
 		}
+		if err := s.validatePrivateAccountGroupWrite(ctx, account.ID, *input.GroupIDs); err != nil {
+			return nil, err
+		}
 
 		// 检查混合渠道风险（除非用户已确认）
 		if !input.SkipMixedChannelCheck {
@@ -1418,6 +1430,13 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			return nil, err
 		}
 		if err := s.ValidateAccountGroupBindings(ctx, *input.GroupIDs); err != nil {
+			return nil, err
+		}
+		checkAccountID := int64(0)
+		if len(input.AccountIDs) == 1 {
+			checkAccountID = input.AccountIDs[0]
+		}
+		if err := s.validatePrivateAccountGroupWrite(ctx, checkAccountID, *input.GroupIDs); err != nil {
 			return nil, err
 		}
 	}

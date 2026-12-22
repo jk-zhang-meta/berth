@@ -1,6 +1,6 @@
 <template>
   <AppLayout>
-    <BerthEdgeIpPanel :is-admin="authStore.isAdmin" @grant-changed="loadProxies" />
+    <BerthEdgeIpPanel :is-admin="isAdminView" @grant-changed="loadProxies" />
     <TablePageLayout>
       <template #filters>
         <div class="flex flex-wrap items-center gap-3">
@@ -33,6 +33,14 @@
               v-model="filters.status"
               :options="statusOptions"
               :placeholder="t('admin.proxies.allStatus')"
+              @change="handleFilterChange"
+            />
+          </div>
+          <div v-if="isAdminView && ownerOptions.length > 0" class="w-full sm:w-48">
+            <Select
+              v-model="filters.owner_user_id"
+              :options="ownerFilterOptions"
+              placeholder="全部用户"
               @change="handleFilterChange"
             />
           </div>
@@ -74,10 +82,10 @@
               <Icon name="trash" size="md" class="mr-2" />
               {{ t('admin.proxies.batchDeleteAction') }}
             </button>
-            <button v-if="authStore.isAdmin" @click="showImportData = true" class="btn btn-secondary">
+            <button v-if="isAdminView" @click="showImportData = true" class="btn btn-secondary">
               {{ t('admin.proxies.dataImport') }}
             </button>
-            <button v-if="authStore.isAdmin" @click="showExportDataDialog = true" class="btn btn-secondary">
+            <button v-if="isAdminView" @click="showExportDataDialog = true" class="btn btn-secondary">
               {{ selectedCount > 0 ? t('admin.proxies.dataExportSelected') : t('admin.proxies.dataExport') }}
             </button>
             <button @click="showCreateModal = true" class="btn btn-primary">
@@ -119,8 +127,17 @@
             />
           </template>
 
-          <template #cell-name="{ value }">
-            <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+          <template #cell-name="{ row, value }">
+            <div class="flex flex-col">
+              <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+              <span
+                v-if="isAdminView && row.owner_label"
+                class="text-xs text-gray-500 dark:text-gray-400"
+                :title="row.owner_label"
+              >
+                {{ row.owner_label }}
+              </span>
+            </div>
           </template>
 
           <template #cell-protocol="{ value }">
@@ -1075,7 +1092,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -1102,11 +1120,28 @@ import { useTableSelection } from '@/composables/useTableSelection'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatDateTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
+import { extractApiErrorMessage } from '@/utils/apiError'
 
 const { t } = useI18n()
+const route = useRoute()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const { copyToClipboard } = useClipboard()
+
+const isAdminView = computed(() => {
+  if (!authStore.isAdmin) return false
+  if (!route) return true
+  if (typeof route.meta?.requiresAdmin === 'boolean') {
+    return route.meta.requiresAdmin
+  }
+  return route.path?.startsWith('/admin') ?? false
+})
+const isPersonalScope = computed(() => !isAdminView.value)
+const personalOwnerUserId = computed(() =>
+  isPersonalScope.value && authStore.user?.id ? String(authStore.user.id) : undefined
+)
+const ownerOptions = ref<{ value: string; label: string }[]>([])
+const ownerFilterOptions = computed(() => [{ value: '', label: '全部用户' }, ...ownerOptions.value])
 
 const columns = computed<Column[]>(() => [
   { key: 'select', label: '', sortable: false },
@@ -1161,7 +1196,8 @@ const loading = ref(false)
 const searchQuery = ref('')
 const filters = reactive({
   protocol: '',
-  status: ''
+  status: '',
+  owner_user_id: ''
 })
 const pagination = reactive({
   page: 1,
@@ -1278,7 +1314,7 @@ const fallbackModeOptions = computed(() => {
     { label: t('admin.proxies.fallbackNone'), value: 'none' },
     { label: t('admin.proxies.fallbackProxy'), value: 'proxy' }
   ]
-  if (authStore.isAdmin) {
+  if (isAdminView.value) {
     opts.push({ label: t('admin.proxies.fallbackDirect'), value: 'direct' })
   }
   return opts
@@ -1286,7 +1322,27 @@ const fallbackModeOptions = computed(() => {
 
 const allProxiesForBackup = ref<Proxy[]>([])
 const loadBackupProxyOptions = async () => {
-  allProxiesForBackup.value = await adminAPI.proxies.getAllWithCount()
+  const ownerUserId = personalOwnerUserId.value
+  allProxiesForBackup.value = ownerUserId
+    ? await adminAPI.proxies.getAllWithCount(ownerUserId)
+    : await adminAPI.proxies.getAllWithCount()
+}
+
+const loadOwnerOptions = async () => {
+  if (!isAdminView.value || typeof adminAPI.users?.list !== 'function') {
+    ownerOptions.value = []
+    return
+  }
+  try {
+    const res = await adminAPI.users.list(1, 200)
+    const users = res?.items || []
+    ownerOptions.value = users.map((user: { id: number; email?: string; username?: string }) => ({
+      value: String(user.id),
+      label: user.email || user.username || `#${user.id}`,
+    }))
+  } catch (error) {
+    console.error('Error loading proxy owner filter options:', error)
+  }
 }
 const backupProxyOptions = (excludeId?: number) =>
   allProxiesForBackup.value
@@ -1315,13 +1371,19 @@ const toggleSelectAllVisible = (event: Event) => {
   toggleVisible(target.checked)
 }
 
-const buildProxyQueryFilters = () => ({
-  protocol: filters.protocol || undefined,
-  status: (filters.status || undefined) as 'active' | 'inactive' | 'expired' | undefined,
-  search: searchQuery.value.trim() || undefined,
-  sort_by: sortState.sort_by,
-  sort_order: sortState.sort_order
-})
+const buildProxyQueryFilters = () => {
+  const ownerUserId = isPersonalScope.value
+    ? personalOwnerUserId.value
+    : filters.owner_user_id || undefined
+  return {
+    protocol: filters.protocol || undefined,
+    status: (filters.status || undefined) as 'active' | 'inactive' | 'expired' | undefined,
+    ...(ownerUserId ? { owner_user_id: ownerUserId } : {}),
+    search: searchQuery.value.trim() || undefined,
+    sort_by: sortState.sort_by,
+    sort_order: sortState.sort_order
+  }
+}
 
 const loadProxiesInternal = async (silent = false) => {
   if (abortController) {
@@ -1522,7 +1584,7 @@ const handleBatchCreate = async () => {
     closeCreateModal()
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToImport'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.failedToImport')))
     console.error('Error batch creating proxies:', error)
   } finally {
     submitting.value = false
@@ -1563,7 +1625,7 @@ const handleCreateProxy = async () => {
     closeCreateModal()
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToCreate'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.failedToCreate')))
     console.error('Error creating proxy:', error)
   } finally {
     submitting.value = false
@@ -1661,7 +1723,7 @@ const handleUpdateProxy = async () => {
     closeEditModal()
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToUpdate'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.failedToUpdate')))
     console.error('Error updating proxy:', error)
   } finally {
     submitting.value = false
@@ -1818,7 +1880,7 @@ const runProxyTest = async (proxyId: number, notify: boolean) => {
     }
     return result
   } catch (error: any) {
-    const message = error.response?.data?.detail || t('admin.proxies.failedToTest')
+    const message = extractApiErrorMessage(error, t('admin.proxies.failedToTest'))
     applyLatencyResult(proxyId, { success: false, message })
     if (notify) {
       appStore.showError(message)
@@ -1849,7 +1911,7 @@ const handleQualityCheck = async (proxy: Proxy) => {
       t('admin.proxies.qualityCheckDone', { score: result.score, grade: result.grade })
     )
   } catch (error: any) {
-    const message = error.response?.data?.detail || t('admin.proxies.qualityCheckFailed')
+    const message = extractApiErrorMessage(error, t('admin.proxies.qualityCheckFailed'))
     appStore.showError(message)
     console.error('Error checking proxy quality:', error)
   } finally {
@@ -2027,13 +2089,7 @@ const fetchAllProxiesForBatch = async (): Promise<Proxy[]> => {
     const response = await adminAPI.proxies.list(
       page,
       pageSize,
-      {
-        protocol: filters.protocol || undefined,
-        status: filters.status as any,
-        search: searchQuery.value.trim() || undefined,
-        sort_by: sortState.sort_by,
-        sort_order: sortState.sort_order
-      }
+      buildProxyQueryFilters()
     )
     result.push(...response.items)
     totalPages = response.pages || 1
@@ -2082,7 +2138,7 @@ const handleBatchTest = async () => {
     appStore.showSuccess(t('admin.proxies.batchTestDone', { count: ids.length }))
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.batchTestFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.batchTestFailed')))
     console.error('Error batch testing proxies:', error)
   } finally {
     batchTesting.value = false
@@ -2119,7 +2175,7 @@ const handleBatchQualityCheck = async () => {
     )
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.batchQualityFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.batchQualityFailed')))
     console.error('Error batch checking quality:', error)
   } finally {
     batchQualityChecking.value = false
@@ -2188,7 +2244,7 @@ const confirmDelete = async () => {
     deletingProxy.value = null
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToDelete'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.failedToDelete')))
     console.error('Error deleting proxy:', error)
   }
 }
@@ -2215,7 +2271,7 @@ const confirmBatchDelete = async () => {
     showBatchDeleteDialog.value = false
     loadProxies()
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.batchDeleteFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.batchDeleteFailed')))
     console.error('Error batch deleting proxies:', error)
   }
 }
@@ -2229,7 +2285,7 @@ const openAccountsModal = async (proxy: Proxy) => {
   try {
     proxyAccounts.value = await adminAPI.proxies.getProxyAccounts(proxy.id)
   } catch (error: any) {
-    appStore.showError(error.response?.data?.detail || t('admin.proxies.accountsFailed'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.proxies.accountsFailed')))
     console.error('Error loading proxy accounts:', error)
   } finally {
     accountsLoading.value = false
@@ -2290,9 +2346,29 @@ function closeCopyMenu() {
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
+watch([isAdminView, personalOwnerUserId], ([nextIsAdmin], [prevIsAdmin]) => {
+  if (nextIsAdmin !== prevIsAdmin) {
+    filters.owner_user_id = ''
+    clearSelectedProxies()
+  }
+  pagination.page = 1
+  if (nextIsAdmin) {
+    if (ownerOptions.value.length === 0) {
+      void loadOwnerOptions()
+    }
+  } else {
+    ownerOptions.value = []
+  }
+  void loadProxies()
+  void loadBackupProxyOptions()
+})
+
 onMounted(() => {
   loadProxies()
   loadBackupProxyOptions()
+  if (isAdminView.value) {
+    void loadOwnerOptions()
+  }
   document.addEventListener('click', closeCopyMenu)
   refreshTimer = setInterval(() => {
     if (!document.hidden && !loading.value) {

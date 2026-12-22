@@ -490,7 +490,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { useAppStore } from '@/stores/app'
 import {
@@ -791,6 +791,10 @@ const handleRevoke = async (g: BerthLandingGrant) => {
     submitting.value = false
   }
 }
+
+watch(() => props.isAdmin, () => {
+  void loadAll()
+})
 
 onMounted(loadAll)
 </script>

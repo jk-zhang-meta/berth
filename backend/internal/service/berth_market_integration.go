@@ -10,12 +10,14 @@ import (
 	"time"
 
 	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
+	"github.com/lib/pq"
 )
 
 var (
-	ErrReservedEdgeInternalHost = infraerrors.New(http.StatusBadRequest, "PROXY_HOST_RESERVED", "Proxy host in reserved *.edge.internal namespace can only be created via Landing Node grants")
-	ErrProxyManagedInUse        = infraerrors.New(http.StatusConflict, "PROXY_MANAGED_IN_USE", "Proxy is backed by an active landing grant or marketplace rental and cannot be deleted directly")
-	ErrAccountRentalActive      = infraerrors.New(http.StatusConflict, "ACCOUNT_RENTAL_ACTIVE", "Account has active marketplace rental orders; terminate them in Marketplace first")
+	ErrReservedEdgeInternalHost   = infraerrors.New(http.StatusBadRequest, "PROXY_HOST_RESERVED", "Proxy host in reserved *.edge.internal namespace can only be created via Landing Node grants")
+	ErrProxyManagedInUse          = infraerrors.New(http.StatusConflict, "PROXY_MANAGED_IN_USE", "Proxy is backed by an active landing grant or marketplace rental and cannot be deleted directly")
+	ErrAccountRentalActive        = infraerrors.New(http.StatusConflict, "ACCOUNT_RENTAL_ACTIVE", "Account has active marketplace rental orders; terminate them in Marketplace first")
+	ErrForeignPrivateAccountGroup = infraerrors.New(http.StatusForbidden, "PRIVATE_GROUP_FORBIDDEN", "Cannot bind an account into another account's managed private Berth group")
 )
 
 func (s *APIKeyService) SetMarketplace(market *MarketplaceService) { s.marketplace = market }
@@ -214,7 +216,7 @@ func (s *MarketplaceService) CheckManagedProxyDeleteAllowed(ctx context.Context,
 		return err
 	}
 	if hasGrant {
-		return fmt.Errorf("%w: revoke the landing node grant first", ErrProxyManagedInUse)
+		return infraerrors.New(http.StatusConflict, ErrProxyManagedInUse.Reason, "proxy is managed and in use: revoke the landing node grant first")
 	}
 	var hasOrder bool
 	if err := s.db.QueryRowContext(ctx, `
@@ -226,7 +228,42 @@ func (s *MarketplaceService) CheckManagedProxyDeleteAllowed(ctx context.Context,
 		return err
 	}
 	if hasOrder {
-		return fmt.Errorf("%w: terminate active rental orders first", ErrProxyManagedInUse)
+		return infraerrors.New(http.StatusConflict, ErrProxyManagedInUse.Reason, "proxy is managed and in use: terminate active rental orders first")
+	}
+	return nil
+}
+
+// CheckForeignPrivateAccountGroups rejects binding accountID (0 for a brand-new
+// account before insertion) into any managed private Berth group in
+// berth_account_groups belonging to another account.
+func (s *MarketplaceService) CheckForeignPrivateAccountGroups(ctx context.Context, accountID int64, groupIDs []int64) error {
+	if s == nil || s.db == nil || len(groupIDs) == 0 {
+		return nil
+	}
+	var foreign bool
+	var err error
+	if accountID > 0 {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM berth_account_groups
+				WHERE group_id = ANY($1) AND account_id <> $2
+			)`, pq.Array(groupIDs), accountID).Scan(&foreign)
+	} else {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM berth_account_groups
+				WHERE group_id = ANY($1)
+			)`, pq.Array(groupIDs)).Scan(&foreign)
+	}
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && string(pqErr.Code) == "42P01" {
+			return nil
+		}
+		return err
+	}
+	if foreign {
+		return ErrForeignPrivateAccountGroup
 	}
 	return nil
 }

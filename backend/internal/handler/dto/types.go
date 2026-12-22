@@ -208,6 +208,9 @@ type AdminGroup struct {
 
 	// 分组排序
 	SortOrder int `json:"sort_order"`
+
+	// Managed private Berth account group owner (1:1 binding in berth_account_groups).
+	PrivateOwnerAccountID *int64 `json:"private_owner_account_id,omitempty"`
 }
 
 type Account struct {

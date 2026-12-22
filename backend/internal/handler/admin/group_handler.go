@@ -26,6 +26,48 @@ type GroupHandler struct {
 	dashboardService     *service.DashboardService
 	groupCapacityService *service.GroupCapacityService
 	cfg                  *config.Config
+	stewards             *service.StewardStore
+}
+
+func (h *GroupHandler) SetStewards(store *service.StewardStore) {
+	if h == nil {
+		return
+	}
+	h.stewards = store
+}
+
+func (h *GroupHandler) annotatePrivateGroupOwners(ctx context.Context, groups []dto.AdminGroup) {
+	if h == nil || h.stewards == nil || len(groups) == 0 {
+		return
+	}
+	ids := make([]int64, 0, len(groups))
+	for i := range groups {
+		ids = append(ids, groups[i].ID)
+	}
+	owners := h.stewards.PrivateGroupOwners(ctx, ids)
+	if len(owners) == 0 {
+		return
+	}
+	for i := range groups {
+		if accountID, ok := owners[groups[i].ID]; ok {
+			v := accountID
+			groups[i].PrivateOwnerAccountID = &v
+		}
+	}
+}
+
+func (h *GroupHandler) adminGroupResponse(ctx context.Context, group *service.Group) *dto.AdminGroup {
+	out := dto.GroupFromServiceAdmin(group)
+	if out == nil || h == nil || h.stewards == nil {
+		return out
+	}
+	if owners := h.stewards.PrivateGroupOwners(ctx, []int64{out.ID}); len(owners) > 0 {
+		if accountID, ok := owners[out.ID]; ok {
+			v := accountID
+			out.PrivateOwnerAccountID = &v
+		}
+	}
+	return out
 }
 
 // GetLiveCapability 返回当前服务端是否具备生成 Live attestation 的运行环境。
@@ -399,6 +441,7 @@ func (h *GroupHandler) List(c *gin.Context) {
 	for i := range groups {
 		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
 	}
+	h.annotatePrivateGroupOwners(c.Request.Context(), outGroups)
 	response.Paginated(c, outGroups, total, page, pageSize)
 }
 
@@ -586,6 +629,7 @@ func (h *GroupHandler) GetAll(c *gin.Context) {
 	for i := range groups {
 		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
 	}
+	h.annotatePrivateGroupOwners(c.Request.Context(), outGroups)
 	response.Success(c, outGroups)
 }
 
@@ -611,7 +655,7 @@ func (h *GroupHandler) GetByID(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	response.Success(c, h.adminGroupResponse(c.Request.Context(), group))
 }
 
 // GetGroupModelAllowlistCandidates handles getting candidate model IDs for the group model allowlist.
@@ -744,7 +788,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	response.Success(c, h.adminGroupResponse(c.Request.Context(), group))
 }
 
 // Duplicate handles creating an inactive group copy with the source account bindings.
@@ -893,7 +937,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	response.Success(c, h.adminGroupResponse(c.Request.Context(), group))
 }
 
 // Delete handles deleting a group

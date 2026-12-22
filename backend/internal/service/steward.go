@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/timezone"
+	"github.com/lib/pq"
 )
 
 type StewardStore struct {
@@ -121,9 +123,77 @@ func (s *StewardStore) LabelsForAccounts(ctx context.Context, ids []int64) map[i
 }
 
 func (s *StewardStore) LabelsForProxies(ctx context.Context, ids []int64) map[int64]OwnerLabel {
-	return s.labels(ctx, `SELECT s.proxy_id, u.id, COALESCE(NULLIF(u.email, ''), NULLIF(u.username, ''), '#' || u.id::text)
+	out := s.labels(ctx, `SELECT s.proxy_id, u.id, COALESCE(NULLIF(u.email, ''), NULLIF(u.username, ''), '#' || u.id::text)
 		FROM proxy_stewards s JOIN users u ON u.id = s.user_id
 		WHERE s.proxy_id IN (%s)`, ids)
+	remaining := unresolvedProxyIDs(ids, out)
+	if len(remaining) > 0 {
+		for proxyID, lab := range s.labels(ctx, `SELECT DISTINCT ON (g.proxy_id) g.proxy_id, u.id, COALESCE(NULLIF(u.email, ''), NULLIF(u.username, ''), '#' || u.id::text)
+			FROM berth_landing_node_grants g JOIN users u ON u.id = g.grantee_user_id
+			WHERE g.proxy_id IN (%s)
+			ORDER BY g.proxy_id, (g.status = 'active') DESC, g.id DESC`, remaining) {
+			out[proxyID] = lab
+		}
+	}
+	remaining = unresolvedProxyIDs(ids, out)
+	if len(remaining) > 0 {
+		for proxyID, lab := range s.labels(ctx, `SELECT DISTINCT ON (o.rental_proxy_id) o.rental_proxy_id, u.id, COALESCE(NULLIF(u.email, ''), NULLIF(u.username, ''), '#' || u.id::text)
+			FROM berth_marketplace_orders o JOIN users u ON u.id = o.buyer_id
+			WHERE o.rental_proxy_id IN (%s) AND o.resource_type = 'proxy'
+			ORDER BY o.rental_proxy_id, (o.status = 'active') DESC, o.id DESC`, remaining) {
+			out[proxyID] = lab
+		}
+	}
+	return out
+}
+
+func unresolvedProxyIDs(ids []int64, resolved map[int64]OwnerLabel) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	var out []int64
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := resolved[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// PrivateGroupOwners returns group_id -> account_id for any managed 1:1 private
+// Berth groups in berth_account_groups. Ignores undefined_table (42P01) in
+// minimal unit tests without Berth migrations.
+func (s *StewardStore) PrivateGroupOwners(ctx context.Context, groupIDs []int64) map[int64]int64 {
+	out := map[int64]int64{}
+	if s == nil || s.db == nil || len(groupIDs) == 0 {
+		return out
+	}
+	placeholders, args := idPlaceholders(groupIDs)
+	if len(args) == 0 {
+		return out
+	}
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT group_id, account_id
+		FROM berth_account_groups
+		WHERE group_id IN (%s)`, placeholders), args...)
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && string(pqErr.Code) == "42P01" {
+			return out
+		}
+		return out
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var groupID, accountID int64
+		if err := rows.Scan(&groupID, &accountID); err == nil && groupID > 0 && accountID > 0 {
+			out[groupID] = accountID
+		}
+	}
+	return out
 }
 
 type AccountTodayLatency struct {

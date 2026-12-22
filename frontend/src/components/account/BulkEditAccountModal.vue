@@ -1584,7 +1584,7 @@
         <div id="bulk-edit-groups" :class="!enableGroups && 'pointer-events-none opacity-50'">
           <GroupSelector
             v-model="groupIds"
-            :groups="groups"
+            :groups="selectableGroups"
             aria-labelledby="bulk-edit-groups-label"
           />
         </div>
@@ -1718,6 +1718,9 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const selectableGroups = computed(() =>
+  props.groups.filter((group) => group.private_owner_account_id == null)
+)
 
 // Platform awareness
 const targetMode = computed(() => props.target?.mode ?? 'selected')

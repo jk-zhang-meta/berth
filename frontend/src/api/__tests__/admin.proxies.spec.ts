@@ -26,3 +26,38 @@ describe.each([
     await expect(load()).resolves.toBe(data)
   })
 })
+
+describe('owner_user_id scoping parameters', () => {
+  beforeEach(() => { get.mockReset() })
+
+  it('forwards owner_user_id on list, getAll, and getAllWithCount when provided', async () => {
+    get.mockResolvedValueOnce({ data: { items: [], total: 0, pages: 1 } })
+    await list(1, 20, { owner_user_id: '1' })
+    expect(get).toHaveBeenLastCalledWith('/admin/proxies', {
+      params: { page: 1, page_size: 20, owner_user_id: '1' },
+      signal: undefined,
+    })
+
+    get.mockResolvedValueOnce({ data: [] })
+    await getAll('1')
+    expect(get).toHaveBeenLastCalledWith('/admin/proxies/all', {
+      params: { owner_user_id: '1' },
+    })
+
+    get.mockResolvedValueOnce({ data: [] })
+    await getAll()
+    expect(get).toHaveBeenLastCalledWith('/admin/proxies/all')
+
+    get.mockResolvedValueOnce({ data: [] })
+    await getAllWithCount('1')
+    expect(get).toHaveBeenLastCalledWith('/admin/proxies/all', {
+      params: { with_count: 'true', owner_user_id: '1' },
+    })
+
+    get.mockResolvedValueOnce({ data: [] })
+    await getAllWithCount()
+    expect(get).toHaveBeenLastCalledWith('/admin/proxies/all', {
+      params: { with_count: 'true' },
+    })
+  })
+})

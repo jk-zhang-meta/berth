@@ -30,3 +30,24 @@ func (s *adminServiceImpl) inheritableAccountGroupIDs(ctx context.Context, group
 	}
 	return retained, nil
 }
+
+type accountGroupWriteValidator interface {
+	ValidateAccountGroupWrite(ctx context.Context, accountID int64, groupIDs []int64) error
+}
+
+// validatePrivateAccountGroupWrite enforces Berth's private-group boundary
+// BEFORE persisting account creation or updates (accountID == 0 rejects any
+// group_id present in berth_account_groups so no orphan account rows are ever
+// committed before BindGroups fails with 403 PRIVATE_GROUP_FORBIDDEN).
+func (s *adminServiceImpl) validatePrivateAccountGroupWrite(ctx context.Context, accountID int64, groupIDs []int64) error {
+	if s == nil || len(groupIDs) == 0 {
+		return nil
+	}
+	if validator, ok := s.accountRepo.(accountGroupWriteValidator); ok && validator != nil {
+		return validator.ValidateAccountGroupWrite(ctx, accountID, groupIDs)
+	}
+	if s.marketplace != nil {
+		return s.marketplace.CheckForeignPrivateAccountGroups(ctx, accountID, groupIDs)
+	}
+	return nil
+}

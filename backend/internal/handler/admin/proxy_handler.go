@@ -92,6 +92,50 @@ type UpdateProxyRequest struct {
 	MaxConcurrency *int                   `json:"max_concurrency" binding:"omitempty,min=0"`
 }
 
+type scopedProxySet struct {
+	ids             []int64
+	rentalByProxyID map[int64]service.RentalProxyInfo
+	grantByProxyID  map[int64]service.LandingGrantProxyInfo
+}
+
+// collectScopedProxyIDs returns the deduplicated union of proxy IDs usable by
+// ownerID: directly owned proxies (proxy_stewards), active rented clones
+// (berth_marketplace_orders), and active landing-node grants
+// (berth_landing_node_grants), along with rental/grant metadata maps.
+func (h *ProxyHandler) collectScopedProxyIDs(ctx context.Context, ownerID int64) scopedProxySet {
+	ownedIDs := h.stewards.ListProxyIDs(ctx, ownerID)
+	rentalInfos := h.stewards.ListActiveRentalProxies(ctx, ownerID)
+	grantInfos := h.stewards.ListActiveLandingGrantProxies(ctx, ownerID)
+
+	res := scopedProxySet{
+		ids:             make([]int64, 0, len(ownedIDs)+len(rentalInfos)+len(grantInfos)),
+		rentalByProxyID: make(map[int64]service.RentalProxyInfo, len(rentalInfos)),
+		grantByProxyID:  make(map[int64]service.LandingGrantProxyInfo, len(grantInfos)),
+	}
+	seenID := make(map[int64]struct{}, len(ownedIDs)+len(rentalInfos)+len(grantInfos))
+	for _, id := range ownedIDs {
+		if _, exists := seenID[id]; !exists {
+			seenID[id] = struct{}{}
+			res.ids = append(res.ids, id)
+		}
+	}
+	for _, info := range rentalInfos {
+		res.rentalByProxyID[info.ProxyID] = info
+		if _, exists := seenID[info.ProxyID]; !exists {
+			seenID[info.ProxyID] = struct{}{}
+			res.ids = append(res.ids, info.ProxyID)
+		}
+	}
+	for _, info := range grantInfos {
+		res.grantByProxyID[info.ProxyID] = info
+		if _, exists := seenID[info.ProxyID]; !exists {
+			seenID[info.ProxyID] = struct{}{}
+			res.ids = append(res.ids, info.ProxyID)
+		}
+	}
+	return res
+}
+
 // List handles listing all proxies with pagination
 // GET /api/v1/admin/proxies
 func (h *ProxyHandler) List(c *gin.Context) {
@@ -120,12 +164,17 @@ func (h *ProxyHandler) List(c *gin.Context) {
 	var proxies []service.ProxyWithAccountCount
 	var total int64
 	var err error
+	var scoped scopedProxySet
 	if ownerFilter > 0 && h.stewards != nil {
-		ids := h.stewards.ListProxyIDs(c.Request.Context(), ownerFilter)
-		fetched, fetchErr := h.adminService.GetProxiesByIDs(c.Request.Context(), ids)
-		if fetchErr != nil {
-			response.ErrorFrom(c, fetchErr)
-			return
+		scoped = h.collectScopedProxyIDs(c.Request.Context(), ownerFilter)
+		var fetched []service.Proxy
+		if len(scoped.ids) > 0 {
+			var fetchErr error
+			fetched, fetchErr = h.adminService.GetProxiesByIDs(c.Request.Context(), scoped.ids)
+			if fetchErr != nil {
+				response.ErrorFrom(c, fetchErr)
+				return
+			}
 		}
 		searchLower := strings.ToLower(search)
 		filtered := make([]service.Proxy, 0, len(fetched))
@@ -217,7 +266,32 @@ func (h *ProxyHandler) List(c *gin.Context) {
 	for i := range proxies {
 		ids = append(ids, proxies[i].ID)
 		item := *dto.ProxyWithAccountCountFromServiceAdmin(&proxies[i])
-		if service.IsReservedEdgeInternalHost(proxies[i].Host) {
+		if rentalInfo, isRental := scoped.rentalByProxyID[proxies[i].ID]; isRental {
+			item.IsRental = true
+			orderID := rentalInfo.OrderID
+			item.RentalOrderID = &orderID
+			if rentalInfo.ExpiresAt != nil {
+				item.ExpiresAt = rentalInfo.ExpiresAt
+			}
+			if !adminCaller {
+				item.Host = ""
+				item.Port = 0
+				item.Username = ""
+				item.Password = ""
+			}
+		} else if grantInfo, isGrant := scoped.grantByProxyID[proxies[i].ID]; isGrant {
+			item.IsEdgeLanding = true
+			if grantInfo.ExpiresAt != nil {
+				item.ExpiresAt = grantInfo.ExpiresAt
+			}
+			if !adminCaller {
+				item.Host = ""
+				item.Port = 0
+				item.Username = ""
+				item.Password = ""
+				item.IPAddress = ""
+			}
+		} else if service.IsReservedEdgeInternalHost(proxies[i].Host) {
 			item.IsEdgeLanding = true
 		}
 		if !adminCaller {
@@ -251,39 +325,19 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 	}
 	withCount := c.Query("with_count") == "true"
 
-	if !isAdminCaller(c) {
-		ownerID, ok := requireValidNonAdminSubject(c, h.stewards)
+	adminCaller := isAdminCaller(c)
+	ownerFilter, _ := strconv.ParseInt(c.Query("owner_user_id"), 10, 64)
+	if !adminCaller {
+		uid, ok := requireValidNonAdminSubject(c, h.stewards)
 		if !ok {
 			return
 		}
-		ownedIDs := h.stewards.ListProxyIDs(c.Request.Context(), ownerID)
-		rentalInfos := h.stewards.ListActiveRentalProxies(c.Request.Context(), ownerID)
-		grantInfos := h.stewards.ListActiveLandingGrantProxies(c.Request.Context(), ownerID)
-		rentalByProxyID := make(map[int64]service.RentalProxyInfo, len(rentalInfos))
-		grantByProxyID := make(map[int64]service.LandingGrantProxyInfo, len(grantInfos))
-		allIDs := make([]int64, 0, len(ownedIDs)+len(rentalInfos)+len(grantInfos))
-		seenID := make(map[int64]struct{}, len(ownedIDs)+len(rentalInfos)+len(grantInfos))
-		for _, id := range ownedIDs {
-			if _, exists := seenID[id]; !exists {
-				seenID[id] = struct{}{}
-				allIDs = append(allIDs, id)
-			}
-		}
-		for _, info := range rentalInfos {
-			rentalByProxyID[info.ProxyID] = info
-			if _, exists := seenID[info.ProxyID]; !exists {
-				seenID[info.ProxyID] = struct{}{}
-				allIDs = append(allIDs, info.ProxyID)
-			}
-		}
-		for _, info := range grantInfos {
-			grantByProxyID[info.ProxyID] = info
-			if _, exists := seenID[info.ProxyID]; !exists {
-				seenID[info.ProxyID] = struct{}{}
-				allIDs = append(allIDs, info.ProxyID)
-			}
-		}
-		if len(allIDs) == 0 {
+		ownerFilter = uid
+	}
+
+	if ownerFilter > 0 && h.stewards != nil {
+		scoped := h.collectScopedProxyIDs(c.Request.Context(), ownerFilter)
+		if len(scoped.ids) == 0 {
 			if withCount {
 				response.Success(c, []dto.AdminProxyWithAccountCount{})
 			} else {
@@ -291,7 +345,7 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 			}
 			return
 		}
-		fetched, err := h.adminService.GetProxiesByIDs(c.Request.Context(), allIDs)
+		fetched, err := h.adminService.GetProxiesByIDs(c.Request.Context(), scoped.ids)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
@@ -302,8 +356,13 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 			for i := range fetched {
 				p := fetched[i]
 				fetchIDs = append(fetchIDs, p.ID)
+				var acctCount int64
+				if accounts, aErr := h.adminService.GetProxyAccounts(c.Request.Context(), p.ID); aErr == nil {
+					acctCount = int64(len(accounts))
+				}
 				pw := service.ProxyWithAccountCount{
 					Proxy:            p,
+					AccountCount:     acctCount,
 					IPAddress:        p.ExitIP,
 					Country:          p.ExitCountry,
 					CountryCode:      p.ExitCountryCode,
@@ -320,7 +379,7 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 				}
 				item := *dto.ProxyWithAccountCountFromServiceAdmin(&pw)
 				item.Password = ""
-				if rentalInfo, isRental := rentalByProxyID[p.ID]; isRental {
+				if rentalInfo, isRental := scoped.rentalByProxyID[p.ID]; isRental {
 					item.Host = ""
 					item.Port = 0
 					item.Username = ""
@@ -331,7 +390,7 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 					if rentalInfo.ExpiresAt != nil {
 						item.ExpiresAt = rentalInfo.ExpiresAt
 					}
-				} else if grantInfo, isGrant := grantByProxyID[p.ID]; isGrant {
+				} else if grantInfo, isGrant := scoped.grantByProxyID[p.ID]; isGrant {
 					item.Host = ""
 					item.Port = 0
 					item.Username = ""
@@ -361,7 +420,7 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 			fetchIDs = append(fetchIDs, p.ID)
 			item := *dto.ProxyFromServiceAdmin(&p)
 			item.Password = ""
-			if rentalInfo, isRental := rentalByProxyID[p.ID]; isRental {
+			if rentalInfo, isRental := scoped.rentalByProxyID[p.ID]; isRental {
 				item.Host = ""
 				item.Port = 0
 				item.Username = ""
@@ -372,7 +431,7 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 				if rentalInfo.ExpiresAt != nil {
 					item.ExpiresAt = rentalInfo.ExpiresAt
 				}
-			} else if grantInfo, isGrant := grantByProxyID[p.ID]; isGrant {
+			} else if grantInfo, isGrant := scoped.grantByProxyID[p.ID]; isGrant {
 				item.Host = ""
 				item.Port = 0
 				item.Username = ""

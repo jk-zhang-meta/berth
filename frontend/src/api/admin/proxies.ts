@@ -34,6 +34,7 @@ export async function list(
   filters?: {
     protocol?: string
     status?: 'active' | 'inactive' | 'expired'
+    owner_user_id?: string
     search?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
@@ -56,21 +57,29 @@ export async function list(
 
 /**
  * Get all active proxies (without pagination)
+ * @param ownerUserId - Optional owner scope user ID
  * @returns List of all active proxies
  */
-export async function getAll(): Promise<Proxy[]> {
-  const { data } = await apiClient.get<Proxy[]>('/admin/proxies/all')
+export async function getAll(ownerUserId?: string): Promise<Proxy[]> {
+  const { data } = ownerUserId
+    ? await apiClient.get<Proxy[]>('/admin/proxies/all', { params: { owner_user_id: ownerUserId } })
+    : await apiClient.get<Proxy[]>('/admin/proxies/all')
   assertProxyArray(data)
   return data
 }
 
 /**
  * Get all active proxies with account count (sorted by creation time desc)
+ * @param ownerUserId - Optional owner scope user ID
  * @returns List of all active proxies with account count
  */
-export async function getAllWithCount(): Promise<Proxy[]> {
+export async function getAllWithCount(ownerUserId?: string): Promise<Proxy[]> {
+  const params: Record<string, string> = { with_count: 'true' }
+  if (ownerUserId) {
+    params.owner_user_id = ownerUserId
+  }
   const { data } = await apiClient.get<Proxy[]>('/admin/proxies/all', {
-    params: { with_count: 'true' }
+    params
   })
   assertProxyArray(data)
   return data
