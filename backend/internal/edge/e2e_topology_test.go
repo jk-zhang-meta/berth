@@ -404,7 +404,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		t.Fatal("reverse tunnel landing node did not register in time")
 	}
 
-	// Ingress Relay (configured with failover candidates callback for failover test)
+	// Ingress Relay (hosts ReverseTunnelHub directly — intermediate Berth transit retired!)
 	var failoverCands []edge.FailoverCandidateDTO
 	var failoverMu sync.Mutex
 	relayCentralClient := edge.NewCentralClient(centralSrv.URL, relayNode.ID, relayPriv, nil)
@@ -416,6 +416,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		},
 		CentralPubKey: centralPub,
 		CentralClient: relayCentralClient,
+		ReverseHub:    revHub,
 		FailoverLookup: func(*edgeproto.SessionLeaseClaims) []edge.FailoverCandidateDTO {
 			failoverMu.Lock()
 			defer failoverMu.Unlock()
@@ -463,14 +464,16 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	require.NoError(t, err)
 	syncSnapshots()
 
-	// Mint leases!
+	// Mint leases (2-hop logical intents: ZERO intermediate transit hops!).
 	leaseDirect, err := leaseSvc.MintLease(ctx, service.MintLeaseInput{
 		UserID: 42, APIKeyID: 77, WorkSessionID: 1, Platform: "openai",
 		AccountID: 501, CageID: 10, CageEpoch: 1, GrantID: grantDirect.ID,
 		LandingNodeID: landDirectNode.ID, PeerCountryCode: "CN",
 	})
 	require.NoError(t, err)
-	require.Len(t, leaseDirect.RouteChain, 3) // gz-relay -> sh-jp-iplc -> tokyo-direct
+	require.Len(t, leaseDirect.RouteChain, 2) // gz-relay -> tokyo-direct (HarborFabric owns physical hops!)
+	require.Equal(t, edgeproto.DefaultFabricServiceTag, leaseDirect.ServiceTag)
+	require.Equal(t, edgeproto.DefaultFabricTrafficClass, leaseDirect.TrafficClass)
 
 	leaseRev, err := leaseSvc.MintLease(ctx, service.MintLeaseInput{
 		UserID: 42, APIKeyID: 77, WorkSessionID: 2, Platform: "openai",
@@ -478,8 +481,8 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		LandingNodeID: landRevNode.ID, PeerCountryCode: "CN",
 	})
 	require.NoError(t, err)
-	require.Len(t, leaseRev.RouteChain, 3) // gz-relay -> sh-jp-iplc =(rev)=> tokyo-home
-	require.Equal(t, service.LinkClassReverseTunnel, leaseRev.RouteChain[2].LinkClass)
+	require.Len(t, leaseRev.RouteChain, 2) // gz-relay =(rev)=> tokyo-home
+	require.Equal(t, service.LinkClassReverseTunnel, leaseRev.RouteChain[1].LinkClass)
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	relayURL := "http://" + relayLn.Addr().String()

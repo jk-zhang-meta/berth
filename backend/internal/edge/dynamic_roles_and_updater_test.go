@@ -59,6 +59,46 @@ func TestEdgeServer_ApplyRuntimeRolesHotToggle(t *testing.T) {
 	if srv.HasRole(RoleLanding) {
 		t.Fatalf("expected landing role hot-disabled")
 	}
+
+	// Authoritative empty role snapshot MUST clear all obsolete roles (including retired transit!).
+	if !srv.ApplyRuntimeRoles([]string{}) {
+		t.Fatalf("expected empty role snapshot to clear obsolete roles")
+	}
+	if len(srv.Roles()) != 0 || srv.HasRole(RoleTransit) {
+		t.Fatalf("expected all roles cleared, got %v", srv.Roles())
+	}
+}
+
+func TestEdgeServer_IntermediateTransitForwardingReturns410Gone(t *testing.T) {
+	srv, err := NewEdgeServer(EdgeServerOptions{
+		Config: &Config{
+			NodeID:   2,
+			NodeName: "retired-transit-2",
+			Roles:    []string{RoleTransit, RoleLanding},
+		},
+	})
+	if err != nil {
+		t.Fatalf("new edge server: %v", err)
+	}
+	route := []edgeproto.RouteHop{
+		{NodeID: 1, NodeName: "po0-gz", Role: RoleIngressRelay, Addr: "127.0.0.1:1"},
+		{NodeID: 2, NodeName: "retired-transit-2", Role: RoleTransit, Addr: "127.0.0.1:2"},
+		{NodeID: 3, NodeName: "hyonix-la", Role: RoleLanding, Addr: "127.0.0.1:3"},
+	}
+	routeHdr, err := edgeproto.EncodeRouteHeader(route)
+	if err != nil {
+		t.Fatalf("encode route: %v", err)
+	}
+	for _, path := range []string{edgeproto.TunnelExecutePath, edgeproto.TunnelConnectPath, edgeproto.TunnelWSBridgePath} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString("{}"))
+		req.Header.Set(edgeproto.HeaderRoute, routeHdr)
+		req.Header.Set(edgeproto.HeaderHopIndex, "1")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusGone {
+			t.Fatalf("expected 410 Gone for retired transit hop on %s, got %d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
 }
 
 func TestSelfUpdater_SHA256VerifiedAtomicSwapAndMismatchReject(t *testing.T) {

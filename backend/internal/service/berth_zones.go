@@ -853,13 +853,15 @@ func (s *BerthZoneService) ResolveClientZone(ctx context.Context, in ZoneResolut
 	return &ZoneResolutionResult{Status: ZoneResolutionUnresolvedStrict, Source: "no_fallback"}, ErrEdgeZoneUnresolved
 }
 
-// FindShortestPath computes the minimum-cost healthy directed path from srcNodeID
-// to dstNodeID via Dijkstra over berth_server_links:
-//   - Respects one_way vs bidirectional links (e.g. asymmetric 1-way IPLC).
-//   - Requires all nodes along the path to have status == 'active'.
-//   - When liveReverseTunnels != nil, excludes reverse_tunnel links/nodes whose
-//     live reverse tunnel is currently absent (Codex Blocker #1.4).
-func (s *BerthZoneService) FindShortestPath(
+// ResolveLogicalRoute builds a direct 1- or 2-hop logical route intent
+// `(ingress_node_id, landing_node_id, service_tag="berth.h2c", traffic_class="interactive")`
+// without synthesizing intermediate Berth transit hops. HarborFabric (`fabricd`) owns
+// physical multi-hop path computation, carrier redlines, and failover.
+//
+// Preserves fail-closed reverse-tunnel liveness withdrawal: when `dstNode` uses
+// `connect_mode=reverse_tunnel` and `liveReverseTunnels` reports it offline, returns
+// `ErrNoRouteAvailable`.
+func (s *BerthZoneService) ResolveLogicalRoute(
 	ctx context.Context,
 	srcNodeID, dstNodeID int64,
 	liveReverseTunnels map[int64]bool,
@@ -875,17 +877,22 @@ func (s *BerthZoneService) FindShortestPath(
 	if err != nil {
 		return nil, 0, err
 	}
-	return solveDijkstraPathWithMeasured(nodes, links, s.snapshotFreshMeasured(time.Now()), srcNodeID, dstNodeID, liveReverseTunnels)
+	return buildLogicalRouteHops(nodes, links, s.snapshotFreshMeasured(time.Now()), srcNodeID, dstNodeID, liveReverseTunnels, false)
 }
 
-type graphEdge struct {
-	to        int64
-	cost      int
-	linkClass string
+// FindShortestPath is retained as a compatibility alias for ResolveLogicalRoute.
+// Physical multi-hop Dijkstra and intermediate transit chains are retired in favor of
+// HarborFabric (`fabricd`) logical egress routing.
+func (s *BerthZoneService) FindShortestPath(
+	ctx context.Context,
+	srcNodeID, dstNodeID int64,
+	liveReverseTunnels map[int64]bool,
+) ([]edgeproto.RouteHop, int, error) {
+	return s.ResolveLogicalRoute(ctx, srcNodeID, dstNodeID, liveReverseTunnels)
 }
 
 func nodePrimaryRole(n *EdgeNode) string {
-	for _, preferred := range []string{EdgeRoleLanding, EdgeRoleCompat, EdgeRoleTransit, EdgeRoleIngressRelay, EdgeRoleMgmtEntry} {
+	for _, preferred := range []string{EdgeRoleLanding, EdgeRoleCompat, EdgeRoleIngressRelay, EdgeRoleMgmtEntry, EdgeRoleTransit} {
 		if n.HasRole(preferred) {
 			return preferred
 		}
@@ -894,6 +901,13 @@ func nodePrimaryRole(n *EdgeNode) string {
 		return n.Roles[0]
 	}
 	return ""
+}
+
+func landingHopRole(n *EdgeNode) string {
+	if n.HasRole(EdgeRoleCompat) && !n.HasRole(EdgeRoleLanding) {
+		return EdgeRoleCompat
+	}
+	return EdgeRoleLanding
 }
 
 func cleanDialAddr(raw string) string {
@@ -932,65 +946,121 @@ func indexStaticOverrides(links []ServerLink) (disabled map[[2]int64]bool, weigh
 	return disabled, weightBias
 }
 
-func solveDijkstraPath(
-	nodes []EdgeNode,
-	links []ServerLink,
-	srcNodeID, dstNodeID int64,
-	liveReverseTunnels map[int64]bool,
-) ([]edgeproto.RouteHop, int, error) {
-	return solveDijkstraPathWithMeasured(nodes, links, nil, srcNodeID, dstNodeID, liveReverseTunnels)
-}
+const (
+	defaultFabricLogicalCostMs = 50
+	defaultReverseTunnelCostMs = 25
+	defaultUnboundRevHubCostMs = 200
+)
 
-func solveDijkstraPathWithMeasured(
-	nodes []EdgeNode,
-	links []ServerLink,
-	measured map[int64]nodeMeasuredReport,
-	srcNodeID, dstNodeID int64,
-	liveReverseTunnels map[int64]bool,
-) ([]edgeproto.RouteHop, int, error) {
-	// True lexicographic (uses_backup_only, cost) two-pass ordering:
-	// Pass 1 strictly excludes all backup_only intermediate nodes so a backup_only relay
-	// can NEVER beat any healthy normal path regardless of RTT/cost.
-	if hops, cost, err := solveDijkstraPathWithOptions(nodes, links, measured, srcNodeID, dstNodeID, liveReverseTunnels, false); err == nil {
-		return hops, cost, nil
+func measuredReverseTunnelRTT(measured map[int64]nodeMeasuredReport, srcNodeID, dstNodeID int64) (int, bool) {
+	rep, ok := measured[srcNodeID]
+	if !ok {
+		return 0, false
 	}
-	// Pass 2 runs ONLY when zero healthy normal paths exist.
-	return solveDijkstraPathWithOptions(nodes, links, measured, srcNodeID, dstNodeID, liveReverseTunnels, true)
+	for _, m := range rep.links {
+		if m.Reachable && m.TargetNodeID == dstNodeID && m.LinkClass == LinkClassReverseTunnel {
+			rtt := m.RTTMs
+			if rtt < 1 {
+				rtt = 1
+			}
+			return rtt, true
+		}
+	}
+	for _, id := range rep.liveReverseTunnels {
+		if id == dstNodeID {
+			return defaultReverseTunnelCostMs, true
+		}
+	}
+	return 0, false
 }
 
-func solveDijkstraPathWithOptions(
+func anyMeasuredNodeHostsReverseTunnel(measured map[int64]nodeMeasuredReport, dstNodeID int64) bool {
+	for _, rep := range measured {
+		for _, id := range rep.liveReverseTunnels {
+			if id == dstNodeID {
+				return true
+			}
+		}
+		for _, m := range rep.links {
+			if m.Reachable && m.TargetNodeID == dstNodeID && m.LinkClass == LinkClassReverseTunnel {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func directLinkCost(links []ServerLink, measured map[int64]nodeMeasuredReport, srcNodeID, dstNodeID int64, wantReverse bool) (int, bool) {
+	_, weightBias := indexStaticOverrides(links)
+	pair := [2]int64{srcNodeID, dstNodeID}
+	if wantReverse {
+		if rtt, ok := measuredReverseTunnelRTT(measured, srcNodeID, dstNodeID); ok {
+			return rtt + weightBias[pair], true
+		}
+	} else if rep, ok := measured[srcNodeID]; ok {
+		for _, m := range rep.links {
+			if m.Reachable && m.TargetNodeID == dstNodeID {
+				rtt := m.RTTMs
+				if rtt < 1 {
+					rtt = 1
+				}
+				return rtt + weightBias[pair], true
+			}
+		}
+	}
+	for _, l := range links {
+		if !l.Enabled {
+			continue
+		}
+		if l.SrcNodeID == srcNodeID && l.DstNodeID == dstNodeID {
+			c := l.Weight + l.RTTMs
+			if c < 1 {
+				c = 1
+			}
+			return c, true
+		}
+		if l.Direction == LinkDirectionBidirectional && l.SrcNodeID == dstNodeID && l.DstNodeID == srcNodeID {
+			c := l.Weight + l.RTTMs
+			if c < 1 {
+				c = 1
+			}
+			return c, true
+		}
+	}
+	return 0, false
+}
+
+// buildLogicalRouteHops constructs a 1-hop (same-node) or 2-hop (`[ingress, landing]`)
+// logical route intent with ZERO intermediate Berth transit hops.
+//
+// - Preserves reverse-tunnel liveness enforcement and hub attribution for NAT landings.
+// - Never runs multi-hop physical Dijkstra or synthesizes `transit` hops; `fabricd` owns
+//   physical multi-hop convergence under carrier redlines.
+func buildLogicalRouteHops(
 	nodes []EdgeNode,
 	links []ServerLink,
 	measured map[int64]nodeMeasuredReport,
 	srcNodeID, dstNodeID int64,
 	liveReverseTunnels map[int64]bool,
-	allowBackupOnly bool,
+	allowDrainingDst bool,
 ) ([]edgeproto.RouteHop, int, error) {
-	nodeMap := make(map[int64]*EdgeNode, len(nodes))
-	noTransit := make(map[int64]bool, len(nodes))
-	backupOnly := make(map[int64]bool, len(nodes))
+	var srcNode, dstNode *EdgeNode
 	for i := range nodes {
-		n := &nodes[i]
-		nodeMap[n.ID] = n
-		rm := parseEdgeNodeRoutingMeta(n)
-		if rm.NoTransit {
-			noTransit[n.ID] = true
+		if nodes[i].ID == srcNodeID {
+			srcNode = &nodes[i]
 		}
-		if rm.BackupOnly {
-			backupOnly[n.ID] = true
+		if nodes[i].ID == dstNodeID {
+			dstNode = &nodes[i]
 		}
 	}
-
-	srcNode, ok := nodeMap[srcNodeID]
-	if !ok || srcNode.Status != EdgeNodeStatusActive {
+	if srcNode == nil || srcNode.Status != EdgeNodeStatusActive {
 		return nil, 0, ErrNoRouteAvailable
 	}
-	dstNode, ok := nodeMap[dstNodeID]
-	if !ok || dstNode.Status != EdgeNodeStatusActive {
+	if dstNode == nil || (dstNode.Status != EdgeNodeStatusActive && !(allowDrainingDst && dstNode.Status == EdgeNodeStatusDraining)) {
 		return nil, 0, ErrNoRouteAvailable
 	}
 
-	// Direct same-node path (zone entry IS also the landing node).
+	// Same-node self-landing (1 hop).
 	if srcNodeID == dstNodeID {
 		return []edgeproto.RouteHop{{
 			NodeID:    srcNode.ID,
@@ -1001,174 +1071,50 @@ func solveDijkstraPathWithOptions(
 		}}, 0, nil
 	}
 
-	disabledPairs, weightBias := indexStaticOverrides(links)
+	isReverseLanding := dstNode.ConnectMode == ConnectModeReverseTunnel
+	linkClass := LinkClassDirect
+	cost := defaultFabricLogicalCostMs
 
-	adj := make(map[int64][]graphEdge, len(nodes))
-	measuredDirectSeen := make(map[[2]int64]bool)
-	hasMeasuredFrom := make(map[int64]bool)
-
-	addEdge := func(from, to int64, cost int, linkClass string) {
-		toNode, ok := nodeMap[to]
-		if !ok || toNode.Status != EdgeNodeStatusActive {
-			return
-		}
-		if (from != srcNodeID && noTransit[from]) || (to != dstNodeID && noTransit[to]) {
-			return
-		}
-		if !allowBackupOnly && ((from != srcNodeID && backupOnly[from]) || (to != dstNodeID && backupOnly[to])) {
-			return
-		}
-		if disabledPairs[[2]int64{from, to}] {
-			return
-		}
-		if (linkClass == LinkClassReverseTunnel || toNode.ConnectMode == ConnectModeReverseTunnel) &&
-			liveReverseTunnels != nil && !liveReverseTunnels[to] {
-			return
-		}
-		if cost < 1 {
-			cost = 1
-		}
-		adj[from] = append(adj[from], graphEdge{to: to, cost: cost, linkClass: linkClass})
-	}
-
-	// 1. Primary FR-125 auto-measured edges (real live reachability + real RTT!).
-	for fromID, rep := range measured {
-		fromNode, ok := nodeMap[fromID]
-		if !ok || fromNode.Status != EdgeNodeStatusActive {
-			continue
-		}
-		if len(rep.links) > 0 {
-			hasMeasuredFrom[fromID] = true
-		}
-		for _, m := range rep.links {
-			if !m.Reachable || m.TargetNodeID <= 0 {
-				continue
-			}
-			pair := [2]int64{fromID, m.TargetNodeID}
-			measuredDirectSeen[pair] = true
-			lc := m.LinkClass
-			if lc == "" {
-				lc = LinkClassDirect
-			}
-			rtt := m.RTTMs
-			if rtt < 1 {
-				rtt = 1
-			}
-			addEdge(fromID, m.TargetNodeID, rtt+weightBias[pair], lc)
-		}
-		for _, revDst := range rep.liveReverseTunnels {
-			pair := [2]int64{fromID, revDst}
-			if measuredDirectSeen[pair] {
-				continue
-			}
-			measuredDirectSeen[pair] = true
-			addEdge(fromID, revDst, 25+weightBias[pair], LinkClassReverseTunnel)
-		}
-	}
-
-	// 2. Static links serve as cold-start fallback for nodes that haven't reported FR-125 probes yet.
-	for _, l := range links {
-		if !l.Enabled {
-			continue
-		}
-		fromNode, okFrom := nodeMap[l.SrcNodeID]
-		toNode, okTo := nodeMap[l.DstNodeID]
-		if !okFrom || !okTo || fromNode.Status != EdgeNodeStatusActive || toNode.Status != EdgeNodeStatusActive {
-			continue
-		}
-		cost := l.Weight + l.RTTMs
-		if !hasMeasuredFrom[l.SrcNodeID] && !measuredDirectSeen[[2]int64{l.SrcNodeID, l.DstNodeID}] {
-			addEdge(l.SrcNodeID, l.DstNodeID, cost, l.LinkClass)
-		}
-		if l.Direction == LinkDirectionBidirectional && !hasMeasuredFrom[l.DstNodeID] && !measuredDirectSeen[[2]int64{l.DstNodeID, l.SrcNodeID}] {
-			addEdge(l.DstNodeID, l.SrcNodeID, cost, l.LinkClass)
-		}
-	}
-
-	// Deterministic Dijkstra (small graph: dozens to hundreds of edge nodes).
-	dist := make(map[int64]int, len(nodes))
-	prev := make(map[int64]int64, len(nodes))
-	prevClass := make(map[int64]string, len(nodes))
-	visited := make(map[int64]bool, len(nodes))
-	for id := range nodeMap {
-		dist[id] = math.MaxInt
-	}
-	dist[srcNodeID] = 0
-
-	for {
-		u := int64(0)
-		best := math.MaxInt
-		for id, d := range dist {
-			if visited[id] || d == math.MaxInt {
-				continue
-			}
-			if d < best || (d == best && (u == 0 || id < u)) {
-				best = d
-				u = id
-			}
-		}
-		if u == 0 || u == dstNodeID {
-			break
-		}
-		visited[u] = true
-		for _, e := range adj[u] {
-			if visited[e.to] {
-				continue
-			}
-			nd := dist[u] + e.cost
-			if nd < dist[e.to] || (nd == dist[e.to] && u < prev[e.to]) {
-				dist[e.to] = nd
-				prev[e.to] = u
-				prevClass[e.to] = e.linkClass
-			}
-		}
-	}
-
-	if dist[dstNodeID] == math.MaxInt {
-		return nil, 0, ErrNoRouteAvailable
-	}
-
-	// Reconstruct path from srcNodeID -> ... -> dstNodeID.
-	revIDs := make([]int64, 0, 8)
-	for cur := dstNodeID; ; {
-		revIDs = append(revIDs, cur)
-		if cur == srcNodeID {
-			break
-		}
-		p, ok := prev[cur]
-		if !ok {
+	if isReverseLanding {
+		if liveReverseTunnels != nil && !liveReverseTunnels[dstNodeID] {
 			return nil, 0, ErrNoRouteAvailable
 		}
-		cur = p
-	}
-	slices.Reverse(revIDs)
-
-	hops := make([]edgeproto.RouteHop, 0, len(revIDs))
-	for idx, id := range revIDs {
-		n := nodeMap[id]
-		lc := LinkClassDirect
-		if idx > 0 {
-			lc = prevClass[id]
-		}
-		role := EdgeRoleTransit
-		if idx == 0 {
-			role = EdgeRoleIngressRelay
-		} else if idx == len(revIDs)-1 {
-			if n.HasRole(EdgeRoleCompat) && !n.HasRole(EdgeRoleLanding) {
-				role = EdgeRoleCompat
-			} else {
-				role = EdgeRoleLanding
+		linkClass = LinkClassReverseTunnel
+		if anyMeasuredNodeHostsReverseTunnel(measured, dstNodeID) {
+			// Fresh per-hub reverse-tunnel telemetry is present: only a hub actually
+			// holding dstNode's live BRT2 tunnel may dispatch directly over reverse_tunnel.
+			rtt, hostedHere := measuredReverseTunnelRTT(measured, srcNodeID, dstNodeID)
+			if !hostedHere {
+				return nil, 0, ErrNoRouteAvailable
 			}
+			_, weightBias := indexStaticOverrides(links)
+			cost = rtt + weightBias[[2]int64{srcNodeID, dstNodeID}]
+		} else if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, true); ok {
+			cost = c
+		} else {
+			cost = defaultUnboundRevHubCostMs
 		}
-		hops = append(hops, edgeproto.RouteHop{
-			NodeID:    n.ID,
-			NodeName:  n.Name,
-			Role:      role,
-			Addr:      nodeDialAddr(n),
-			LinkClass: lc,
-		})
+	} else if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, false); ok {
+		cost = c
 	}
-	return hops, dist[dstNodeID], nil
+
+	hops := []edgeproto.RouteHop{
+		{
+			NodeID:    srcNode.ID,
+			NodeName:  srcNode.Name,
+			Role:      EdgeRoleIngressRelay,
+			Addr:      nodeDialAddr(srcNode),
+			LinkClass: LinkClassDirect,
+		},
+		{
+			NodeID:    dstNode.ID,
+			NodeName:  dstNode.Name,
+			Role:      landingHopRole(dstNode),
+			Addr:      nodeDialAddr(dstNode),
+			LinkClass: linkClass,
+		},
+	}
+	return hops, cost, nil
 }
 
 // isZoneClientEntry reports whether an active node in a logical zone can directly
@@ -1185,7 +1131,7 @@ func isZoneClientEntry(n EdgeNode) bool {
 }
 
 // SelectBestIngressAndRoute picks the lowest-cost active zone entry node in clientZoneID
-// that has a healthy Dijkstra path to landingNodeID.
+// and emits a signed logical 1- or 2-hop intent to landingNodeID (ZERO intermediate transit hops).
 func (s *BerthZoneService) SelectBestIngressAndRoute(
 	ctx context.Context,
 	clientZoneID, landingNodeID int64,
@@ -1194,8 +1140,11 @@ func (s *BerthZoneService) SelectBestIngressAndRoute(
 	return s.SelectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNodeID, liveReverseTunnels, nil)
 }
 
-// SelectBestIngressAndRouteWithRTT picks the zone entry node E in clientZoneID minimizing
-// total end-to-end cost: clientEntryRTTMs[E.ID] + dijkstra_cost(E -> landingNodeID).
+// SelectBestIngressAndRouteWithRTT picks the best active public zone entry node E in clientZoneID
+// minimizing clientEntryRTTMs[E.ID] + logical_cost(E -> landingNodeID).
+//
+// Preserves public-node ingress eligibility (`isZoneClientEntry`) and reverse-tunnel liveness,
+// while delegating all physical multi-hop forwarding and redlines to HarborFabric (`fabricd`).
 func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 	ctx context.Context,
 	clientZoneID, landingNodeID int64,
@@ -1235,8 +1184,8 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 			if !allowBackupOnly && c.ID != landingNodeID && parseEdgeNodeRoutingMeta(c).BackupOnly {
 				continue
 			}
-			hops, pathCost, err := solveDijkstraPathWithOptions(
-				nodes, links, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, allowBackupOnly,
+			hops, pathCost, err := buildLogicalRouteHops(
+				nodes, links, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false,
 			)
 			if err != nil {
 				continue
@@ -1254,12 +1203,11 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 		return bestIngress, bestHops, bestCost
 	}
 
-	// Lexicographic (uses_backup_only, cost) two-pass selection:
-	// Pass 1 strictly excludes all backup_only ingress and intermediate transit nodes.
+	// Pass 1 prefers normal public ingress nodes; Pass 2 falls back to backup_only ingress nodes
+	// only if zero normal public ingress nodes can reach landingNodeID.
 	if bestIngress, bestHops, bestCost := selectPass(false); bestIngress != nil {
 		return bestIngress, bestHops, bestCost, nil
 	}
-	// Pass 2 runs ONLY if zero healthy normal paths exist across all normal candidates.
 	if bestIngress, bestHops, bestCost := selectPass(true); bestIngress != nil {
 		return bestIngress, bestHops, bestCost, nil
 	}

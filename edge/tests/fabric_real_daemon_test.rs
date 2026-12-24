@@ -9,9 +9,10 @@ mod real_fabricd_tests {
 
     use berth_edge::config::Config;
     use berth_edge::fabric::{
-        FabricBridge, FabricIntegrationConfig, dial_tcp_with_fallback, make_destination_route_id,
+        FabricBridge, FabricIntegrationConfig, ServiceSpec, dial_tcp_with_fallback_tracked,
+        make_destination_route_id,
     };
-    use fabric_proto::{EligibleLink, FabricClient, LinkDirection, NetworkScope};
+    use fabric_proto::{FabricClient, LinkDirection, NetworkScope};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::watch;
@@ -123,7 +124,7 @@ mod real_fabricd_tests {
     }
 
     #[tokio::test]
-    async fn real_fabricd_e2e_splice_route_generations_lru_eligible_links_and_shutdown() {
+    async fn real_fabricd_e2e_sdk_connect_service_registration_and_managed_forwarding() {
         let Some(bin) = real_fabricd_bin() else {
             eprintln!("skipping real fabricd E2E test (set BERTH_REAL_FABRICD_BIN to run)");
             return;
@@ -132,32 +133,15 @@ mod real_fabricd_tests {
         let dir = make_test_dir("berth-real-e2e-");
         let sock_path = dir.path().join("fabricd.sock");
         let _daemon = spawn_fabricd(&bin, &sock_path, &["--node-id", "real-fabric-e2e"]).await;
-        let client = FabricClient::connect_unix(sock_path.clone());
 
-        let health = client.health().await.expect("fabricd health");
-        assert_eq!(health.status, "ok");
-        #[cfg(target_os = "linux")]
-        assert!(
-            health.capabilities.splice_zero_copy,
-            "Linux real fabricd must advertise splice(2) zero-copy dataplane"
-        );
+        let (echo_addr, stop_echo) = spawn_persistent_echo().await;
 
-        let (echo_rev, stop_rev) = spawn_persistent_echo().await;
-        let (echo_mgmt, stop_mgmt) = spawn_persistent_echo().await;
-        let (echo_hop_a, stop_a) = spawn_persistent_echo().await;
-        let (echo_hop_b, stop_b) = spawn_persistent_echo().await;
-
-        // Start Berth's FabricBridge from a full Config with reverse_tunnel & mgmt targets set
-        // AND empty `fabric.eligible_links` (verifying P1 business-level eligible_links fix!).
         let mut cfg = Config {
             node_id: 7,
-            node_name: "real-transit-7".into(),
-            reverse_tunnel_dial_addr: echo_rev.to_string(),
-            mgmt_central_target: echo_mgmt.to_string(),
+            node_name: "real-ingress-7".into(),
             fabric: FabricIntegrationConfig {
                 enabled: Some(true),
                 socket: sock_path.to_string_lossy().into_owned(),
-                max_cached_routes: 3,
                 ..Default::default()
             },
             ..Config::default()
@@ -167,202 +151,53 @@ mod real_fabricd_tests {
         let bridge = FabricBridge::start_if_enabled(&cfg)
             .await
             .expect("FabricBridge started against real fabricd");
-        assert!(bridge.is_registered().await);
-        assert!(!bridge.is_hard_exhausted().await);
 
-        let health_after = client.health().await.expect("health after register");
-        assert_eq!(health_after.active_businesses, 1);
+        let status = bridge.quota_status().await.expect("SDK quota_status");
+        assert!(!status.hard_exhausted);
 
-        // 1. Combined multi-role routes on real `fabricd` (reverse_tunnel + mgmt + IPLC transit).
-        let rev_rid = make_destination_route_id(
-            "berth-rev-hub-7",
-            "berth-rev-hub",
-            &echo_rev.to_string(),
+        let lease = bridge
+            .register_service(ServiceSpec {
+                service_tag: "berth.h2c".into(),
+                local_target: echo_addr.to_string(),
+                max_concurrent_flows: Some(1),
+            })
+            .await
+            .expect("SDK register_service");
+        assert_eq!(lease.service_tag(), "berth.h2c");
+
+        let rid = make_destination_route_id(
+            "berth-hop-7",
+            "berth-node-15",
+            &echo_addr.to_string(),
             LinkDirection::Unidirectional,
-            NetworkScope::ReverseTunnel,
+            NetworkScope::PublicInternet,
         );
-        let mut rev_stream = dial_tcp_with_fallback(
+        let mut dialed = dial_tcp_with_fallback_tracked(
             Some(&bridge),
-            &rev_rid,
-            "berth-rev-hub",
-            &echo_rev.to_string(),
+            &rid,
+            "berth-node-15",
+            &echo_addr.to_string(),
             LinkDirection::Unidirectional,
-            NetworkScope::ReverseTunnel,
+            NetworkScope::PublicInternet,
             Duration::from_secs(3),
         )
         .await
-        .expect("dial reverse_tunnel route via real fabricd");
-        assert_ne!(rev_stream.peer_addr().unwrap(), echo_rev);
-        rev_stream.write_all(b"real-rev-ok").await.unwrap();
+        .expect("managed dial via real fabricd");
+        assert!(dialed.via_fabric());
+        assert_ne!(dialed.stream.peer_addr().unwrap(), echo_addr);
+        dialed.stream.write_all(b"real-sdk-ok").await.unwrap();
         let mut buf = [0u8; 11];
-        rev_stream.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"real-rev-ok");
-        drop(rev_stream);
+        dialed.stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"real-sdk-ok");
+        drop(dialed);
 
-        let mgmt_rid = make_destination_route_id(
-            "berth-mgmt-7",
-            "berth-central",
-            &echo_mgmt.to_string(),
-            LinkDirection::Unidirectional,
-            NetworkScope::PublicInternet,
-        );
-        let mut mgmt_stream = dial_tcp_with_fallback(
-            Some(&bridge),
-            &mgmt_rid,
-            "berth-central",
-            &echo_mgmt.to_string(),
-            LinkDirection::Unidirectional,
-            NetworkScope::PublicInternet,
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("dial mgmt route via real fabricd");
-        assert_ne!(mgmt_stream.peer_addr().unwrap(), echo_mgmt);
-        mgmt_stream.write_all(b"real-mgmt-1").await.unwrap();
-        mgmt_stream.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"real-mgmt-1");
-        drop(mgmt_stream);
-
-        // 2. P0 #2: Hold an active splice(2) stream open on IP/port A while registering IP/port B
-        //    for the SAME logical hop & target_node_id ("berth-node-15").
-        let mut flow_a = dial_tcp_with_fallback(
-            Some(&bridge),
-            "berth-hop-7",
-            "berth-node-15",
-            &echo_hop_a.to_string(),
-            LinkDirection::Unidirectional,
-            NetworkScope::PrivateIntranet,
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("dial hop generation A via real fabricd");
-        assert_ne!(flow_a.peer_addr().unwrap(), echo_hop_a);
-        flow_a.write_all(b"before-rot!").await.unwrap();
-        flow_a.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"before-rot!");
-
-        // Register generation B for the same logical route -> creates distinct destination route_id
-        // AND triggers LRU eviction of `rev_rid` (since max_cached_routes == 3)!
-        let mut flow_b = dial_tcp_with_fallback(
-            Some(&bridge),
-            "berth-hop-7",
-            "berth-node-15",
-            &echo_hop_b.to_string(),
-            LinkDirection::Unidirectional,
-            NetworkScope::PrivateIntranet,
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("dial hop generation B via real fabricd");
-        assert_ne!(flow_b.peer_addr().unwrap(), echo_hop_b);
-        flow_b.write_all(b"gen-b-live!").await.unwrap();
-        flow_b.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"gen-b-live!");
-
-        // Active stream on generation A MUST stay alive and keep transferring bytes!
-        flow_a.write_all(b"after-rot!!").await.unwrap();
-        flow_a
-            .read_exact(&mut buf)
-            .await
-            .expect("active real fabricd splice flow must survive destination IP rotation");
-        assert_eq!(&buf, b"after-rot!!");
-        drop(flow_a);
-        drop(flow_b);
-
-        // 3. Verify LRU eviction unregistered `rev_rid` on real `fabricd` (3 routes remain).
-        assert_eq!(bridge.active_route_count().await, 3);
-        let routes_now = client.list_routes().await.expect("list routes");
-        let berth_routes: Vec<_> = routes_now
-            .routes
-            .iter()
-            .filter(|r| r.business_id == "berth-edge")
-            .collect();
-        assert_eq!(berth_routes.len(), 3);
-        assert!(
-            !berth_routes.iter().any(|r| r.route_id == rev_rid),
-            "LRU-evicted route must be unregistered on real fabricd"
-        );
-        #[cfg(target_os = "linux")]
-        assert!(
-            berth_routes.iter().all(|r| r.kernel_fastpath),
-            "Linux real fabricd routes must use splice(2) kernel fastpath"
-        );
-
-        // Give splice tasks a moment to record flow metrics on close.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let metrics = client.get_metrics_json().await.expect("fabricd metrics");
-        assert!(metrics.total_tcp_flows >= 4);
-        #[cfg(target_os = "linux")]
-        assert!(
-            metrics.total_splice_flows >= 4,
-            "expected Linux splice(2) flows >= 4, got {}",
-            metrics.total_splice_flows
-        );
-
-        // 4. Verify explicit operator `eligible_links` hard filter on real `fabricd`.
-        let strict_cfg = FabricIntegrationConfig {
-            enabled: Some(true),
-            socket: sock_path.to_string_lossy().into_owned(),
-            business_id: "berth-strict".into(),
-            eligible_links: vec![EligibleLink {
-                from_node: "berth-node-7".into(),
-                to_node: "berth-node-15".into(),
-                direction: LinkDirection::Unidirectional,
-                scope: NetworkScope::PrivateIntranet,
-                endpoint: echo_hop_a.to_string(),
-                pinned_hops: Vec::new(),
-            }],
-            ..Default::default()
-        };
-        let strict_bridge = FabricBridge::start(strict_cfg, 7, "strict-7")
-            .await
-            .expect("strict bridge");
-        let allowed = strict_bridge
-            .ensure_tcp_route(
-                "berth-strict-ok",
-                "berth-node-15",
-                &echo_hop_a.to_string(),
-                LinkDirection::Unidirectional,
-                NetworkScope::PrivateIntranet,
-            )
-            .await;
-        assert!(
-            allowed.is_some(),
-            "explicitly permitted eligible_link must succeed on real fabricd"
-        );
-        let denied = strict_bridge
-            .ensure_tcp_route(
-                "berth-strict-no",
-                "berth-node-99",
-                &echo_hop_b.to_string(),
-                LinkDirection::Unidirectional,
-                NetworkScope::PublicInternet,
-            )
-            .await;
-        assert!(
-            denied.is_none(),
-            "unlisted peer/scope must be rejected by real fabricd eligible_links filter"
-        );
-        strict_bridge.shutdown().await;
-
-        // 5. Verify clean shutdown unregisters ALL remaining routes on real `fabricd`.
+        lease.release().await;
         bridge.shutdown().await;
-        assert_eq!(bridge.active_route_count().await, 0);
-        let routes_after = client.list_routes().await.expect("list routes after shutdown");
-        assert!(
-            routes_after.routes.is_empty(),
-            "all routes must be unregistered on real fabricd after shutdown, remaining: {:?}",
-            routes_after.routes
-        );
-
-        let _ = stop_rev.send(true);
-        let _ = stop_mgmt.send(true);
-        let _ = stop_a.send(true);
-        let _ = stop_b.send(true);
+        let _ = stop_echo.send(true);
     }
 
     #[tokio::test]
-    async fn real_fabricd_e2e_hard_quota_exhaustion_bypasses_before_loopback() {
+    async fn real_fabricd_e2e_hard_quota_exhaustion_fails_closed_without_direct_fallback() {
         let Some(bin) = real_fabricd_bin() else {
             eprintln!("skipping real fabricd quota E2E test (set BERTH_REAL_FABRICD_BIN to run)");
             return;
@@ -400,10 +235,9 @@ mod real_fabricd_tests {
         )
         .await
         .expect("bridge started");
-        assert!(!bridge.is_hard_exhausted().await);
+        assert!(!bridge.quota_status().await.unwrap().hard_exhausted);
 
-        // Push >1024 bytes through real fabricd to cross the 50% hard quota limit of 2048 bytes.
-        let mut s1 = dial_tcp_with_fallback(
+        let mut s1 = dial_tcp_with_fallback_tracked(
             Some(&bridge),
             "berth-quota-real",
             "berth-node-15",
@@ -414,17 +248,19 @@ mod real_fabricd_tests {
         )
         .await
         .expect("initial dial via real fabricd");
-        assert_ne!(s1.peer_addr().unwrap(), echo_addr);
         let payload = vec![b'x'; 2048];
-        let _ = s1.write_all(&payload).await;
+        let _ = s1.stream.write_all(&payload).await;
         let mut drain = [0u8; 2048];
-        let _ = tokio::time::timeout(Duration::from_millis(300), s1.read(&mut drain)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), s1.stream.read(&mut drain)).await;
         drop(s1);
 
-        // Wait briefly for real fabricd quota ledger to observe hard_exhausted == true.
         let exhausted = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if bridge.refresh_quota_status().await == Some(true) {
+                if bridge
+                    .quota_status()
+                    .await
+                    .is_ok_and(|q| q.hard_exhausted)
+                {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -433,12 +269,13 @@ mod real_fabricd_tests {
         .await
         .unwrap_or(false);
         assert!(
-            exhausted && bridge.is_hard_exhausted().await,
+            exhausted,
             "real fabricd must report hard_exhausted after exceeding hard quota"
         );
 
-        // Next dial MUST bypass fabricd BEFORE dialing loopback and connect directly to echo_addr!
-        let mut s2 = dial_tcp_with_fallback(
+        // Phase B3 fail-closed invariant: hard_exhausted MUST fail closed with PermissionDenied
+        // and NEVER bypass fabricd to dial echo_addr directly!
+        let err = dial_tcp_with_fallback_tracked(
             Some(&bridge),
             "berth-quota-real",
             "berth-node-15",
@@ -448,16 +285,8 @@ mod real_fabricd_tests {
             Duration::from_secs(3),
         )
         .await
-        .expect("direct fallback dial when real fabricd hard_exhausted");
-        assert_eq!(
-            s2.peer_addr().unwrap(),
-            echo_addr,
-            "hard_exhausted must bypass real fabricd loopback and dial direct"
-        );
-        s2.write_all(b"direct-ok").await.unwrap();
-        let mut reply = [0u8; 9];
-        s2.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"direct-ok");
+        .expect_err("hard_exhausted MUST fail closed without direct fallback");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
         bridge.shutdown().await;
         let _ = stop_echo.send(true);

@@ -431,6 +431,7 @@ func TestCrossLanguage_BerthCentral_Edge_Cage_AGS_v2_E2E(t *testing.T) {
 		},
 		CentralPubKey: centralPub,
 		CentralClient: ingressCentral,
+		ReverseHub:    revHub,
 	})
 	if err != nil {
 		t.Fatalf("new ingress server: %v", err)

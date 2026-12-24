@@ -290,6 +290,10 @@ pub struct ProbeTokenClaims {
     pub proxy_id: i64,
     pub ingress_node_id: i64,
     pub landing_node_id: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_tag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub traffic_class: String,
     pub route_chain: Vec<RouteHop>,
     pub probe_target: String,
     pub iat: i64,
@@ -1137,6 +1141,8 @@ mod tests {
             proxy_id: 53,
             ingress_node_id: 5,
             landing_node_id: 10,
+            service_tag: "berth.h2c".into(),
+            traffic_class: "interactive".into(),
             route_chain: vec![
                 RouteHop {
                     node_id: 5,

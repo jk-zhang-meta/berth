@@ -1159,6 +1159,8 @@ async fn e2e_browser_probe_ping_cors_and_multihop_reverse_tunnel_gstatic_204() {
         proxy_id: 53,
         ingress_node_id: 5,
         landing_node_id: 10,
+        service_tag: "berth.h2c".into(),
+        traffic_class: "interactive".into(),
         route_chain: vec![
             RouteHop {
                 node_id: 5,

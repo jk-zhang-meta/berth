@@ -114,6 +114,14 @@ impl PeerProber {
         }
     }
 
+    pub fn targets(&self) -> Vec<ProbeTarget> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .targets
+            .clone()
+    }
+
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let mut ticker = tokio::time::interval(self.interval);
         loop {

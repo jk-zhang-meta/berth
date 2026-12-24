@@ -811,9 +811,6 @@ func (s *EdgeServer) ApplyRuntimeRoles(next []string) bool {
 		seen[r] = struct{}{}
 		cleaned = append(cleaned, r)
 	}
-	if len(cleaned) == 0 {
-		return false
-	}
 	s.rolesMu.Lock()
 	defer s.rolesMu.Unlock()
 	changed := len(cleaned) != len(s.roles)
@@ -1221,7 +1218,22 @@ func (s *EdgeServer) handleIngressWebSocket(
 	<-done
 }
 
-// ---------- Tunnel Dispatch Helpers (Direct / 1-Way IPLC / Reverse Tunnel) ----------
+// ErrTransitForwardingRetired is returned when an obsolete multi-hop intermediate
+// transit forwarding request is dispatched. HarborFabric owns multi-hop forwarding.
+var ErrTransitForwardingRetired = errors.New("edge: intermediate transit forwarding is retired; ingress must route directly to landing via HarborFabric")
+
+func writeTransitForwardingRetired(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusGone)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"code":    "transit_forwarding_retired",
+			"message": ErrTransitForwardingRetired.Error(),
+		},
+	})
+}
+
+// ---------- Tunnel Dispatch Helpers (Ingress -> Landing Direct / Fabric / Reverse Tunnel) ----------
 
 func (s *EdgeServer) nextHopDispatch(
 	ctx context.Context,
@@ -1241,6 +1253,11 @@ func (s *EdgeServer) nextHopDispatch(
 	if nextIdx >= len(route) {
 		// Current node IS the final landing hop — execute directly locally via internal dispatch!
 		return nil, errors.New("edge: no next hop in route")
+	}
+	// Pure intermediate transit forwarding is retired: Ingress (hop 0) dials Landing (hop 1)
+	// directly via HarborFabric logical routing or its local ReverseTunnelHub.
+	if curHopIdx > 0 || nextIdx != len(route)-1 {
+		return nil, ErrTransitForwardingRetired
 	}
 
 	nextHop := route[nextIdx]
@@ -1409,33 +1426,9 @@ func (s *EdgeServer) handleTunnelConnect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Mesh forwarding hop (works across direct, 1-way IPLC, and H2 reverse tunnels).
+	// Intermediate Berth transit forwarding is retired; HarborFabric owns multi-hop physical forwarding.
 	if hopIdx < len(route)-1 {
-		if route[hopIdx].NodeID != s.cfg.NodeID {
-			http.Error(w, "route hop node mismatch", http.StatusForbidden)
-			return
-		}
-		resp, err := s.nextHopDispatch(
-			r.Context(),
-			route,
-			hopIdx,
-			edgeproto.TunnelConnectPath,
-			r.Header.Get(edgeproto.HeaderLease),
-			http.MethodConnect,
-			r.Header.Get(edgeproto.HeaderConnectTarget),
-			r.Header,
-			r.Body,
-		)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("transit connect hop failed: %v", err), http.StatusBadGateway)
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		w.WriteHeader(resp.StatusCode)
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		streamCopyWithFlush(w, resp.Body)
+		writeTransitForwardingRetired(w)
 		return
 	}
 
@@ -1649,34 +1642,9 @@ func (s *EdgeServer) handleTunnelExecute(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Mesh forwarding hop: any online berth-edge node forwards hops addressed to it in route_chain.
+	// Intermediate Berth transit forwarding is retired; HarborFabric owns multi-hop physical forwarding.
 	if hopIdx < len(route)-1 {
-		if route[hopIdx].NodeID != s.cfg.NodeID {
-			http.Error(w, "route hop node mismatch", http.StatusForbidden)
-			return
-		}
-		resp, err := s.nextHopDispatch(
-			r.Context(),
-			route,
-			hopIdx,
-			edgeproto.TunnelExecutePath,
-			r.Header.Get(edgeproto.HeaderLease),
-			r.Header.Get(edgeproto.HeaderUpstreamMethod),
-			r.Header.Get(edgeproto.HeaderUpstreamURL),
-			r.Header,
-			r.Body,
-		)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("transit hop failed: %v", err), http.StatusBadGateway)
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		copyForwardHeaders(w.Header(), resp.Header)
-		w.WriteHeader(resp.StatusCode)
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		streamCopyWithFlush(w, resp.Body)
+		writeTransitForwardingRetired(w)
 		return
 	}
 
@@ -1916,33 +1884,9 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Mesh WS forwarding hop: any online berth-edge node forwards hops addressed to it in route_chain.
+	// Intermediate Berth transit forwarding is retired; HarborFabric owns multi-hop physical forwarding.
 	if hopIdx < len(route)-1 {
-		if route[hopIdx].NodeID != s.cfg.NodeID {
-			http.Error(w, "route hop node mismatch", http.StatusForbidden)
-			return
-		}
-		resp, err := s.nextHopDispatch(
-			r.Context(),
-			route,
-			hopIdx,
-			edgeproto.TunnelWSBridgePath,
-			r.Header.Get(edgeproto.HeaderLease),
-			http.MethodGet,
-			r.Header.Get(edgeproto.HeaderUpstreamURL),
-			r.Header,
-			r.Body,
-		)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("transit ws hop failed: %v", err), http.StatusBadGateway)
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		w.WriteHeader(resp.StatusCode)
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		streamCopyWithFlush(w, resp.Body)
+		writeTransitForwardingRetired(w)
 		return
 	}
 

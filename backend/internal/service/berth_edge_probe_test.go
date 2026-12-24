@@ -91,10 +91,16 @@ func TestBuildProbePlanForLandingNode_SignsValidMultiIngressProbeTokens(t *testi
 	if len(plan.Entries) != 2 {
 		t.Fatalf("expected 2 reachable ingress entries (HK + CN), got %d: %+v", len(plan.Entries), plan.Entries)
 	}
-	// Lowest estimated RTT (HK: 180ms) must sort first, with browser HTTPS probe base populated.
+	// Lowest estimated RTT (HK: 185ms) must sort first, with browser HTTPS probe base & logical Fabric intent.
 	hkEntry := plan.Entries[0]
 	if hkEntry.IngressNodeName != "hyonix-hk" || hkEntry.BrowserProbeBase != "https://hyonix-hk.itachi.fans" {
 		t.Fatalf("unexpected HK entry: %+v", hkEntry)
+	}
+	if hkEntry.ServiceTag != edgeproto.DefaultFabricServiceTag || hkEntry.TrafficClass != edgeproto.DefaultFabricTrafficClass {
+		t.Fatalf("unexpected HK logical intent: %+v", hkEntry)
+	}
+	if len(hkEntry.RouteHops) != 2 {
+		t.Fatalf("expected 2 logical hops (zero intermediate transit), got %+v", hkEntry.RouteHops)
 	}
 	claims, err := edgeproto.VerifyProbeToken(pub, hkEntry.ProbeToken, time.Now())
 	if err != nil {
@@ -103,9 +109,15 @@ func TestBuildProbePlanForLandingNode_SignsValidMultiIngressProbeTokens(t *testi
 	if claims.IngressNodeID != nHK.ID || claims.LandingNodeID != nLanding.ID || claims.ProbeTarget != edgeproto.ProbeTargetGstatic204 {
 		t.Fatalf("unexpected HK claims: %+v", claims)
 	}
-	// CN entry must have CLI probe base and empty browser probe base (no 443 HTTPS on CN server).
+	if claims.ServiceTag != edgeproto.DefaultFabricServiceTag || claims.TrafficClass != edgeproto.DefaultFabricTrafficClass {
+		t.Fatalf("unexpected HK signed intent claims: %+v", claims)
+	}
+	// CN entry must have CLI probe base, empty browser probe base, and direct 2-hop logical intent (no transit hop!).
 	cnEntry := plan.Entries[1]
 	if cnEntry.IngressNodeName != "po0-gz" || cnEntry.BrowserProbeBase != "" || cnEntry.CLIProbeBase != "http://81.71.126.162:19443" {
 		t.Fatalf("unexpected CN entry: %+v", cnEntry)
+	}
+	if len(cnEntry.RouteHops) != 2 || cnEntry.ServiceTag != edgeproto.DefaultFabricServiceTag || cnEntry.TrafficClass != edgeproto.DefaultFabricTrafficClass {
+		t.Fatalf("expected 2-hop logical intent for CN probe entry, got %+v", cnEntry)
 	}
 }

@@ -83,6 +83,8 @@ func TestBerthEdgeLeaseService_MintRenewRevokeFailoverAndStrictEgress(t *testing
 	require.Equal(t, "cn_mainland", minted.ClientZone)
 	require.Equal(t, relayCN.ID, minted.IngressNode.ID)
 	require.Equal(t, "Asia/Tokyo", minted.Cage.Timezone)
+	require.Equal(t, edgeproto.DefaultFabricServiceTag, minted.ServiceTag)
+	require.Equal(t, edgeproto.DefaultFabricTrafficClass, minted.TrafficClass)
 	require.Len(t, minted.RouteChain, 2)
 
 	// Verify signed Ed25519 lease token & signed RevocationSnapshot!
@@ -91,6 +93,8 @@ func TestBerthEdgeLeaseService_MintRenewRevokeFailoverAndStrictEgress(t *testing
 	require.Equal(t, minted.LeaseID, claims.LeaseID)
 	require.Equal(t, int64(88), claims.CageID)
 	require.Equal(t, int64(2), claims.CageEpoch)
+	require.Equal(t, edgeproto.DefaultFabricServiceTag, claims.ServiceTag)
+	require.Equal(t, edgeproto.DefaultFabricTrafficClass, claims.TrafficClass)
 
 	snap, err := leaseSvc.BuildRevocationSnapshot(ctx, time.Now())
 	require.NoError(t, err)

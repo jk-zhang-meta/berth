@@ -25,6 +25,8 @@ type EdgeProbeEntry struct {
 	ZoneSlug         string   `json:"zone_slug"`
 	BrowserProbeBase string   `json:"browser_probe_base,omitempty"`
 	CLIProbeBase     string   `json:"cli_probe_base,omitempty"`
+	ServiceTag       string   `json:"service_tag,omitempty"`
+	TrafficClass     string   `json:"traffic_class,omitempty"`
 	RouteHops        []string `json:"route_hops"`
 	EstimatedRTTMs   int      `json:"estimated_rtt_ms"`
 	ProbeToken       string   `json:"probe_token"`
@@ -132,7 +134,9 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 		if !isZoneClientEntry(*ing) {
 			continue
 		}
-		hops, pathCost, rErr := solveDijkstraPathWithMeasured(nodes, links, freshMeasured, ing.ID, landing.ID, liveRev)
+		// Use the exact same logical (ingress -> landing) intent builder as production routing;
+		// HarborFabric (`fabricd`) converges optimal multi-hop physical paths under redlines.
+		hops, pathCost, rErr := buildLogicalRouteHops(nodes, links, freshMeasured, ing.ID, landing.ID, liveRev, true)
 		if rErr != nil || len(hops) == 0 {
 			continue
 		}
@@ -142,6 +146,8 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 			ProxyID:       proxyID,
 			IngressNodeID: ing.ID,
 			LandingNodeID: landing.ID,
+			ServiceTag:    edgeproto.DefaultFabricServiceTag,
+			TrafficClass:  edgeproto.DefaultFabricTrafficClass,
 			RouteChain:    hops,
 			ProbeTarget:   edgeproto.ProbeTargetGstatic204,
 			IssuedAt:      now.Unix(),
@@ -165,6 +171,8 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 			ZoneSlug:         zoneSlugByID[ing.ZoneID],
 			BrowserProbeBase: extractBrowserProbeBase(ing.Meta),
 			CLIProbeBase:     strings.TrimRight(strings.TrimSpace(ing.PublicAddr), "/"),
+			ServiceTag:       edgeproto.DefaultFabricServiceTag,
+			TrafficClass:     edgeproto.DefaultFabricTrafficClass,
 			RouteHops:        hopNames,
 			EstimatedRTTMs:   pathCost,
 			ProbeToken:       tok,

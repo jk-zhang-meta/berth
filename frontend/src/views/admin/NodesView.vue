@@ -133,13 +133,20 @@
                       v-if="isRelayNode(node)"
                       class="rounded bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-700 dark:bg-blue-900/40 dark:text-blue-300"
                     >
-                      转发
+                      接入
                     </span>
                     <span
                       v-if="hasRole(node, 'landing')"
                       class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300"
                     >
                       落地
+                    </span>
+                    <span
+                      v-if="hasRole(node, 'transit')"
+                      class="rounded bg-gray-100 px-2 py-0.5 text-[11px] font-mono text-gray-500 dark:bg-dark-700 dark:text-gray-400"
+                      title="历史只读标记（网内多跳转发已交由 HarborFabric 自动收敛，保存时不再重建）"
+                    >
+                      legacy: transit
                     </span>
                   </div>
                   <div class="mt-0.5 text-[11px] text-gray-400">
@@ -602,7 +609,7 @@ const releases = ref<BerthEdgeRelease[]>([])
 const hasRole = (node: BerthEdgeNode, role: string) => (node.roles || []).includes(role)
 const isRelayNode = (node: BerthEdgeNode) =>
   node.connect_mode !== 'reverse_tunnel' &&
-  (hasRole(node, 'transit') || hasRole(node, 'ingress_relay') || (node.public_addr || '').trim() !== '')
+  (hasRole(node, 'ingress_relay') || (node.public_addr || '').trim() !== '')
 
 const activeNodesCount = computed(() => nodes.value.filter((n) => n.status === 'active').length)
 const landingNodesCount = computed(() => nodes.value.filter((n) => hasRole(n, 'landing')).length)
@@ -692,25 +699,20 @@ const deriveRoles = (
 ): string[] => {
   const roles = new Set<string>()
   // Preserve specialized roles (compat / mgmt_entry) that are not directly toggled in the simplified modal.
+  // Never reconstruct the retired `transit` role; HarborFabric owns physical multi-hop transit.
   for (const r of existingRoles) {
     if (r === 'compat' || r === 'mgmt_entry') {
       roles.add(r)
     }
   }
   if (connectMode !== 'reverse_tunnel' && isRelay) {
-    roles.add('transit')
-    if (publicAddr.trim() !== '') {
-      roles.add('ingress_relay')
-      if (findZone(zoneId)?.default_mgmt_policy === 'entry_required') {
-        roles.add('mgmt_entry')
-      }
+    roles.add('ingress_relay')
+    if (publicAddr.trim() !== '' && findZone(zoneId)?.default_mgmt_policy === 'entry_required') {
+      roles.add('mgmt_entry')
     }
   }
   if (isLanding) {
     roles.add('landing')
-  }
-  if (roles.size === 0) {
-    roles.add('transit')
   }
   return Array.from(roles)
 }
@@ -739,14 +741,11 @@ const loadAll = async () => {
 
 const toggleLandingRole = async (node: BerthEdgeNode) => {
   const currentlyLanding = hasRole(node, 'landing')
-  const nextRolesSet = new Set<string>(node.roles || [])
+  const nextRolesSet = new Set<string>((node.roles || []).filter((r) => r !== 'transit'))
   if (currentlyLanding) {
     nextRolesSet.delete('landing')
   } else {
     nextRolesSet.add('landing')
-  }
-  if (nextRolesSet.size === 0) {
-    nextRolesSet.add('transit')
   }
   const nextRoles = Array.from(nextRolesSet)
   togglingNodeIds.add(node.id)

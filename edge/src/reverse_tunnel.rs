@@ -978,7 +978,9 @@ pub struct ReverseTunnelClient {
     hub_addr: String,
     hub_peer_node_id: RwLock<Option<String>>,
     peer_keys: RwLock<HashMap<i64, VerifyingKey>>,
-    allowed_hub_node_ids: RwLock<HashSet<i64>>,
+    /// `None` means no authoritative hub allowlist has been pushed yet;
+    /// `Some(set)` enforces strict membership (including `Some(empty)` rejecting retired hubs!).
+    allowed_hub_node_ids: RwLock<Option<HashSet<i64>>>,
     generation: AtomicU64,
     connected: AtomicBool,
     fabric: Option<Arc<FabricBridge>>,
@@ -1027,7 +1029,7 @@ impl ReverseTunnelClient {
             hub_addr,
             hub_peer_node_id: RwLock::new(hub_peer_node_id),
             peer_keys: RwLock::new(peer_keys),
-            allowed_hub_node_ids: RwLock::new(HashSet::new()),
+            allowed_hub_node_ids: RwLock::new(None),
             generation: AtomicU64::new(seed_gen),
             connected: AtomicBool::new(false),
             fabric,
@@ -1046,9 +1048,9 @@ impl ReverseTunnelClient {
         *map = updates;
     }
 
-    /// Updates the authorized set of BRT2 hub/transit node IDs accepted during `ServerHello`
-    /// verification. When non-empty, pure NAT landing peers outside this set are rejected even if
-    /// their Ed25519 keys are present in `peer_keys`.
+    /// Replaces the authoritative set of BRT2 hub node IDs accepted during `ServerHello`
+    /// verification. An empty `HashSet` explicitly clears all previously authorized hubs so
+    /// retired hubs are rejected fail-closed.
     pub fn update_allowed_hub_node_ids(&self, allowed: HashSet<i64>) {
         let filtered: HashSet<i64> = allowed
             .into_iter()
@@ -1057,7 +1059,7 @@ impl ReverseTunnelClient {
         *self
             .allowed_hub_node_ids
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = filtered;
+            .unwrap_or_else(|e| e.into_inner()) = Some(filtered);
     }
 
     pub fn allowed_hub_node_ids(&self) -> HashSet<i64> {
@@ -1065,6 +1067,14 @@ impl ReverseTunnelClient {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+            .unwrap_or_default()
+    }
+
+    pub fn has_authoritative_allowed_hubs(&self) -> bool {
+        self.allowed_hub_node_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1337,7 +1347,9 @@ impl ReverseTunnelClient {
                 .allowed_hub_node_ids
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if !allowed.is_empty() && !allowed.contains(&hub_node_id) {
+            if let Some(ref set) = *allowed
+                && !set.contains(&hub_node_id)
+            {
                 return ConnectOutcome::DialOrHandshakeError(anyhow::anyhow!(
                     "unauthorized BRT2 hub node_id={hub_node_id} (not in allowed hub set)"
                 ));

@@ -34,9 +34,11 @@ var (
 )
 
 const (
-	leaseClockSkewSeconds = 30
-	leaseTypeHeader       = "berth-lease+jwt"
-	leaseAlgHeader        = "EdDSA"
+	leaseClockSkewSeconds     = 30
+	leaseTypeHeader           = "berth-lease+jwt"
+	leaseAlgHeader            = "EdDSA"
+	DefaultFabricServiceTag   = "berth.h2c"
+	DefaultFabricTrafficClass = "interactive"
 )
 
 // RouteHop describes a single hop along a signed Edge forwarding route chain.
@@ -63,6 +65,8 @@ type SessionLeaseClaims struct {
 	GrantID           int64      `json:"grant_id"`
 	IngressNodeID     int64      `json:"ingress_node_id"`
 	LandingNodeID     int64      `json:"landing_node_id"`
+	ServiceTag        string     `json:"service_tag,omitempty"`
+	TrafficClass      string     `json:"traffic_class,omitempty"`
 	RouteChain        []RouteHop `json:"route_chain"`
 	CohortTimezone    string     `json:"cohort_timezone"`
 	CohortCountryCode string     `json:"cohort_country_code"`

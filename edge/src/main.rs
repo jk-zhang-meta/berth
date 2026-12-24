@@ -28,7 +28,7 @@ use berth_edge::prober::PeerProber;
 use berth_edge::reverse_tunnel::{
     ReverseTunnelClient, ReverseTunnelHub, derive_allowed_hub_node_ids, derive_fabric_hub_node_ids,
 };
-use berth_edge::server::EdgeServer;
+use berth_edge::server::{EdgeServer, apply_heartbeat_config_snapshot};
 use berth_edge::ssrf::CompatSsrfGuard;
 use berth_edge::wal::{GrantWal, OutboxWal, WalError};
 
@@ -413,62 +413,18 @@ async fn main() -> Result<()> {
                         };
                         match cc.heartbeat_full(&report).await {
                             Ok(res) => {
-                                let limits_map = res.grant_limits.map(|raw_limits| {
-                                    raw_limits
-                                        .into_iter()
-                                        .map(|gl| {
-                                            (
-                                                gl.grant_id,
-                                                berth_edge::admission::GrantLimits {
-                                                    max_concurrency: gl.max_concurrency,
-                                                    max_rpm: gl.max_rpm,
-                                                },
-                                            )
-                                        })
-                                        .collect()
-                                });
-                                if let Err(e) = srv_c
-                                    .gate()
-                                    .update_snapshot_and_grant_limits(res.revocation_snapshot, limits_map)
-                                {
-                                    warn!("berth-edge[{node_name}] snapshot update warning: {e}");
-                                }
-                                if let Some(ref c) = client_c {
-                                    let allowed_hubs = derive_allowed_hub_node_ids(
-                                        node_id,
-                                        &dial_addr_c,
-                                        &explicit_hub_ids,
-                                        &fabric_hub_ids_c,
-                                        res.peer_roles.as_ref(),
-                                        &res.probe_targets,
-                                    );
-                                    if !allowed_hubs.is_empty() {
-                                        c.update_allowed_hub_node_ids(allowed_hubs);
-                                    }
-                                }
-                                if !res.probe_targets.is_empty() {
-                                    prober_c.update_targets(res.probe_targets);
-                                }
-                                if let Some(raw_keys) = res.peer_public_keys {
-                                    let mut parsed = HashMap::new();
-                                    for (id, raw) in raw_keys {
-                                        if let Ok(pk) = parse_ed25519_public_key(&raw) {
-                                            parsed.insert(id, pk);
-                                        }
-                                    }
-                                    if let Some(ref h) = hub_c {
-                                        h.update_peer_keys(parsed.clone());
-                                    }
-                                    if let Some(ref c) = client_c {
-                                        c.update_peer_keys(parsed);
-                                    }
-                                }
-                                if !res.node_roles.is_empty() {
-                                    let prev = srv_c.roles();
-                                    if srv_c.apply_runtime_roles(res.node_roles) {
-                                        info!("berth-edge[{node_name}] runtime roles updated: {prev:?} -> {:?}", srv_c.roles());
-                                    }
-                                }
+                                apply_heartbeat_config_snapshot(
+                                    node_id,
+                                    &node_name,
+                                    &dial_addr_c,
+                                    &explicit_hub_ids,
+                                    &fabric_hub_ids_c,
+                                    &srv_c,
+                                    &prober_c,
+                                    hub_c.as_deref(),
+                                    client_c.as_deref(),
+                                    res,
+                                );
                             }
                             Err(e) => {
                                 warn!("berth-edge[{node_name}] heartbeat failed: {e}");

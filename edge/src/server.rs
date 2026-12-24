@@ -29,9 +29,12 @@ use crate::cage::{
     LandingCageExecutor, TlsProfile, resolve_oauth_timeout,
     rewrite_url_for_credential_base_with_mode,
 };
-use crate::central::{CentralClient, CredentialError, PermitError, UpstreamCredentialDto};
+use crate::central::{
+    CentralClient, CredentialError, HeartbeatResult, PermitError, UpstreamCredentialDto,
+};
 use crate::config::{
-    Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, ROLE_TRANSIT, normalize_listen_addr,
+    Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, normalize_listen_addr,
+    parse_ed25519_public_key,
 };
 use crate::fabric::{
     EARLY_UPSTREAM_DROP_WINDOW, EarlyDropFeedback, FabricBridge, FabricRouteInstance, FabricStream,
@@ -57,7 +60,10 @@ use crate::proto::{
     decode_route_header, encode_route_header, encode_ws_h2_frame, now_unix, read_rfc6455_frame,
     verify_lease, verify_probe_token, write_rfc6455_close, write_rfc6455_frame,
 };
-use crate::reverse_tunnel::{EdgeBody, ReverseTunnelHub};
+use crate::prober::PeerProber;
+use crate::reverse_tunnel::{
+    EdgeBody, ReverseTunnelClient, ReverseTunnelHub, derive_allowed_hub_node_ids,
+};
 use crate::ssrf::CompatSsrfGuard;
 use crate::usage_extract::{ExtractedUsage, UsageStreamSniffer, extract_request_meta};
 use crate::wal::OutboxWal;
@@ -713,11 +719,6 @@ impl EdgeServer {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn h2c_pool_keys_for_test(&self) -> Vec<H2cPoolKey> {
-        self.h2c_pools.lock().await.keys().cloned().collect()
-    }
-
     pub fn outbox_write_failures(&self) -> i64 {
         self.outbox_write_failures.load(Ordering::Relaxed)
     }
@@ -748,6 +749,8 @@ impl EdgeServer {
         self.roles.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Replaces the active runtime role list with an authoritative Central snapshot.
+    /// An empty `next` vector explicitly clears all obsolete roles (e.g., retired `transit`).
     pub fn apply_runtime_roles(&self, next: Vec<String>) -> bool {
         let mut cleaned = Vec::with_capacity(next.len());
         for r in next {
@@ -755,9 +758,6 @@ impl EdgeServer {
             if !trimmed.is_empty() && !cleaned.iter().any(|x| x == trimmed) {
                 cleaned.push(trimmed.to_string());
             }
-        }
-        if cleaned.is_empty() {
-            return false;
         }
         let mut guard = self.roles.write().unwrap_or_else(|e| e.into_inner());
         if *guard != cleaned {
@@ -1115,14 +1115,26 @@ impl EdgeServer {
 
         let is_landing_hop = hop_idx == claims.route_chain.len() - 1;
         if !is_landing_hop {
-            if !self.has_role(ROLE_INGRESS_RELAY) && !self.has_role(ROLE_TRANSIT) {
+            // Retire intermediate transit forwarding: only the authorized Ingress node (hop_idx == 0)
+            // may dispatch a single logical leg directly to Landing (len == 2) via HarborFabric or
+            // its local ReverseTunnelHub. Multi-hop transit chains (> 2 hops or hop_idx > 0) fail closed.
+            if hop_idx > 0 || claims.route_chain.len() > 2 {
                 return self.attach_probe_cors_headers(
-                    json_response(403, &serde_json::json!({ "ok": false, "error": "transit/ingress role not enabled" })),
+                    json_response(
+                        410,
+                        &serde_json::json!({
+                            "ok": false,
+                            "code": "transit_forwarding_retired",
+                            "error": "intermediate Berth transit forwarding is retired; ingress must probe landing directly via HarborFabric"
+                        }),
+                    ),
                     origin.as_deref(),
                 );
             }
             let next_idx = hop_idx + 1;
             let next_hop = &claims.route_chain[next_idx];
+            let service_tag_override = (!claims.service_tag.trim().is_empty())
+                .then_some(claims.service_tag.as_str());
             let req_uri_str = if next_hop.link_class == "reverse_tunnel" {
                 format!("http://node-{}.edge.internal{TUNNEL_PROBE_204_PATH}", next_hop.node_id)
             } else {
@@ -1166,11 +1178,10 @@ impl EdgeServer {
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))
                 } else {
-                    // Strictly idempotent latency probe: dial request-scoped H2C stream so any
-                    // one-shot fast failover retry is isolated to THIS probe's own dial/error
-                    // without any cross-request shared mutable state.
+                    // Strictly idempotent latency probe using the exact same Fabric RouteIntent as
+                    // production traffic (`service_tag`, `TrafficClass::Interactive`).
                     match self
-                        .send_idempotent_probe_h2c_once(&uri, next_hop, fwd_req)
+                        .send_idempotent_probe_h2c_once(&uri, next_hop, service_tag_override, fwd_req)
                         .await
                     {
                         Ok(r) => Ok(r),
@@ -1180,11 +1191,16 @@ impl EdgeServer {
                                     == EarlyDropFeedback::FastRetryRecommended
                                 && let Ok(retry_req) = build_probe_req()
                             {
-                                self.send_idempotent_probe_h2c_once(&uri, next_hop, retry_req)
-                                    .await
-                                    .map_err(|(re, _)| {
-                                        anyhow::anyhow!("next hop probe retry failed: {re}")
-                                    })
+                                self.send_idempotent_probe_h2c_once(
+                                    &uri,
+                                    next_hop,
+                                    service_tag_override,
+                                    retry_req,
+                                )
+                                .await
+                                .map_err(|(re, _)| {
+                                    anyhow::anyhow!("next hop probe retry failed: {re}")
+                                })
                             } else {
                                 Err(anyhow::anyhow!("next hop probe request failed: {e}"))
                             }
@@ -1223,15 +1239,6 @@ impl EdgeServer {
                 }
             };
             let edge_total_ms = (t_start.elapsed().as_millis() as i64).max(1);
-            if hop_idx > 0 {
-                // Transit hop passes downstream JSON straight back to Ingress so Ingress computes tunnel_ms cleanly.
-                let pass = Response::builder()
-                    .status(status)
-                    .header("content-type", "application/json")
-                    .body(full_body(body))
-                    .unwrap();
-                return self.attach_probe_cors_headers(pass, origin.as_deref());
-            }
 
             let downstream: serde_json::Value =
                 serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "invalid downstream probe payload" }));
@@ -2292,12 +2299,24 @@ impl EdgeServer {
         resp_b.body(full_body(Bytes::new())).unwrap()
     }
 
-    // ---------- Multi-Hop Tunnel Dispatch ----------
+    // ---------- Ingress -> Landing Logical Tunnel Dispatch ----------
 
-    fn resolve_h2c_intent(&self, next_hop: &RouteHop, dial_addr: &str) -> FabricTransportIntent {
+    fn resolve_h2c_intent(
+        &self,
+        next_hop: &RouteHop,
+        dial_addr: &str,
+        service_tag_override: Option<&str>,
+    ) -> FabricTransportIntent {
         self.fabric
             .as_deref()
-            .map(|fb| fb.resolve_trunk_h2c_intent(next_hop.node_id, &next_hop.node_name, dial_addr))
+            .map(|fb| {
+                fb.resolve_trunk_h2c_intent_with_tag(
+                    next_hop.node_id,
+                    &next_hop.node_name,
+                    dial_addr,
+                    service_tag_override,
+                )
+            })
             .unwrap_or(FabricTransportIntent::ExistingRoute)
     }
 
@@ -2315,7 +2334,7 @@ impl EdgeServer {
         req: Request<EdgeBody>,
     ) -> anyhow::Result<Response<Incoming>> {
         let dial_addr = uri_to_dial_addr(uri)?;
-        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr);
+        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr, None);
         // Defense in depth: inter-VPS cleartext H2C MUST NEVER use opaque passthrough_splice.
         debug_assert!(
             !matches!(desired_intent, FabricTransportIntent::TrunkOpaque { .. }),
@@ -2463,10 +2482,11 @@ impl EdgeServer {
         &self,
         uri: &Uri,
         next_hop: &RouteHop,
+        service_tag_override: Option<&str>,
         req: Request<EdgeBody>,
     ) -> Result<Response<Incoming>, (anyhow::Error, Option<FabricRouteInstance>)> {
         let dial_addr = uri_to_dial_addr(uri).map_err(|e| (e.into(), None))?;
-        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr);
+        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr, service_tag_override);
         let target_node_id = desired_intent
             .peer_and_service()
             .map(|(peer, _)| peer.to_owned())
@@ -2544,6 +2564,14 @@ impl EdgeServer {
         if route.is_empty() || next_idx >= route.len() {
             anyhow::bail!("no next hop in route (len={}, cur={cur_hop_idx})", route.len());
         }
+        // Pure intermediate transit forwarding is retired: Ingress (hop 0) dials Landing (hop 1)
+        // directly over HarborFabric logical routing or its local ReverseTunnelHub.
+        if cur_hop_idx > 0 || next_idx != route.len() - 1 {
+            anyhow::bail!(
+                "transit_forwarding_retired: intermediate Berth transit forwarding is retired (cur_hop={cur_hop_idx}, route_len={}); ingress must route directly to landing via HarborFabric",
+                route.len()
+            );
+        }
         let next_hop = &route[next_idx];
         let route_hdr = encode_route_header(route)?;
         let req_uri_str = if next_hop.link_class == "reverse_tunnel" {
@@ -2592,7 +2620,7 @@ impl EdgeServer {
         }
     }
 
-    // ---------- Authenticated Tunnel Route Verification ----------
+    // ---------- Authenticated Landing Tunnel Verification ----------
 
     async fn authenticate_tunnel_hop(
         &self,
@@ -2604,13 +2632,13 @@ impl EdgeServer {
             return Err(text_response(401, "missing session lease token"));
         }
         let is_landing_hop = hop_idx == hdr_route.len() - 1;
-        if is_landing_hop {
-            self.check_landing_outbox()?;
+        if !is_landing_hop {
+            return Err(transit_forwarding_retired_response());
         }
-        let expected_landing = if is_landing_hop { self.cfg.node_id } else { 0 };
+        self.check_landing_outbox()?;
         let admitted = self
             .gate
-            .admit(&lease_token, expected_landing)
+            .admit(&lease_token, self.cfg.node_id)
             .await
             .map_err(|e| admission_error_response(&e))?;
         let signed_route = admitted.claims().route_chain.clone();
@@ -2623,27 +2651,24 @@ impl EdgeServer {
         if hop_idx >= signed_route.len() || signed_route[hop_idx].node_id != self.cfg.node_id {
             return Err(text_response(403, "route hop node mismatch"));
         }
-        if !is_landing_hop
-            && !self.has_role(ROLE_TRANSIT)
-            && !self.has_role(ROLE_INGRESS_RELAY)
-        {
-            return Err(text_response(403, "transit/ingress role not enabled"));
-        }
-        if is_landing_hop && !self.has_role(ROLE_LANDING) && !self.has_role(ROLE_COMPAT) {
+        if !self.has_role(ROLE_LANDING) && !self.has_role(ROLE_COMPAT) {
             return Err(text_response(403, "landing/compat role not enabled"));
         }
         Ok((admitted, lease_token, signed_route, hop_idx))
     }
 
-    // ---------- /edge/v1/execute (Transit + Landing) ----------
+    // ---------- /edge/v1/execute (Landing only; intermediate transit retired) ----------
 
     async fn handle_tunnel_execute(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
         let headers = req.headers().clone();
-        let (admitted, lease_tok, signed_route, hop_idx) =
+        let (admitted, _lease_tok, signed_route, hop_idx) =
             match self.authenticate_tunnel_hop(&headers).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+        if hop_idx < signed_route.len() - 1 {
+            return transit_forwarding_retired_response();
+        }
         let up_method = match single_header_opt(&headers, HEADER_UPSTREAM_METHOD) {
             Ok(Some(m)) if !m.is_empty() => m,
             Ok(_) => "POST".into(),
@@ -2654,26 +2679,6 @@ impl EdgeServer {
             Ok(_) => return text_response(400, "missing X-Berth-Upstream-URL"),
             Err(resp) => return resp,
         };
-
-        if hop_idx < signed_route.len() - 1 {
-            let body = req.into_body().boxed();
-            return match self
-                .next_hop_dispatch(
-                    &signed_route,
-                    hop_idx,
-                    TUNNEL_EXECUTE_PATH,
-                    &lease_tok,
-                    &up_method,
-                    &up_url,
-                    &headers,
-                    body,
-                )
-                .await
-            {
-                Ok(resp) => stream_incoming_with_revocation(resp, admitted),
-                Err(e) => text_response(502, format!("transit hop failed: {e}")),
-            };
-        }
 
         // Landing hop: already authenticated & admitted BEFORE reading request body!
         let body_bytes = match tokio::time::timeout(
@@ -3209,38 +3214,23 @@ impl EdgeServer {
         resp_builder.body(channel_body(rx)).unwrap()
     }
 
-    // ---------- /edge/v1/connect (Transit + Landing) ----------
+    // ---------- /edge/v1/connect (Landing only; intermediate transit retired) ----------
 
     async fn handle_tunnel_connect(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
         let headers = req.headers().clone();
-        let (admitted, lease_tok, signed_route, hop_idx) =
+        let (admitted, _lease_tok, signed_route, hop_idx) =
             match self.authenticate_tunnel_hop(&headers).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+        if hop_idx < signed_route.len() - 1 {
+            return transit_forwarding_retired_response();
+        }
         let connect_target = match single_header_opt(&headers, HEADER_CONNECT_TARGET) {
             Ok(Some(t)) if !t.is_empty() => t,
             Ok(_) => return text_response(400, "missing X-Berth-Connect-Target"),
             Err(resp) => return resp,
         };
-        if hop_idx < signed_route.len() - 1 {
-            return match self
-                .next_hop_dispatch(
-                    &signed_route,
-                    hop_idx,
-                    TUNNEL_CONNECT_PATH,
-                    &lease_tok,
-                    "CONNECT",
-                    &connect_target,
-                    &headers,
-                    req.into_body().boxed(),
-                )
-                .await
-            {
-                Ok(resp) => stream_incoming_with_revocation(resp, admitted),
-                Err(e) => text_response(502, format!("transit connect hop failed: {e}")),
-            };
-        }
 
         let start = Instant::now();
         let claims = admitted.claims().clone();
@@ -3367,38 +3357,23 @@ impl EdgeServer {
             .unwrap()
     }
 
-    // ---------- /edge/v1/ws-bridge (Transit + Landing) ----------
+    // ---------- /edge/v1/ws-bridge (Landing only; intermediate transit retired) ----------
 
     async fn handle_tunnel_ws_bridge(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
         let headers = req.headers().clone();
-        let (admitted, lease_tok, signed_route, hop_idx) =
+        let (admitted, _lease_tok, signed_route, hop_idx) =
             match self.authenticate_tunnel_hop(&headers).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+        if hop_idx < signed_route.len() - 1 {
+            return transit_forwarding_retired_response();
+        }
         let mut up_url = match single_header_opt(&headers, HEADER_UPSTREAM_URL) {
             Ok(Some(u)) if !u.is_empty() => u,
             Ok(_) => return text_response(400, "missing X-Berth-Upstream-URL"),
             Err(resp) => return resp,
         };
-        if hop_idx < signed_route.len() - 1 {
-            return match self
-                .next_hop_dispatch(
-                    &signed_route,
-                    hop_idx,
-                    TUNNEL_WS_BRIDGE_PATH,
-                    &lease_tok,
-                    "GET",
-                    &up_url,
-                    &headers,
-                    req.into_body().boxed(),
-                )
-                .await
-            {
-                Ok(resp) => stream_incoming_with_revocation_mode(resp, admitted, true),
-                Err(e) => text_response(502, format!("transit ws hop failed: {e}")),
-            };
-        }
 
         let start = Instant::now();
         let claims = admitted.claims().clone();
@@ -4875,6 +4850,107 @@ impl IncomingFrameReader {
     }
 }
 
+fn transit_forwarding_retired_response() -> Response<EdgeBody> {
+    json_response(
+        410,
+        &serde_json::json!({
+            "error": {
+                "code": "transit_forwarding_retired",
+                "message": "intermediate Berth transit forwarding is retired; ingress must route directly to landing via HarborFabric"
+            }
+        }),
+    )
+}
+
+/// Applies an authoritative Central [`HeartbeatResult`] snapshot onto runtime edge state with
+/// explicit empty-collection clear semantics (`Option<Vec<...>>`):
+/// - `Some(vec![])` for `probe_targets` clears all obsolete probe targets.
+/// - `Some(vec![])` for `node_roles` clears all obsolete roles (e.g., retired `transit`).
+/// - Authoritative `peer_roles` or `probe_targets` replaces `allowed_hub_node_ids` even when empty
+///   so retired hubs are removed instead of sticking forever.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_heartbeat_config_snapshot(
+    node_id: i64,
+    node_name: &str,
+    dial_addr: &str,
+    explicit_hub_ids: &[i64],
+    fabric_hub_ids: &[i64],
+    srv: &EdgeServer,
+    prober: &PeerProber,
+    rev_hub: Option<&ReverseTunnelHub>,
+    rev_client: Option<&ReverseTunnelClient>,
+    res: HeartbeatResult,
+) {
+    let limits_map = res.grant_limits.map(|raw_limits| {
+        raw_limits
+            .into_iter()
+            .map(|gl| {
+                (
+                    gl.grant_id,
+                    crate::admission::GrantLimits {
+                        max_concurrency: gl.max_concurrency,
+                        max_rpm: gl.max_rpm,
+                    },
+                )
+            })
+            .collect()
+    });
+    if let Err(e) = srv
+        .gate()
+        .update_snapshot_and_grant_limits(res.revocation_snapshot, limits_map)
+    {
+        warn!("berth-edge[{node_name}] snapshot update warning: {e}");
+    }
+
+    let authoritative_hub_snapshot = res.peer_roles.is_some()
+        || res.probe_targets.is_some()
+        || !explicit_hub_ids.is_empty()
+        || !fabric_hub_ids.is_empty();
+    if let Some(c) = rev_client
+        && authoritative_hub_snapshot
+    {
+        let probe_slice = res.probe_targets.as_deref().unwrap_or(&[]);
+        let allowed_hubs = derive_allowed_hub_node_ids(
+            node_id,
+            dial_addr,
+            explicit_hub_ids,
+            fabric_hub_ids,
+            res.peer_roles.as_ref(),
+            probe_slice,
+        );
+        c.update_allowed_hub_node_ids(allowed_hubs);
+    }
+
+    if let Some(targets) = res.probe_targets {
+        prober.update_targets(targets);
+    }
+
+    if let Some(raw_keys) = res.peer_public_keys {
+        let mut parsed = HashMap::new();
+        for (id, raw) in raw_keys {
+            if let Ok(pk) = parse_ed25519_public_key(&raw) {
+                parsed.insert(id, pk);
+            }
+        }
+        if let Some(h) = rev_hub {
+            h.update_peer_keys(parsed.clone());
+        }
+        if let Some(c) = rev_client {
+            c.update_peer_keys(parsed);
+        }
+    }
+
+    if let Some(roles) = res.node_roles {
+        let prev = srv.roles();
+        if srv.apply_runtime_roles(roles) {
+            info!(
+                "berth-edge[{node_name}] runtime roles updated: {prev:?} -> {:?}",
+                srv.roles()
+            );
+        }
+    }
+}
+
 /// Converts a Central `409 cage_rebind_required` failover reply into a client-facing
 /// `FailoverAction::RebindRequired` ONLY when Central actually offers an alternative
 /// cross-cohort target (`recommended_cohort.is_some()`). When no healthy alternative
@@ -5299,5 +5375,221 @@ mod failover_tests {
 
         let _ = stop_tx.send(true);
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn intermediate_transit_forwarding_commands_return_410_gone() {
+        use crate::proto::{RevocationSnapshot, sign_lease, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let now = now_unix();
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), None, None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
+        gate.update_snapshot(snap).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.node_id = 2;
+        cfg.node_name = "retired-transit-2".into();
+        cfg.roles = vec!["transit".into(), ROLE_LANDING.into()];
+        cfg.apply_defaults();
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, None, Arc::clone(&gate), None, None, exec, guard);
+
+        let srv_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&srv);
+            async move { s.serve_listener(srv_ln, stop_rx).await }
+        });
+
+        let route = vec![
+            RouteHop {
+                node_id: 1,
+                node_name: "po0-gz".into(),
+                role: "ingress_relay".into(),
+                addr: "127.0.0.1:1".into(),
+                link_class: "direct".into(),
+            },
+            RouteHop {
+                node_id: 2,
+                node_name: "retired-transit-2".into(),
+                role: "transit".into(),
+                addr: srv_addr.to_string(),
+                link_class: "iplc".into(),
+            },
+            RouteHop {
+                node_id: 3,
+                node_name: "hyonix-la".into(),
+                role: "landing".into(),
+                addr: "127.0.0.1:3".into(),
+                link_class: "direct".into(),
+            },
+        ];
+        let claims = SessionLeaseClaims {
+            lease_id: "l-transit".into(),
+            jti: "j-transit".into(),
+            user_id: 1,
+            api_key_id: 1,
+            work_session_id: 1,
+            platform: "openai".into(),
+            account_id: 1,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 1,
+            landing_node_id: 3,
+            route_chain: route.clone(),
+            cohort_timezone: String::new(),
+            cohort_country_code: String::new(),
+            cohort_locale: String::new(),
+            rev_seq: 1,
+            lease_epoch: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let lease_tok = sign_lease(&sk, "k1", &claims).unwrap();
+        let route_hdr = encode_route_header(&route).unwrap();
+
+        for path in [TUNNEL_EXECUTE_PATH, TUNNEL_CONNECT_PATH, TUNNEL_WS_BRIDGE_PATH] {
+            let mut stream = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {srv_addr}\r\nX-Berth-Route: {route_hdr}\r\nX-Berth-Hop-Index: 1\r\nX-Berth-Lease: {lease_tok}\r\nX-Berth-Upstream-URL: https://api.openai.com/v1/responses\r\nX-Berth-Connect-Target: api.openai.com:443\r\nContent-Length: 0\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                resp.starts_with("HTTP/1.1 410") && resp.contains("transit_forwarding_retired"),
+                "expected 410 transit_forwarding_retired for {path}, got: {resp}"
+            );
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[test]
+    fn empty_collection_heartbeat_snapshot_clears_obsolete_roles_probes_and_hubs() {
+        use crate::prober::ProbeTarget;
+        use crate::proto::{RevocationSnapshot, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let now = now_unix();
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), None, None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.node_id = 10;
+        cfg.node_name = "node-10".into();
+        cfg.roles = vec!["transit".into(), ROLE_LANDING.into()];
+        cfg.apply_defaults();
+
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, None, Arc::clone(&gate), None, None, exec, guard);
+        let prober = PeerProber::new(10, None, Duration::from_secs(20));
+        let rev_client = ReverseTunnelClient::new(10, sk.clone(), "hub.example.com:19445".into(), HashMap::new());
+
+        // 1) Seed non-empty roles, probe targets, and allowed hubs.
+        prober.update_targets(vec![ProbeTarget {
+            node_id: 5,
+            node_name: "hyonix-hk".into(),
+            addr: "103.131.130.148:19443".into(),
+            roles: vec!["ingress_relay".into()],
+        }]);
+        rev_client.update_allowed_hub_node_ids(HashSet::from([5]));
+        assert_eq!(srv.roles(), vec!["transit", "landing"]);
+        assert_eq!(prober.targets().len(), 1);
+        assert_eq!(rev_client.allowed_hub_node_ids(), HashSet::from([5]));
+
+        // 2) Omitted fields (`None`) MUST preserve existing state.
+        apply_heartbeat_config_snapshot(
+            10,
+            "node-10",
+            "hub.example.com:19445",
+            &[],
+            &[],
+            &srv,
+            &prober,
+            None,
+            Some(&rev_client),
+            HeartbeatResult {
+                revocation_snapshot: snap.clone(),
+                node_roles: None,
+                probe_targets: None,
+                peer_public_keys: None,
+                peer_roles: None,
+                grant_limits: None,
+            },
+        );
+        assert_eq!(srv.roles(), vec!["transit", "landing"]);
+        assert_eq!(prober.targets().len(), 1);
+        assert_eq!(rev_client.allowed_hub_node_ids(), HashSet::from([5]));
+
+        // 3) Authoritative empty collections (`Some(vec![])`) MUST clear obsolete roles, probes, and retired hubs!
+        let mut snap2 = snap;
+        snap2.seq = 2;
+        sign_revocation_snapshot(&sk, "k1", &mut snap2).unwrap();
+        apply_heartbeat_config_snapshot(
+            10,
+            "node-10",
+            "hub.example.com:19445",
+            &[],
+            &[],
+            &srv,
+            &prober,
+            None,
+            Some(&rev_client),
+            HeartbeatResult {
+                revocation_snapshot: snap2,
+                node_roles: Some(vec![]),
+                probe_targets: Some(vec![]),
+                peer_public_keys: Some(HashMap::new()),
+                peer_roles: Some(HashMap::new()),
+                grant_limits: Some(vec![]),
+            },
+        );
+        assert!(
+            srv.roles().is_empty(),
+            "authoritative empty node_roles MUST clear obsolete roles"
+        );
+        assert!(
+            prober.targets().is_empty(),
+            "authoritative empty probe_targets MUST clear obsolete probe targets"
+        );
+        assert!(
+            rev_client.has_authoritative_allowed_hubs() && rev_client.allowed_hub_node_ids().is_empty(),
+            "authoritative empty hub snapshot MUST clear retired hubs"
+        );
     }
 }

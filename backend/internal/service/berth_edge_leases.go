@@ -120,6 +120,8 @@ type WorkSessionLeaseRecord struct {
 	GrantID            int64                `json:"grant_id"`
 	LandingNodeID      int64                `json:"landing_node_id"`
 	IngressNodeID      int64                `json:"ingress_node_id"`
+	ServiceTag         string               `json:"service_tag,omitempty"`
+	TrafficClass       string               `json:"traffic_class,omitempty"`
 	RouteChain         []edgeproto.RouteHop `json:"route_chain"`
 	CohortTimezone     string               `json:"cohort_timezone"`
 	CohortCountryCode  string               `json:"cohort_country_code"`
@@ -206,6 +208,8 @@ type MintedLeaseResponse struct {
 	ZoneSource    string               `json:"zone_source"`
 	IngressNode   *EdgeNode            `json:"ingress_node,omitempty"`
 	LandingNode   *EdgeNode            `json:"landing_node,omitempty"`
+	ServiceTag    string               `json:"service_tag,omitempty"`
+	TrafficClass  string               `json:"traffic_class,omitempty"`
 	RouteChain    []edgeproto.RouteHop `json:"route_chain"`
 	Cage          MintedLeaseCage      `json:"cage"`
 	Zone          *MintedLeaseZonePlan `json:"zone,omitempty"`
@@ -812,11 +816,12 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		clientZoneSlug = zoneRes.Zone.Slug
 	}
 
-	// Select best zone entry node and compute end-to-end Dijkstra route_chain.
+	// Select best active public zone entry node and build logical (ingress -> landing) intent.
+	// HarborFabric (`fabricd`) owns physical multi-hop convergence and carrier redlines.
 	liveTunnels := s.liveTunnelsSnapshot(in.LiveReverseTunnels)
 	ingressNode, routeChain, _, err := s.zones.SelectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNode.ID, liveTunnels, in.EntryRTTMs)
 	if err != nil && clientZoneID > 0 {
-		// Fall back to any non-centre entry if resolved zone has no reachable entry node.
+		// Fall back to any non-centre public entry if resolved zone has no reachable entry node.
 		ingressNode, routeChain, _, err = s.zones.SelectBestIngressAndRouteWithRTT(ctx, 0, landingNode.ID, liveTunnels, in.EntryRTTMs)
 	}
 	if err != nil {
@@ -915,6 +920,8 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		GrantID:            in.GrantID,
 		LandingNodeID:      landingNode.ID,
 		IngressNodeID:      ingressNode.ID,
+		ServiceTag:         edgeproto.DefaultFabricServiceTag,
+		TrafficClass:       edgeproto.DefaultFabricTrafficClass,
 		RouteChain:         routeChain,
 		CohortTimezone:     cohortTZ,
 		CohortCountryCode:  cohortCC,
@@ -989,6 +996,14 @@ func buildMintedLeaseResponse(
 		zonePlan.LandingNodeID = landingNode.ID
 		zonePlan.LandingNodeName = landingNode.Name
 	}
+	serviceTag := strings.TrimSpace(rec.ServiceTag)
+	if serviceTag == "" {
+		serviceTag = edgeproto.DefaultFabricServiceTag
+	}
+	trafficClass := strings.TrimSpace(rec.TrafficClass)
+	if trafficClass == "" {
+		trafficClass = edgeproto.DefaultFabricTrafficClass
+	}
 	acceptLang := DeriveGeoIdentity(rec.CohortCountryCode, rec.CohortTimezone).AcceptLanguage
 	return &MintedLeaseResponse{
 		LeaseID:       rec.LeaseID,
@@ -1005,6 +1020,8 @@ func buildMintedLeaseResponse(
 		ZoneSource:    zoneSource,
 		IngressNode:   redactEdgeNodeForTenant(ingressNode, true),
 		LandingNode:   redactEdgeNodeForTenant(landingNode, false),
+		ServiceTag:    serviceTag,
+		TrafficClass:  trafficClass,
 		RouteChain:    rec.RouteChain,
 		Cage: MintedLeaseCage{
 			CageID:         rec.CageID,
@@ -1021,6 +1038,14 @@ func buildMintedLeaseResponse(
 }
 
 func (s *BerthEdgeLeaseService) signRecord(rec WorkSessionLeaseRecord, now time.Time) (string, error) {
+	serviceTag := strings.TrimSpace(rec.ServiceTag)
+	if serviceTag == "" {
+		serviceTag = edgeproto.DefaultFabricServiceTag
+	}
+	trafficClass := strings.TrimSpace(rec.TrafficClass)
+	if trafficClass == "" {
+		trafficClass = edgeproto.DefaultFabricTrafficClass
+	}
 	claims := edgeproto.SessionLeaseClaims{
 		LeaseID:           rec.LeaseID,
 		JTI:               uuid.NewString(),
@@ -1034,6 +1059,8 @@ func (s *BerthEdgeLeaseService) signRecord(rec WorkSessionLeaseRecord, now time.
 		GrantID:           rec.GrantID,
 		IngressNodeID:     rec.IngressNodeID,
 		LandingNodeID:     rec.LandingNodeID,
+		ServiceTag:        serviceTag,
+		TrafficClass:      trafficClass,
 		RouteChain:        rec.RouteChain,
 		CohortTimezone:    rec.CohortTimezone,
 		CohortCountryCode: rec.CohortCountryCode,

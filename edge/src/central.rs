@@ -90,8 +90,10 @@ pub struct GrantLimitDto {
 #[derive(Debug, Clone)]
 pub struct HeartbeatResult {
     pub revocation_snapshot: RevocationSnapshot,
-    pub node_roles: Vec<String>,
-    pub probe_targets: Vec<ProbeTarget>,
+    /// `Some(vec![])` means Central authoritatively cleared all roles; `None` means omitted.
+    pub node_roles: Option<Vec<String>>,
+    /// `Some(vec![])` means Central authoritatively cleared all probe targets; `None` means omitted.
+    pub probe_targets: Option<Vec<ProbeTarget>>,
     pub peer_public_keys: Option<HashMap<i64, String>>,
     pub peer_roles: Option<HashMap<i64, Vec<String>>>,
     pub grant_limits: Option<Vec<GrantLimitDto>>,
@@ -306,7 +308,7 @@ impl CentralClient {
         #[derive(Deserialize)]
         struct NodeInfo {
             #[serde(default)]
-            roles: Vec<String>,
+            roles: Option<Vec<String>>,
         }
         #[derive(Deserialize)]
         struct Data {
@@ -314,7 +316,7 @@ impl CentralClient {
             node: Option<NodeInfo>,
             revocation_snapshot: Option<RevocationSnapshot>,
             #[serde(default)]
-            probe_targets: Vec<ProbeTarget>,
+            probe_targets: Option<Vec<ProbeTarget>>,
             #[serde(default)]
             peer_public_keys: Option<HashMap<i64, String>>,
             #[serde(default)]
@@ -331,7 +333,7 @@ impl CentralClient {
             .data
             .revocation_snapshot
             .ok_or_else(|| anyhow::anyhow!("heartbeat missing revocation_snapshot"))?;
-        let roles = env.data.node.map(|n| n.roles).unwrap_or_default();
+        let roles = env.data.node.and_then(|n| n.roles);
         Ok(HeartbeatResult {
             revocation_snapshot: snap,
             node_roles: roles,

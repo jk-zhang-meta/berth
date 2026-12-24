@@ -24,6 +24,8 @@ type ProbeTokenClaims struct {
 	ProxyID       int64      `json:"proxy_id,omitempty"`
 	IngressNodeID int64      `json:"ingress_node_id"`
 	LandingNodeID int64      `json:"landing_node_id"`
+	ServiceTag    string     `json:"service_tag,omitempty"`
+	TrafficClass  string     `json:"traffic_class,omitempty"`
 	RouteChain    []RouteHop `json:"route_chain"`
 	ProbeTarget   string     `json:"probe_target"`
 	IssuedAt      int64      `json:"iat"`
