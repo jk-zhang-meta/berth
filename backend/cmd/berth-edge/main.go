@@ -317,10 +317,10 @@ func runHeartbeatLoop(
 			if res.GrantLimits != nil {
 				srv.Gate().ReplaceGrantLimits(res.GrantLimits)
 			}
-			if len(res.ProbeTargets) > 0 {
+			if res.ProbeTargets != nil {
 				prober.UpdateTargets(res.ProbeTargets)
 			}
-			if len(res.NodeRoles) > 0 {
+			if res.NodeRoles != nil {
 				prev := srv.Roles()
 				if srv.ApplyRuntimeRoles(res.NodeRoles) {
 					log.Printf("berth-edge[%s] runtime roles hot-updated: %v -> %v", cfg.NodeName, prev, srv.Roles())

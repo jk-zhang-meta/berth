@@ -1567,16 +1567,13 @@ pub fn derive_allowed_hub_node_ids(
         }
     }
     if let Some(roles_map) = peer_roles {
-        let by_roles: HashSet<i64> = roles_map
+        return roles_map
             .iter()
             .filter(|&(&id, roles)| {
                 id > 0 && id != self_node_id && roles.iter().any(|r| is_hub_capable_role(r))
             })
             .map(|(&id, _)| id)
             .collect();
-        if !by_roles.is_empty() {
-            return by_roles;
-        }
     }
     if probe_targets.is_empty() {
         return HashSet::new();
@@ -1798,6 +1795,21 @@ mod tests {
         let role_allowed =
             derive_allowed_hub_node_ids(10, "hub.example.com:19445", &[], &[], Some(&roles_map), &targets);
         assert_eq!(role_allowed, HashSet::from([5]));
+
+        // 6) Authoritative empty peer_roles map clears allowed hubs instead of falling back to probe_targets.
+        let retired_empty_roles: HashMap<i64, Vec<String>> = HashMap::new();
+        let cleared = derive_allowed_hub_node_ids(
+            10,
+            "103.131.130.148:19445",
+            &[],
+            &[],
+            Some(&retired_empty_roles),
+            &targets,
+        );
+        assert!(
+            cleared.is_empty(),
+            "authoritative empty peer_roles map must not fall back to probe_targets inference"
+        );
     }
 
     #[tokio::test]

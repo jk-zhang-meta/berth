@@ -23,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
@@ -1093,6 +1093,13 @@ impl DialedTcp {
     }
 }
 
+#[derive(Debug, Clone)]
+struct Brt2ServiceLeaseState {
+    request: RegisterTrunkServiceRequest,
+    ttl_secs: u64,
+    next_renew_at: Instant,
+}
+
 /// Thin Berth adapter around the shared [`fabric_client::FabricClient`] SDK.
 ///
 /// Delegates UDS connection, `AppTenant` registration, background heartbeats, restart recovery,
@@ -1105,10 +1112,14 @@ pub struct FabricBridge {
     rpc_timeout: Duration,
     sdk: RwLock<Option<SdkFabricClient>>,
     connect_lock: Mutex<()>,
+    service_sync_lock: Mutex<()>,
     service_leases: Mutex<HashMap<String, ServiceLease>>,
     desired_services: Mutex<HashMap<String, ServiceSpec>>,
     proto_client: Option<RawProtoClient>,
     brt2_service_ids: RwLock<HashMap<String, String>>,
+    brt2_services: Mutex<HashMap<String, Brt2ServiceLeaseState>>,
+    service_sync_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     shutting_down: AtomicBool,
 }
 
@@ -1200,6 +1211,7 @@ impl FabricBridge {
         #[cfg(not(unix))]
         let proto_client: Option<RawProtoClient> = None;
 
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let bridge = Arc::new(Self {
             config: fabric_cfg,
             identity,
@@ -1207,15 +1219,19 @@ impl FabricBridge {
             rpc_timeout: rpc_timeout.max(Duration::from_millis(50)),
             sdk: RwLock::new(None),
             connect_lock: Mutex::new(()),
+            service_sync_lock: Mutex::new(()),
             service_leases: Mutex::new(HashMap::new()),
             desired_services: Mutex::new(HashMap::new()),
             proto_client,
             brt2_service_ids: RwLock::new(HashMap::new()),
+            brt2_services: Mutex::new(HashMap::new()),
+            service_sync_notify: Arc::new(Notify::new()),
+            shutdown_tx,
             shutting_down: AtomicBool::new(false),
         });
 
-        // Best-effort initial SDK connect; if fabricd is starting up, ensure_sdk() reconnects
-        // lazily on first dial/register while keeping managed traffic fail-closed.
+        // Best-effort initial SDK connect; if fabricd is starting up, the background supervisor
+        // and lazy ensure_sdk() reconnect automatically while keeping managed traffic fail-closed.
         match tokio::time::timeout(bridge.rpc_timeout, bridge.ensure_sdk()).await {
             Ok(Ok(_)) => {
                 info!(
@@ -1242,7 +1258,196 @@ impl FabricBridge {
             }
         }
 
+        tokio::spawn(Self::run_service_supervisor(
+            Arc::downgrade(&bridge),
+            shutdown_rx,
+        ));
+
         Some(bridge)
+    }
+
+    async fn run_service_supervisor(weak: Weak<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        let mut retry_backoff = Duration::from_millis(200);
+        let max_backoff = Duration::from_secs(10);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let Some(bridge) = weak.upgrade() else {
+                return;
+            };
+            if bridge.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+
+            let pending_any = bridge.reconcile_pending_sdk_services().await;
+            let next_brt2_delay = bridge.renew_due_brt2_services().await;
+
+            let sleep_for = if pending_any {
+                let d = retry_backoff.min(bridge.identity.heartbeat_interval.max(Duration::from_millis(50)));
+                retry_backoff = (retry_backoff * 2).min(max_backoff);
+                next_brt2_delay.map_or(d, |b| d.min(b))
+            } else {
+                retry_backoff = Duration::from_millis(200);
+                next_brt2_delay.unwrap_or(Duration::from_secs(30))
+            };
+
+            let notify = Arc::clone(&bridge.service_sync_notify);
+            drop(bridge);
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = notify.notified() => {
+                    retry_backoff = Duration::from_millis(200);
+                }
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+    }
+
+    async fn reconcile_pending_sdk_services(&self) -> bool {
+        let _sync_guard = self.service_sync_lock.lock().await;
+        let missing: Vec<ServiceSpec> = {
+            let desired = self.desired_services.lock().await;
+            let leases = self.service_leases.lock().await;
+            desired
+                .iter()
+                .filter(|(tag, _)| !leases.contains_key(*tag))
+                .map(|(_, spec)| spec.clone())
+                .collect()
+        };
+        if missing.is_empty() {
+            return false;
+        }
+        let sdk = match tokio::time::timeout(self.rpc_timeout, self.ensure_sdk()).await {
+            Ok(Ok(sdk)) => sdk,
+            Ok(Err(err)) => {
+                debug!(
+                    pending_count = missing.len(),
+                    error = %err,
+                    "deferred pending HarborFabric terminal service registration retry; fabricd unavailable"
+                );
+                return true;
+            }
+            Err(_) => {
+                debug!(
+                    pending_count = missing.len(),
+                    "timed out connecting to fabricd while retrying pending terminal service registrations"
+                );
+                return true;
+            }
+        };
+
+        let mut still_pending = false;
+        for spec in missing {
+            if self.service_leases.lock().await.contains_key(&spec.service_tag) {
+                continue;
+            }
+            match tokio::time::timeout(self.rpc_timeout, sdk.register_service(spec.clone())).await {
+                Ok(Ok(lease)) => {
+                    info!(
+                        service_tag = %spec.service_tag,
+                        service_id = %lease.service_id(),
+                        "registered deferred HarborFabric terminal service"
+                    );
+                    self.service_leases
+                        .lock()
+                        .await
+                        .insert(spec.service_tag, lease);
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        service_tag = %spec.service_tag,
+                        error = %err,
+                        "HarborFabric terminal service registration retry failed; will keep retrying"
+                    );
+                    still_pending = true;
+                }
+                Err(_) => {
+                    warn!(
+                        service_tag = %spec.service_tag,
+                        "HarborFabric terminal service registration retry timed out; will keep retrying"
+                    );
+                    still_pending = true;
+                }
+            }
+        }
+        still_pending
+    }
+
+    fn brt2_renew_interval(ttl_secs: u64) -> Duration {
+        let secs = (ttl_secs / 3).clamp(1, 20);
+        Duration::from_secs(secs)
+    }
+
+    async fn renew_due_brt2_services(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let due: Vec<(String, RegisterTrunkServiceRequest)> = {
+            let guard = self.brt2_services.lock().await;
+            if guard.is_empty() {
+                return None;
+            }
+            guard
+                .iter()
+                .filter(|(_, state)| state.next_renew_at <= now)
+                .map(|(tag, state)| (tag.clone(), state.request.clone()))
+                .collect()
+        };
+
+        if let Some(ref raw) = self.proto_client {
+            for (tag, req) in due {
+                let mut scoped_req = req.clone();
+                scoped_req.tenant_id = self.identity.tenant_id.clone();
+                scoped_req.business_id = self.identity.business_id.clone();
+                match tokio::time::timeout(self.rpc_timeout, raw.register_trunk_service(&scoped_req))
+                    .await
+                {
+                    Ok(Ok(resp)) => {
+                        let ttl_secs = resp.ttl_secs.max(3);
+                        self.brt2_service_ids
+                            .write()
+                            .await
+                            .insert(resp.service_tag.clone(), resp.service_id.clone());
+                        if let Some(state) = self.brt2_services.lock().await.get_mut(&tag) {
+                            state.ttl_secs = ttl_secs;
+                            state.next_renew_at =
+                                Instant::now() + Self::brt2_renew_interval(ttl_secs);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!(
+                            service_tag = %tag,
+                            error = %err,
+                            "HarborFabric BRT2 trunk service lease renewal failed; retrying shortly"
+                        );
+                        if let Some(state) = self.brt2_services.lock().await.get_mut(&tag) {
+                            state.next_renew_at = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                    Err(_) => {
+                        warn!(
+                            service_tag = %tag,
+                            "HarborFabric BRT2 trunk service lease renewal timed out; retrying shortly"
+                        );
+                        if let Some(state) = self.brt2_services.lock().await.get_mut(&tag) {
+                            state.next_renew_at = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                }
+            }
+        }
+
+        let guard = self.brt2_services.lock().await;
+        let now_after = Instant::now();
+        guard
+            .values()
+            .map(|s| s.next_renew_at.saturating_duration_since(now_after))
+            .min()
     }
 
     pub fn tenant_id(&self) -> &str {
@@ -1297,15 +1502,36 @@ impl FabricBridge {
         let client = SdkFabricClient::connect(self.identity.clone()).await?;
         *self.sdk.write().await = Some(client.clone());
 
-        let pending_specs: Vec<ServiceSpec> =
-            self.desired_services.lock().await.values().cloned().collect();
+        let pending_specs: Vec<ServiceSpec> = {
+            let desired = self.desired_services.lock().await;
+            let leases = self.service_leases.lock().await;
+            desired
+                .iter()
+                .filter(|(tag, _)| !leases.contains_key(*tag))
+                .map(|(_, spec)| spec.clone())
+                .collect()
+        };
+        let mut had_failed_replay = false;
         for spec in pending_specs {
-            if let Ok(lease) = client.register_service(spec.clone()).await {
-                self.service_leases
-                    .lock()
-                    .await
-                    .insert(spec.service_tag, lease);
+            match client.register_service(spec.clone()).await {
+                Ok(lease) => {
+                    self.service_leases
+                        .lock()
+                        .await
+                        .insert(spec.service_tag, lease);
+                }
+                Err(err) => {
+                    warn!(
+                        service_tag = %spec.service_tag,
+                        error = %err,
+                        "replaying pending HarborFabric service registration failed; supervisor will retry"
+                    );
+                    had_failed_replay = true;
+                }
             }
+        }
+        if had_failed_replay {
+            self.service_sync_notify.notify_one();
         }
         Ok(client)
     }
@@ -1324,12 +1550,25 @@ impl FabricBridge {
 
     /// Registers a terminal-local service directly via [`fabric_client::FabricClient::register_service`].
     pub async fn register_service(&self, spec: ServiceSpec) -> Result<ServiceLease, FabricError> {
+        let _sync_guard = self.service_sync_lock.lock().await;
         self.desired_services
             .lock()
             .await
             .insert(spec.service_tag.clone(), spec.clone());
-        let sdk = self.ensure_sdk().await?;
-        sdk.register_service(spec).await
+        let sdk = match self.ensure_sdk().await {
+            Ok(sdk) => sdk,
+            Err(err) => {
+                self.service_sync_notify.notify_one();
+                return Err(err);
+            }
+        };
+        match sdk.register_service(spec).await {
+            Ok(lease) => Ok(lease),
+            Err(err) => {
+                self.service_sync_notify.notify_one();
+                Err(err)
+            }
+        }
     }
 
     /// Queries local physical carrier quota status via the shared SDK (`GET /v1/status`).
@@ -1480,6 +1719,14 @@ impl FabricBridge {
         &self,
         req: &RegisterTrunkServiceRequest,
     ) -> Result<(), FabricTrunkError> {
+        self.record_desired_trunk_service_internal(req, true).await
+    }
+
+    async fn record_desired_trunk_service_internal(
+        &self,
+        req: &RegisterTrunkServiceRequest,
+        notify_supervisor: bool,
+    ) -> Result<(), FabricTrunkError> {
         req.validate()
             .map_err(|reason| FabricTrunkError::SecurityViolation { reason })?;
         if let TrunkLocalTarget::LoopbackTcp { addr } = req.local_target
@@ -1495,6 +1742,9 @@ impl FabricBridge {
                 .lock()
                 .await
                 .insert(spec.service_tag.clone(), spec);
+            if notify_supervisor {
+                self.service_sync_notify.notify_one();
+            }
         }
         Ok(())
     }
@@ -1517,21 +1767,44 @@ impl FabricBridge {
         &self,
         req: &RegisterTrunkServiceRequest,
     ) -> Result<RegisterTrunkServiceResponse, FabricTrunkError> {
-        self.record_desired_trunk_service(req).await?;
+        let _sync_guard = self.service_sync_lock.lock().await;
+        req.validate()
+            .map_err(|reason| FabricTrunkError::SecurityViolation { reason })?;
+        if let TrunkLocalTarget::LoopbackTcp { addr } = req.local_target
+            && !is_strict_loopback_socket_addr(addr)
+        {
+            return Err(FabricTrunkError::SecurityViolation {
+                reason: format!("refusing non-loopback trunk service local_target `{addr}`"),
+            });
+        }
 
         let is_passthrough = req
             .permitted_modes
             .contains(&TrunkProtectionMode::PassthroughSplice);
         if !is_passthrough && !req.one_shot {
             let spec = trunk_req_to_service_spec(req)?;
-            let sdk = self
-                .ensure_sdk()
+            let sdk = match self.ensure_sdk().await {
+                Ok(sdk) => sdk,
+                Err(e) => {
+                    self.desired_services
+                        .lock()
+                        .await
+                        .insert(spec.service_tag.clone(), spec);
+                    self.service_sync_notify.notify_one();
+                    return Err(FabricTrunkError::from_sdk_error(&e));
+                }
+            };
+            self.desired_services
+                .lock()
                 .await
-                .map_err(|e| FabricTrunkError::from_sdk_error(&e))?;
-            let lease = sdk
-                .register_service(spec)
-                .await
-                .map_err(|e| FabricTrunkError::from_sdk_error(&e))?;
+                .insert(spec.service_tag.clone(), spec.clone());
+            let lease = match sdk.register_service(spec).await {
+                Ok(lease) => lease,
+                Err(e) => {
+                    self.service_sync_notify.notify_one();
+                    return Err(FabricTrunkError::from_sdk_error(&e));
+                }
+            };
             let resp = RegisterTrunkServiceResponse {
                 service_id: lease.service_id().to_owned(),
                 service_tag: lease.service_tag().to_owned(),
@@ -1575,10 +1848,20 @@ impl FabricBridge {
             .map_err(|e| FabricTrunkError::from_sdk_error(&proto_error_to_fabric_error(e)))?;
 
         if !req.one_shot {
+            let ttl_secs = resp.ttl_secs.max(3);
             self.brt2_service_ids
                 .write()
                 .await
                 .insert(resp.service_tag.clone(), resp.service_id.clone());
+            self.brt2_services.lock().await.insert(
+                resp.service_tag.clone(),
+                Brt2ServiceLeaseState {
+                    request: req.clone(),
+                    ttl_secs,
+                    next_renew_at: Instant::now() + Self::brt2_renew_interval(ttl_secs),
+                },
+            );
+            self.service_sync_notify.notify_one();
         }
         Ok(resp)
     }
@@ -1814,7 +2097,21 @@ impl FabricBridge {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "POST /v1/trunk/accept timed out".into(),
             })?
-            .map_err(|e| FabricTrunkError::from_sdk_error(&proto_error_to_fabric_error(e)))?;
+            .map_err(|e| {
+                let mapped = FabricTrunkError::from_sdk_error(&proto_error_to_fabric_error(e));
+                if let FabricTrunkError::AuthorizedFallback { reason, .. } = &mapped {
+                    let lower = reason.to_ascii_lowercase();
+                    if lower.contains("service_not_found")
+                        || lower.contains("invalid_service")
+                        || lower.contains("service_expired")
+                    {
+                        if let Ok(mut ids) = self.brt2_service_ids.try_write() {
+                            ids.remove(&req.service_tag);
+                        }
+                    }
+                }
+                mapped
+            })?;
 
         if !is_valid_hex_256(&resp.channel_binding_hex) {
             let _ = raw.cancel_trunk_flow(&resp.flow_id).await;
@@ -2035,6 +2332,10 @@ impl FabricBridge {
     /// Gracefully releases all SDK service leases and stops the background heartbeat supervisor.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        self.service_sync_notify.notify_waiters();
+        self.brt2_services.lock().await.clear();
+        self.brt2_service_ids.write().await.clear();
         let leases: Vec<ServiceLease> = self
             .service_leases
             .lock()
@@ -2250,6 +2551,12 @@ fn proto_error_to_fabric_error(err: FabricClientError) -> FabricError {
                 FabricError::QuotaExhausted(detail)
             } else if status == 403 {
                 FabricError::RedlineDenied(detail)
+            } else if lower == "service_not_found"
+                || lower == "invalid_service"
+                || lower == "service_expired"
+                || lower == "unknown_service"
+            {
+                FabricError::Unavailable(detail)
             } else if status == 404
                 || lower == "no_legal_path"
                 || lower == "no_route"
@@ -2754,7 +3061,10 @@ mod tests {
 
     impl MockUdsFabric {
         async fn start() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            Self::start_in_dir(tempfile::tempdir().expect("tempdir")).await
+        }
+
+        async fn start_in_dir(dir: tempfile::TempDir) -> Self {
             let control_socket = dir.path().join("fabricd.sock");
             let data_socket = dir.path().join("trunk-data.sock");
             let control_ln = UnixListener::bind(&control_socket).expect("bind control uds");
@@ -3282,6 +3592,84 @@ mod tests {
         drop(direct_ok);
 
         direct_task.abort();
+        bridge.shutdown().await;
+    }
+
+    #[test]
+    fn service_not_found_404_is_recoverable_not_hard_deny() {
+        let err = proto_error_to_fabric_error(FabricClientError::Api {
+            status: 404,
+            code: "service_not_found".into(),
+            message: "brt2 service lease expired".into(),
+        });
+        assert!(
+            matches!(err, FabricError::Unavailable(_)),
+            "404 service_not_found must map to Unavailable, not NoLegalPath: {err:?}"
+        );
+        let trunk_err = FabricTrunkError::from_sdk_error(&err);
+        assert!(
+            !trunk_err.is_hard_deny(),
+            "404 service_not_found must trigger re-registration, never hard-deny: {trunk_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inbound_only_pending_service_retries_until_fabricd_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("fabricd.sock");
+
+        let mut cfg = FabricIntegrationConfig::default();
+        cfg.enabled = Some(true);
+        cfg.socket = sock_path.display().to_string();
+        cfg.trunk_enabled = true;
+
+        // Start FabricBridge BEFORE mock fabricd binds its UDS socket.
+        let bridge = FabricBridge::start_with_timing(
+            cfg,
+            42,
+            "landing-inbound-only",
+            Duration::from_millis(250),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("bridge starts even when fabricd is temporarily down");
+
+        let req = RegisterTrunkServiceRequest {
+            business_id: bridge.business_id().to_owned(),
+            tenant_id: String::new(),
+            service_tag: "berth.h2c".to_owned(),
+            local_target: TrunkLocalTarget::LoopbackTcp {
+                addr: SocketAddr::from(([127, 0, 0, 1], 19443)),
+            },
+            permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+            max_lanes: 4,
+            one_shot: false,
+            ttl_secs: 60,
+            authorization_ref: None,
+        };
+        bridge
+            .record_desired_trunk_service(&req)
+            .await
+            .expect("record desired service succeeds while offline");
+        assert!(bridge.active_trunk_service_id("berth.h2c").await.is_none());
+
+        // Bring mock fabricd online AFTER startup without calling any method on FabricBridge.
+        let _mock = MockUdsFabric::start_in_dir(dir).await;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut recovered = None;
+        while Instant::now() < deadline {
+            if let Some(id) = bridge.active_trunk_service_id("berth.h2c").await {
+                recovered = Some(id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            recovered.is_some(),
+            "background supervisor must automatically register pending inbound service once fabricd recovers"
+        );
         bridge.shutdown().await;
     }
 }

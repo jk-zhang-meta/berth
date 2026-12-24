@@ -1094,6 +1094,11 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
 		return nil, ErrEdgeLeaseRevoked
 	}
+	// Reject persisted legacy multi-hop routes (physical transit hops retired under HarborFabric
+	// two-layer peer separation) so the client cleanly remints a logical (ingress -> landing) lease.
+	if len(rec.RouteChain) > 2 {
+		return nil, ErrEdgeLeaseRevoked
+	}
 	now := time.Now()
 	if !rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt) {
 		return nil, ErrEdgeLeaseRevoked
@@ -2906,6 +2911,11 @@ func (m *MemoryEdgeLeaseStore) RenewLeaseRecord(_ context.Context, leaseID strin
 		return nil, ErrEdgeLeaseNotFound
 	}
 	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
+		return nil, ErrEdgeLeaseRevoked
+	}
+	// Reject persisted legacy multi-hop routes (physical transit hops retired under HarborFabric
+	// two-layer peer separation) so the client cleanly remints a logical (ingress -> landing) lease.
+	if len(rec.RouteChain) > 2 {
 		return nil, ErrEdgeLeaseRevoked
 	}
 	rec.LeaseEpoch++

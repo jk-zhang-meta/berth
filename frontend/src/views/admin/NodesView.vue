@@ -705,9 +705,9 @@ const deriveRoles = (
       roles.add(r)
     }
   }
-  if (connectMode !== 'reverse_tunnel' && isRelay) {
+  if (connectMode !== 'reverse_tunnel' && isRelay && publicAddr.trim() !== '') {
     roles.add('ingress_relay')
-    if (publicAddr.trim() !== '' && findZone(zoneId)?.default_mgmt_policy === 'entry_required') {
+    if (findZone(zoneId)?.default_mgmt_policy === 'entry_required') {
       roles.add('mgmt_entry')
     }
   }

@@ -238,8 +238,9 @@ func (c *CentralClient) HeartbeatFull(ctx context.Context, report HeartbeatRepor
 			}
 		}
 	}
-	if env.Data.Node != nil && len(env.Data.Node.Roles) > 0 {
-		res.NodeRoles = append([]string(nil), env.Data.Node.Roles...)
+	if env.Data.Node != nil && env.Data.Node.Roles != nil {
+		res.NodeRoles = make([]string, len(env.Data.Node.Roles))
+		copy(res.NodeRoles, env.Data.Node.Roles)
 	}
 	return res, nil
 }
