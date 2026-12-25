@@ -3591,6 +3591,7 @@ mod tests {
             grant_id: 0,
             ingress_node_id: 1,
             landing_node_id: 1,
+            service_tag: String::new(),
             route_chain: vec![],
             cohort_timezone: String::new(),
             cohort_country_code: String::new(),

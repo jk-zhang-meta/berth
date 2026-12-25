@@ -2458,6 +2458,7 @@ mod tests {
             grant_id: 1,
             ingress_node_id: 1,
             landing_node_id: 15,
+            service_tag: String::new(),
             route_chain: vec![],
             cohort_timezone: "Asia/Singapore".into(),
             cohort_country_code: "SG".into(),

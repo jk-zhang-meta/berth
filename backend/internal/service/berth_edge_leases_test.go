@@ -250,3 +250,111 @@ func TestBerthEdgeLeaseService_CoordinateFailoverAutoResolvesCandidatesFromStore
 	require.Equal(t, int64(24), foCross.RecommendedCohort.AccountID)
 	require.Equal(t, "America/Los_Angeles", foCross.RecommendedCohort.CohortTimezone)
 }
+
+func TestBerthEdgeLeaseService_RenewAllowsSignedBRT2HubHandoffAndRejectsLegacyDirectTransit(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, kid, err := LoadOrGenerateEdgeSigningKey("", filepath.Join(t.TempDir(), "k-brt2.pem"))
+	require.NoError(t, err)
+
+	revSeq := int64(1)
+	zoneStore := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	grantStore := NewMemoryLandingGrantStore(zoneStore, &revSeq)
+	grantSvc := NewBerthLandingGrantServiceWithStore(grantStore)
+	leaseStore := NewMemoryEdgeLeaseStore(&revSeq)
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(leaseStore, zoneSvc, grantSvc, pub, priv, kid)
+
+	zones, err := zoneSvc.ListZones(ctx)
+	require.NoError(t, err)
+	zoneBySlug := map[string]int64{}
+	for _, z := range zones {
+		zoneBySlug[z.Slug] = z.ID
+	}
+	po0GZ, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zoneBySlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	hySG, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", TunnelAddr: "178.173.239.234:19443", Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	legendSG, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "legend-sg", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+
+	now := time.Now()
+	_, err = zoneSvc.RecordHeartbeat(ctx, hySG.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: legendSG.ID, Reachable: true, RTTMs: 12, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: now.Unix()}},
+		LiveReverseTunnels: []int64{legendSG.ID},
+	}, now)
+	require.NoError(t, err)
+
+	grant, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: legendSG.ID, GranteeUserID: 42, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+
+	// 1. Mint + renew 3-hop signed BRT2 hub handoff lease for CN client -> MUST keep CN ingress & renew cleanly!
+	minted, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID:          42,
+		APIKeyID:        77,
+		WorkSessionID:   2001,
+		Platform:        "openai",
+		AccountID:       601,
+		CageID:          101,
+		CageEpoch:       1,
+		GrantID:         grant.ID,
+		LandingNodeID:   legendSG.ID,
+		PeerCountryCode: "CN",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "cn_mainland", minted.ClientZone)
+	require.Equal(t, po0GZ.ID, minted.IngressNode.ID)
+	require.Len(t, minted.RouteChain, 3)
+	require.Equal(t, []string{"po0-gz", "hyonix-sg", "legend-sg"}, []string{
+		minted.RouteChain[0].NodeName,
+		minted.RouteChain[1].NodeName,
+		minted.RouteChain[2].NodeName,
+	})
+	require.Equal(t, LinkClassReverseTunnel, minted.RouteChain[2].LinkClass)
+
+	renewed, err := leaseSvc.RenewLease(ctx, 42, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), renewed.LeaseEpoch)
+	require.Len(t, renewed.RouteChain, 3)
+
+	// 1b. If legend-sg reconnects to a different BRT2 hub (hyonix-la), renewal MUST return
+	// ErrEdgeLeaseRevoked so the client remints a fresh lease targeting the new active hub!
+	hyLA, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "hyonix-la", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://38.240.55.68:19443", TunnelAddr: "38.240.55.68:19443", Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	nowMove := time.Now().Add(time.Second)
+	_, err = zoneSvc.RecordHeartbeat(ctx, hySG.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{},
+		LiveReverseTunnels: []int64{},
+	}, nowMove)
+	require.NoError(t, err)
+	_, err = zoneSvc.RecordHeartbeat(ctx, hyLA.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: legendSG.ID, Reachable: true, RTTMs: 18, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: nowMove.Unix()}},
+		LiveReverseTunnels: []int64{legendSG.ID},
+	}, nowMove)
+	require.NoError(t, err)
+	_, err = leaseSvc.RenewLease(ctx, 42, minted.LeaseID)
+	require.ErrorIs(t, err, ErrEdgeLeaseRevoked)
+
+	// 2. Persisted legacy 3-hop direct transit lease MUST still fail closed on renewal!
+	legacyRec := WorkSessionLeaseRecord{
+		LeaseID:       "legacy-3hop-direct",
+		UserID:        42,
+		AccountID:     601,
+		LandingNodeID: hySG.ID,
+		IngressNodeID: po0GZ.ID,
+		RouteChain: []edgeproto.RouteHop{
+			{NodeID: po0GZ.ID, NodeName: "po0-gz", Role: EdgeRoleIngressRelay, LinkClass: LinkClassDirect},
+			{NodeID: 999, NodeName: "retired-transit", Role: EdgeRoleTransit, LinkClass: LinkClassIPLC},
+			{NodeID: hySG.ID, NodeName: "hyonix-sg", Role: EdgeRoleLanding, LinkClass: LinkClassDirect},
+		},
+		LeaseEpoch: 1,
+		RevSeq:     1,
+		ExpiresAt:  now.Add(10 * time.Minute),
+		CreatedAt:  now,
+	}
+	require.NoError(t, leaseStore.InsertLease(ctx, legacyRec))
+	_, err = leaseSvc.RenewLease(ctx, 42, legacyRec.LeaseID)
+	require.ErrorIs(t, err, ErrEdgeLeaseRevoked)
+}

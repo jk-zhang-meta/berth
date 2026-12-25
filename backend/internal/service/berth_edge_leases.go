@@ -1094,10 +1094,27 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
 		return nil, ErrEdgeLeaseRevoked
 	}
-	// Reject persisted legacy multi-hop routes (physical transit hops retired under HarborFabric
-	// two-layer peer separation) so the client cleanly remints a logical (ingress -> landing) lease.
-	if len(rec.RouteChain) > 2 {
+	// Reject persisted legacy multi-hop transit routes (physical transit hops retired under HarborFabric
+	// two-layer peer separation), while permitting the tightly-scoped signed 3-hop BRT2 hub handoff.
+	if !isAllowedLogicalRouteChain(rec.RouteChain) {
 		return nil, ErrEdgeLeaseRevoked
+	}
+	// If the lease targets a reverse-tunnel landing and live hub telemetry is active, verify the
+	// assigned BRT2 hub (or direct hub) still matches the current live route; otherwise force remint.
+	if s.zones != nil && len(rec.RouteChain) >= 2 && rec.RouteChain[len(rec.RouteChain)-1].LinkClass == LinkClassReverseTunnel {
+		if liveTunnels := s.liveTunnelsSnapshot(nil); liveTunnels != nil {
+			srcID := rec.RouteChain[0].NodeID
+			dstID := rec.RouteChain[len(rec.RouteChain)-1].NodeID
+			resolved, _, rErr := s.zones.ResolveLogicalRoute(ctx, srcID, dstID, liveTunnels)
+			if rErr != nil || len(resolved) != len(rec.RouteChain) {
+				return nil, ErrEdgeLeaseRevoked
+			}
+			for i := range resolved {
+				if resolved[i].NodeID != rec.RouteChain[i].NodeID || resolved[i].LinkClass != rec.RouteChain[i].LinkClass {
+					return nil, ErrEdgeLeaseRevoked
+				}
+			}
+		}
 	}
 	now := time.Now()
 	if !rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt) {
@@ -2913,9 +2930,9 @@ func (m *MemoryEdgeLeaseStore) RenewLeaseRecord(_ context.Context, leaseID strin
 	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
 		return nil, ErrEdgeLeaseRevoked
 	}
-	// Reject persisted legacy multi-hop routes (physical transit hops retired under HarborFabric
-	// two-layer peer separation) so the client cleanly remints a logical (ingress -> landing) lease.
-	if len(rec.RouteChain) > 2 {
+	// Reject persisted legacy multi-hop transit routes (physical transit hops retired under HarborFabric
+	// two-layer peer separation), while permitting the tightly-scoped signed 3-hop BRT2 hub handoff.
+	if !isAllowedLogicalRouteChain(rec.RouteChain) {
 		return nil, ErrEdgeLeaseRevoked
 	}
 	rec.LeaseEpoch++

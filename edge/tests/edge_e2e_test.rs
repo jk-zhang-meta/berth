@@ -358,6 +358,7 @@ async fn e2e_ingress_transit_reverse_tunnel_landing_and_oauth_longpoll() {
         grant_id: 55,
         ingress_node_id: 7,
         landing_node_id: 15,
+        service_tag: String::new(),
         route_chain: vec![
             RouteHop {
                 node_id: 7,
@@ -829,6 +830,7 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
         grant_id: 62,
         ingress_node_id: 20,
         landing_node_id: 20,
+        service_tag: String::new(),
         route_chain: vec![RouteHop {
             node_id: 20,
             node_name: "land-conc".into(),
@@ -1651,6 +1653,7 @@ async fn e2e_siwc_landing_http_zstd_request_and_response_usage() {
         grant_id: 70,
         ingress_node_id: 30,
         landing_node_id: 30,
+        service_tag: String::new(),
         route_chain: vec![RouteHop {
             node_id: 30,
             node_name: "land-siwc".into(),

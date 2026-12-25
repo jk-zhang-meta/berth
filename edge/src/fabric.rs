@@ -548,7 +548,8 @@ impl FabricIntegrationConfig {
         );
         identity.socket_path = socket_path;
         identity.trunk_data_socket_path = trunk_data_socket_path;
-        identity.auth_token = (!self.auth_token.is_empty()).then(|| self.auth_token.clone());
+        let trimmed_tok = self.auth_token.trim();
+        identity.auth_token = (!trimmed_tok.is_empty()).then(|| trimmed_tok.to_owned());
         identity.heartbeat_interval = heartbeat_interval;
         identity
     }
@@ -1198,16 +1199,21 @@ impl FabricBridge {
     ) -> Option<Arc<Self>> {
         fabric_cfg.normalize();
         let local_node_id = fabric_cfg.resolve_local_node_id(berth_node_id);
-        let identity = fabric_cfg.to_sdk_identity(berth_node_name, heartbeat_interval);
+        let mut identity = fabric_cfg.to_sdk_identity(berth_node_name, heartbeat_interval);
+        let effective_auth_token = identity
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(random_hex_256);
+        identity.auth_token = Some(effective_auth_token.clone());
 
         #[cfg(unix)]
-        let proto_client = {
-            let mut c = RawProtoClient::connect_unix(&identity.socket_path);
-            if let Some(ref tok) = identity.auth_token {
-                c = c.with_auth_token(tok.clone());
-            }
-            Some(c)
-        };
+        let proto_client = Some(
+            RawProtoClient::connect_unix(&identity.socket_path)
+                .with_auth_token(effective_auth_token),
+        );
         #[cfg(not(unix))]
         let proto_client: Option<RawProtoClient> = None;
 
@@ -2881,6 +2887,12 @@ fn random_hex_128() -> String {
     hex::encode(bytes)
 }
 
+fn random_hex_256() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 async fn attach_loopback_trunk_stream(
     addr: SocketAddr,
     flow_id: &str,
@@ -3040,12 +3052,16 @@ mod tests {
 
     #[derive(Default)]
     struct MockFabricState {
+        enforce_auth_token: bool,
+        registered_tokens: HashMap<String, String>,
+        verified_requests: Vec<(String, String, String)>,
         last_business_req: Option<RegisterBusinessRequest>,
         last_business_raw: Option<serde_json::Value>,
         last_plan_raw: Option<serde_json::Value>,
         last_dial_raw: Option<serde_json::Value>,
         last_route_raw: Option<serde_json::Value>,
         registered_services: Vec<RegisterTrunkServiceRequest>,
+        cancelled_flows: Vec<String>,
         plan_error: Option<(u16, String, String)>,
         dial_error: Option<(u16, String, String)>,
         route_error: Option<(u16, String, String)>,
@@ -3061,16 +3077,27 @@ mod tests {
 
     impl MockUdsFabric {
         async fn start() -> Self {
-            Self::start_in_dir(tempfile::tempdir().expect("tempdir")).await
+            Self::start_with_auth(tempfile::tempdir().expect("tempdir"), false).await
+        }
+
+        async fn start_enforcing_auth() -> Self {
+            Self::start_with_auth(tempfile::tempdir().expect("tempdir"), true).await
         }
 
         async fn start_in_dir(dir: tempfile::TempDir) -> Self {
+            Self::start_with_auth(dir, false).await
+        }
+
+        async fn start_with_auth(dir: tempfile::TempDir, enforce_auth_token: bool) -> Self {
             let control_socket = dir.path().join("fabricd.sock");
             let data_socket = dir.path().join("trunk-data.sock");
             let control_ln = UnixListener::bind(&control_socket).expect("bind control uds");
             let data_ln = UnixListener::bind(&data_socket).expect("bind data uds");
 
-            let state = Arc::new(Mutex::new(MockFabricState::default()));
+            let state = Arc::new(Mutex::new(MockFabricState {
+                enforce_auth_token,
+                ..MockFabricState::default()
+            }));
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             // Spawn data-plane UDS echo listener (HFT1-ATTACH <ticket>\n -> OK\n -> echo).
@@ -3136,7 +3163,16 @@ mod tests {
                                 let attach_ep = data_sock_str.clone();
                                 tokio::spawn(async move {
                                     let Ok(req) = read_http_request(&mut s).await else { return };
-                                    let resp = handle_mock_request(&st, &attach_ep, req.method.as_str(), req.path.as_str(), &req.body).await;
+                                    let auth_hdr = req.header("x-fabric-token").map(str::to_owned);
+                                    let resp = handle_mock_request(
+                                        &st,
+                                        &attach_ep,
+                                        req.method.as_str(),
+                                        req.path.as_str(),
+                                        auth_hdr.as_deref(),
+                                        &req.body,
+                                    )
+                                    .await;
                                     let _ = write_http_response(&mut s, &resp).await;
                                 });
                             }
@@ -3165,11 +3201,51 @@ mod tests {
         HttpResponse::json(status, serde_json::to_vec(value).unwrap())
     }
 
+    fn invalid_auth_resp() -> HttpResponse {
+        json_resp(
+            401,
+            &ApiErrorResponse {
+                code: "invalid_auth_token".into(),
+                error: "X-Fabric-Token does not match business auth_token".into(),
+            },
+        )
+    }
+
+    fn verify_mock_business_auth(
+        st: &mut MockFabricState,
+        business_id: &str,
+        method: &str,
+        path: &str,
+        auth_hdr: Option<&str>,
+    ) -> Result<(), HttpResponse> {
+        if !st.enforce_auth_token {
+            return Ok(());
+        }
+        let Some(expected) = st.registered_tokens.get(business_id) else {
+            return Err(json_resp(
+                404,
+                &ApiErrorResponse {
+                    code: "business_not_found".into(),
+                    error: format!("business `{business_id}` must register before managing resources"),
+                },
+            ));
+        };
+        match auth_hdr {
+            Some(tok) if tok == expected => {
+                st.verified_requests
+                    .push((method.to_owned(), path.to_owned(), tok.to_owned()));
+                Ok(())
+            }
+            _ => Err(invalid_auth_resp()),
+        }
+    }
+
     async fn handle_mock_request(
         state: &Arc<Mutex<MockFabricState>>,
         attach_endpoint: &str,
         method: &str,
         path: &str,
+        auth_hdr: Option<&str>,
         body: &[u8],
     ) -> HttpResponse {
         match (method, path) {
@@ -3191,6 +3267,20 @@ mod tests {
                 let raw: serde_json::Value = serde_json::from_slice(body).unwrap();
                 let req: RegisterBusinessRequest = serde_json::from_slice(body).unwrap();
                 let mut st = state.lock().await;
+                if st.enforce_auth_token {
+                    if let Some(existing) = st.registered_tokens.get(&req.business_id)
+                        && auth_hdr != Some(existing.as_str())
+                    {
+                        return invalid_auth_resp();
+                    }
+                    st.registered_tokens
+                        .insert(req.business_id.clone(), req.auth_token.clone());
+                    st.verified_requests.push((
+                        method.to_owned(),
+                        path.to_owned(),
+                        req.auth_token.clone(),
+                    ));
+                }
                 st.last_business_req = Some(req);
                 st.last_business_raw = Some(raw);
                 json_resp(
@@ -3201,18 +3291,35 @@ mod tests {
                     },
                 )
             }
-            ("POST", "/v1/businesses/heartbeat") => json_resp(
-                200,
-                &HeartbeatResponse {
-                    lease_id: "lease-sdk-1".into(),
-                    ttl_secs: 60,
-                    active_routes: 0,
-                },
-            ),
+            ("POST", "/v1/businesses/heartbeat") => {
+                let raw: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let bid = raw
+                    .get("business_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let mut st = state.lock().await;
+                if let Err(resp) = verify_mock_business_auth(&mut st, bid, method, path, auth_hdr) {
+                    return resp;
+                }
+                json_resp(
+                    200,
+                    &HeartbeatResponse {
+                        lease_id: "lease-sdk-1".into(),
+                        ttl_secs: 60,
+                        active_routes: 0,
+                    },
+                )
+            }
             ("POST", "/v1/trunk/services/register") => {
                 let req: RegisterTrunkServiceRequest = serde_json::from_slice(body).unwrap();
+                let mut st = state.lock().await;
+                if let Err(resp) =
+                    verify_mock_business_auth(&mut st, &req.business_id, method, path, auth_hdr)
+                {
+                    return resp;
+                }
                 let tag = req.service_tag.clone();
-                state.lock().await.registered_services.push(req);
+                st.registered_services.push(req);
                 json_resp(
                     200,
                     &RegisterTrunkServiceResponse {
@@ -3229,6 +3336,11 @@ mod tests {
                 let raw: serde_json::Value = serde_json::from_slice(body).unwrap();
                 let req: PlanTrunkRequest = serde_json::from_slice(body).unwrap();
                 let mut st = state.lock().await;
+                if let Err(resp) =
+                    verify_mock_business_auth(&mut st, &req.business_id, method, path, auth_hdr)
+                {
+                    return resp;
+                }
                 st.last_plan_raw = Some(raw);
                 if let Some((status, code, message)) = st.plan_error.clone() {
                     return json_resp(
@@ -3270,6 +3382,11 @@ mod tests {
                 let raw: serde_json::Value = serde_json::from_slice(body).unwrap();
                 let req: DialTrunkRequest = serde_json::from_slice(body).unwrap();
                 let mut st = state.lock().await;
+                if let Err(resp) =
+                    verify_mock_business_auth(&mut st, &req.business_id, method, path, auth_hdr)
+                {
+                    return resp;
+                }
                 st.last_dial_raw = Some(raw);
                 if let Some((status, code, message)) = st.dial_error.clone() {
                     return json_resp(
@@ -3295,10 +3412,31 @@ mod tests {
                     },
                 )
             }
+            ("DELETE", p) if p.starts_with("/v1/trunk/flows/") => {
+                let flow_id = p.trim_start_matches("/v1/trunk/flows/").to_owned();
+                let mut st = state.lock().await;
+                if st.enforce_auth_token {
+                    let matched = auth_hdr
+                        .filter(|tok| st.registered_tokens.values().any(|exp| exp == tok))
+                        .map(str::to_owned);
+                    let Some(tok) = matched else {
+                        return invalid_auth_resp();
+                    };
+                    st.verified_requests
+                        .push((method.to_owned(), p.to_owned(), tok));
+                }
+                st.cancelled_flows.push(flow_id.clone());
+                json_resp(200, &serde_json::json!({ "cancelled": true, "flow_id": flow_id }))
+            }
             ("POST", "/v1/routes/register") => {
                 let raw: serde_json::Value = serde_json::from_slice(body).unwrap();
-                let _req: RegisterRouteRequest = serde_json::from_slice(body).unwrap();
+                let req: RegisterRouteRequest = serde_json::from_slice(body).unwrap();
                 let mut st = state.lock().await;
+                if let Err(resp) =
+                    verify_mock_business_auth(&mut st, &req.business_id, method, path, auth_hdr)
+                {
+                    return resp;
+                }
                 st.last_route_raw = Some(raw);
                 if let Some((status, code, message)) = st.route_error.clone() {
                     return json_resp(
@@ -3670,6 +3808,146 @@ mod tests {
             recovered.is_some(),
             "background supervisor must automatically register pending inbound service once fabricd recovers"
         );
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn empty_auth_token_shares_single_ephemeral_token_across_sdk_and_brt2_proto_client() {
+        let mock = MockUdsFabric::start_enforcing_auth().await;
+
+        let mut cfg = FabricIntegrationConfig::default();
+        cfg.enabled = Some(true);
+        cfg.socket = mock.control_socket.to_string_lossy().into_owned();
+        cfg.auth_token = String::new(); // Omitted static token -> must generate ONE shared CSPRNG 64-hex token!
+        cfg.trunk_enabled = true;
+
+        let bridge = FabricBridge::start_with_timing(
+            cfg,
+            15,
+            "legend-sg",
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge should start with empty auth_token");
+
+        // 1) BRT2 PassthroughSplice AcceptPull registration uses proto_client -> MUST carry exact SDK token!
+        let brt2_reg = RegisterTrunkServiceRequest {
+            business_id: bridge.business_id().to_owned(),
+            tenant_id: String::new(),
+            service_tag: "berth.brt2".into(),
+            local_target: TrunkLocalTarget::AcceptPull,
+            permitted_modes: vec![TrunkProtectionMode::PassthroughSplice],
+            max_lanes: 4,
+            one_shot: false,
+            ttl_secs: 60,
+            authorization_ref: None,
+        };
+        let reg_resp = bridge
+            .register_trunk_service(&brt2_reg)
+            .await
+            .expect("BRT2 register_trunk_service must pass strict X-Fabric-Token check");
+        assert_eq!(reg_resp.service_tag, "berth.brt2");
+
+        // 2) BRT2 PassthroughSplice dial calls plan_trunk + dial_trunk on proto_client -> MUST pass strict auth!
+        let mut dialed = bridge
+            .dial_trunk(
+                "hyonix-sg",
+                "berth.brt2",
+                TrunkProtectionMode::PassthroughSplice,
+                None,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .expect("BRT2 plan_trunk + dial_trunk must pass strict X-Fabric-Token check");
+        dialed.stream.write_all(b"brt2-ok!").await.unwrap();
+        let mut echo = [0u8; 8];
+        dialed.stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"brt2-ok!");
+        // Dropping dialed spawns cancel_trunk_flow via cloned proto_client -> verify it also carries the token!
+        drop(dialed);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if !mock.state.lock().await.cancelled_flows.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancel_trunk_flow on drop must authenticate with the shared X-Fabric-Token"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 3) Verify a missing or mismatched X-Fabric-Token is rejected fail-closed with 401 invalid_auth_token!
+        let unauth_client = RawProtoClient::connect_unix(&mock.control_socket);
+        let plan_req = PlanTrunkRequest {
+            business_id: bridge.business_id().to_owned(),
+            tenant_id: Some(bridge.tenant_id().to_owned()),
+            dst_node_id: "hyonix-sg".into(),
+            service_tag: "berth.brt2".into(),
+            mode: TrunkProtectionMode::PassthroughSplice,
+            preferred_cipher: TrunkCipherDto::Auto,
+            traffic_class: TrafficClass::Interactive,
+            requested_lanes: 1,
+            allow_backup_only: false,
+        };
+        let err_missing = unauth_client
+            .plan_trunk(&plan_req)
+            .await
+            .expect_err("missing X-Fabric-Token must be rejected");
+        assert!(
+            matches!(
+                err_missing,
+                FabricClientError::Api { status: 401, ref code, .. } if code == "invalid_auth_token"
+            ),
+            "expected 401 invalid_auth_token for missing token, got: {err_missing:?}"
+        );
+
+        let wrong_client = RawProtoClient::connect_unix(&mock.control_socket)
+            .with_auth_token("0".repeat(64));
+        let err_wrong = wrong_client
+            .plan_trunk(&plan_req)
+            .await
+            .expect_err("mismatched X-Fabric-Token must be rejected");
+        assert!(
+            matches!(
+                err_wrong,
+                FabricClientError::Api { status: 401, ref code, .. } if code == "invalid_auth_token"
+            ),
+            "expected 401 invalid_auth_token for mismatched token, got: {err_wrong:?}"
+        );
+
+        // 4) Confirm every verified RPC carried the exact same 64-char CSPRNG hex token!
+        let st = mock.state.lock().await;
+        let expected_tok = st
+            .registered_tokens
+            .get(bridge.business_id())
+            .expect("business token registered")
+            .clone();
+        assert!(
+            is_valid_hex_256(&expected_tok),
+            "generated ephemeral auth_token must be 64-char hex, got len={}",
+            expected_tok.len()
+        );
+        let expected_paths = [
+            ("POST", "/v1/businesses/register"),
+            ("POST", "/v1/trunk/services/register"),
+            ("POST", "/v1/trunk/plan"),
+            ("POST", "/v1/trunk/dial"),
+            ("DELETE", "/v1/trunk/flows/0123456789abcdef0123456789abcdef"),
+        ];
+        for (method, path) in expected_paths {
+            assert!(
+                st.verified_requests
+                    .iter()
+                    .any(|(m, p, tok)| m == method && p == path && tok == &expected_tok),
+                "missing verified X-Fabric-Token match for {method} {path} in {:?}",
+                st.verified_requests
+            );
+        }
+        drop(st);
+
         bridge.shutdown().await;
     }
 }

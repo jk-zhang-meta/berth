@@ -1030,8 +1030,40 @@ func directLinkCost(links []ServerLink, measured map[int64]nodeMeasuredReport, s
 	return 0, false
 }
 
-// buildLogicalRouteHops constructs a 1-hop (same-node) or 2-hop (`[ingress, landing]`)
-// logical route intent with ZERO intermediate Berth transit hops.
+func staticReverseTunnelCost(links []ServerLink, srcNodeID, dstNodeID int64) (int, bool) {
+	for _, l := range links {
+		if !l.Enabled || l.LinkClass != LinkClassReverseTunnel {
+			continue
+		}
+		if (l.SrcNodeID == srcNodeID && l.DstNodeID == dstNodeID) ||
+			(l.Direction == LinkDirectionBidirectional && l.SrcNodeID == dstNodeID && l.DstNodeID == srcNodeID) {
+			c := l.Weight + l.RTTMs
+			if c < 1 {
+				c = 1
+			}
+			return c, true
+		}
+	}
+	return 0, false
+}
+
+// isSignedBRT2HubHandoffChain reports whether chain is the tightly-scoped 3-hop
+// Reverse-Tunnel Hub handoff: [ingress (direct) -> brt2_hub (direct) -> landing (reverse_tunnel)].
+func isSignedBRT2HubHandoffChain(chain []edgeproto.RouteHop) bool {
+	return len(chain) == 3 &&
+		chain[1].LinkClass != LinkClassReverseTunnel &&
+		chain[2].LinkClass == LinkClassReverseTunnel
+}
+
+// isAllowedLogicalRouteChain permits 1-hop self-landing, 2-hop logical intents, and the
+// tightly-scoped 3-hop signed BRT2 hub handoff, while rejecting retired multi-hop transit chains.
+func isAllowedLogicalRouteChain(chain []edgeproto.RouteHop) bool {
+	return len(chain) <= 2 || isSignedBRT2HubHandoffChain(chain)
+}
+
+// buildLogicalRouteHops constructs a 1-hop (same-node), 2-hop (`[ingress, landing]`), or
+// tightly-scoped 3-hop Reverse-Tunnel Hub handoff (`[ingress, brt2_hub, reverse_tunnel_landing]`)
+// with ZERO arbitrary intermediate Berth transit hops.
 //
 // - Preserves reverse-tunnel liveness enforcement and hub attribution for NAT landings.
 // - Never runs multi-hop physical Dijkstra or synthesizes `transit` hops; `fabricd` owns
@@ -1080,19 +1112,120 @@ func buildLogicalRouteHops(
 			return nil, 0, ErrNoRouteAvailable
 		}
 		linkClass = LinkClassReverseTunnel
-		if anyMeasuredNodeHostsReverseTunnel(measured, dstNodeID) {
-			// Fresh per-hub reverse-tunnel telemetry is present: only a hub actually
-			// holding dstNode's live BRT2 tunnel may dispatch directly over reverse_tunnel.
-			rtt, hostedHere := measuredReverseTunnelRTT(measured, srcNodeID, dstNodeID)
-			if !hostedHere {
-				return nil, 0, ErrNoRouteAvailable
+		_, weightBias := indexStaticOverrides(links)
+		hasMeasuredHub := anyMeasuredNodeHostsReverseTunnel(measured, dstNodeID)
+
+		if hasMeasuredHub {
+			// 1. Direct 2-hop if srcNode itself hosts dstNode's live BRT2 tunnel.
+			if rtt, hostedHere := measuredReverseTunnelRTT(measured, srcNodeID, dstNodeID); hostedHere {
+				cost = rtt + weightBias[[2]int64{srcNodeID, dstNodeID}]
+			} else {
+				// 2. Signed 3-hop BRT2 hub handoff: [srcNode -> best active hub -> dstNode].
+				var bestHub *EdgeNode
+				bestCost := math.MaxInt
+				for i := range nodes {
+					hub := &nodes[i]
+					if hub.ID == srcNodeID || hub.ID == dstNodeID || hub.Status != EdgeNodeStatusActive || hub.ConnectMode == ConnectModeReverseTunnel {
+						continue
+					}
+					rtt, ok := measuredReverseTunnelRTT(measured, hub.ID, dstNodeID)
+					if !ok {
+						continue
+					}
+					srcToHubCost := defaultFabricLogicalCostMs + weightBias[[2]int64{srcNodeID, hub.ID}]
+					if c, ok := directLinkCost(links, measured, srcNodeID, hub.ID, false); ok {
+						srcToHubCost = c
+					}
+					totalCost := srcToHubCost + rtt + weightBias[[2]int64{hub.ID, dstNodeID}]
+					if bestHub == nil || totalCost < bestCost || (totalCost == bestCost && hub.ID < bestHub.ID) {
+						bestHub = hub
+						bestCost = totalCost
+					}
+				}
+				if bestHub == nil {
+					return nil, 0, ErrNoRouteAvailable
+				}
+				return []edgeproto.RouteHop{
+					{
+						NodeID:    srcNode.ID,
+						NodeName:  srcNode.Name,
+						Role:      EdgeRoleIngressRelay,
+						Addr:      nodeDialAddr(srcNode),
+						LinkClass: LinkClassDirect,
+					},
+					{
+						NodeID:    bestHub.ID,
+						NodeName:  bestHub.Name,
+						Role:      EdgeRoleIngressRelay,
+						Addr:      nodeDialAddr(bestHub),
+						LinkClass: LinkClassDirect,
+					},
+					{
+						NodeID:    dstNode.ID,
+						NodeName:  dstNode.Name,
+						Role:      landingHopRole(dstNode),
+						Addr:      nodeDialAddr(dstNode),
+						LinkClass: LinkClassReverseTunnel,
+					},
+				}, bestCost, nil
 			}
-			_, weightBias := indexStaticOverrides(links)
-			cost = rtt + weightBias[[2]int64{srcNodeID, dstNodeID}]
-		} else if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, true); ok {
+		} else if c, ok := staticReverseTunnelCost(links, srcNodeID, dstNodeID); ok {
+			// No fresh per-hub telemetry yet; static reverse_tunnel link pins srcNode directly.
 			cost = c
 		} else {
-			cost = defaultUnboundRevHubCostMs
+			// No fresh per-hub telemetry yet; check if another active direct-mode hub holds an
+			// enabled static reverse_tunnel link to dstNode.
+			var bestHub *EdgeNode
+			bestCost := math.MaxInt
+			for i := range nodes {
+				hub := &nodes[i]
+				if hub.ID == srcNodeID || hub.ID == dstNodeID || hub.Status != EdgeNodeStatusActive || hub.ConnectMode == ConnectModeReverseTunnel {
+					continue
+				}
+				hubToDstCost, ok := staticReverseTunnelCost(links, hub.ID, dstNodeID)
+				if !ok {
+					continue
+				}
+				srcToHubCost := defaultFabricLogicalCostMs + weightBias[[2]int64{srcNodeID, hub.ID}]
+				if c, ok := directLinkCost(links, measured, srcNodeID, hub.ID, false); ok {
+					srcToHubCost = c
+				}
+				totalCost := srcToHubCost + hubToDstCost
+				if bestHub == nil || totalCost < bestCost || (totalCost == bestCost && hub.ID < bestHub.ID) {
+					bestHub = hub
+					bestCost = totalCost
+				}
+			}
+			if bestHub != nil {
+				return []edgeproto.RouteHop{
+					{
+						NodeID:    srcNode.ID,
+						NodeName:  srcNode.Name,
+						Role:      EdgeRoleIngressRelay,
+						Addr:      nodeDialAddr(srcNode),
+						LinkClass: LinkClassDirect,
+					},
+					{
+						NodeID:    bestHub.ID,
+						NodeName:  bestHub.Name,
+						Role:      EdgeRoleIngressRelay,
+						Addr:      nodeDialAddr(bestHub),
+						LinkClass: LinkClassDirect,
+					},
+					{
+						NodeID:    dstNode.ID,
+						NodeName:  dstNode.Name,
+						Role:      landingHopRole(dstNode),
+						Addr:      nodeDialAddr(dstNode),
+						LinkClass: LinkClassReverseTunnel,
+					},
+				}, bestCost, nil
+			}
+			if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, true); ok {
+				cost = c
+			} else {
+				cost = defaultUnboundRevHubCostMs
+			}
 		}
 	} else if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, false); ok {
 		cost = c

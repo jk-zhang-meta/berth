@@ -112,12 +112,21 @@ func TestBuildProbePlanForLandingNode_SignsValidMultiIngressProbeTokens(t *testi
 	if claims.ServiceTag != edgeproto.DefaultFabricServiceTag || claims.TrafficClass != edgeproto.DefaultFabricTrafficClass {
 		t.Fatalf("unexpected HK signed intent claims: %+v", claims)
 	}
-	// CN entry must have CLI probe base, empty browser probe base, and direct 2-hop logical intent (no transit hop!).
+	// CN entry must have CLI probe base, empty browser probe base, and signed 3-hop BRT2 hub handoff
+	// [po0-gz -> hyonix-hk -> houston(zongze)] since hyonix-hk holds the reverse_tunnel link!
 	cnEntry := plan.Entries[1]
 	if cnEntry.IngressNodeName != "po0-gz" || cnEntry.BrowserProbeBase != "" || cnEntry.CLIProbeBase != "http://81.71.126.162:19443" {
 		t.Fatalf("unexpected CN entry: %+v", cnEntry)
 	}
-	if len(cnEntry.RouteHops) != 2 || cnEntry.ServiceTag != edgeproto.DefaultFabricServiceTag || cnEntry.TrafficClass != edgeproto.DefaultFabricTrafficClass {
-		t.Fatalf("expected 2-hop logical intent for CN probe entry, got %+v", cnEntry)
+	if len(cnEntry.RouteHops) != 3 || cnEntry.RouteHops[0] != "po0-gz" || cnEntry.RouteHops[1] != "hyonix-hk" || cnEntry.RouteHops[2] != "houston(zongze)" ||
+		cnEntry.ServiceTag != edgeproto.DefaultFabricServiceTag || cnEntry.TrafficClass != edgeproto.DefaultFabricTrafficClass {
+		t.Fatalf("expected 3-hop BRT2 hub handoff for CN probe entry, got %+v", cnEntry)
+	}
+	cnClaims, err := edgeproto.VerifyProbeToken(pub, cnEntry.ProbeToken, time.Now())
+	if err != nil {
+		t.Fatalf("VerifyProbeToken(CN): %v", err)
+	}
+	if len(cnClaims.RouteChain) != 3 || cnClaims.RouteChain[2].LinkClass != LinkClassReverseTunnel {
+		t.Fatalf("unexpected CN signed route chain: %+v", cnClaims.RouteChain)
 	}
 }

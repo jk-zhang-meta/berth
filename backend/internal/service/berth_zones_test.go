@@ -426,3 +426,155 @@ func TestBerthZoneService_BackupOnlyIngressSelectionAndZeroTransitSynthesis(t *t
 	require.Equal(t, yuntuEntry.ID, failoverEntry.ID)
 	require.Equal(t, []string{"yuntu-entry", "hyonix-sg"}, []string{failoverHops[0].NodeName, failoverHops[1].NodeName})
 }
+
+func TestBerthZoneService_CNMainlandToOverseasReverseTunnelHubHandoff(t *testing.T) {
+	ctx := context.Background()
+	svc := NewBerthZoneServiceWithStore(NewMemoryZoneStore(true))
+	zones, err := svc.ListZones(ctx)
+	require.NoError(t, err)
+	zoneBySlug := map[string]int64{}
+	for _, z := range zones {
+		zoneBySlug[z.Slug] = z.ID
+	}
+	cnZoneID := zoneBySlug["cn_mainland"]
+	overseasZoneID := zoneBySlug["overseas"]
+
+	po0GZ, err := svc.CreateNode(ctx, EdgeNode{
+		Name:       "po0-gz",
+		ZoneID:     cnZoneID,
+		Roles:      []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://81.71.126.162:19443",
+		TunnelAddr: "81.71.126.162:19443",
+		Status:     EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	tencentSH, err := svc.CreateNode(ctx, EdgeNode{
+		Name:       "tencent-sh",
+		ZoneID:     cnZoneID,
+		Roles:      []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://43.143.86.156:19443",
+		TunnelAddr: "43.143.86.156:19443",
+		Status:     EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	hySG, err := svc.CreateNode(ctx, EdgeNode{
+		Name:       "hyonix-sg",
+		ZoneID:     overseasZoneID,
+		Roles:      []string{EdgeRoleIngressRelay, EdgeRoleLanding},
+		PublicAddr: "http://178.173.239.234:19443",
+		TunnelAddr: "178.173.239.234:19443",
+		Status:     EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	hyLA, err := svc.CreateNode(ctx, EdgeNode{
+		Name:       "hyonix-la",
+		ZoneID:     overseasZoneID,
+		Roles:      []string{EdgeRoleIngressRelay, EdgeRoleLanding},
+		PublicAddr: "http://38.240.55.68:19443",
+		TunnelAddr: "38.240.55.68:19443",
+		Status:     EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	legendSG, err := svc.CreateNode(ctx, EdgeNode{
+		Name:        "legend-sg",
+		ZoneID:      overseasZoneID,
+		Roles:       []string{EdgeRoleLanding},
+		ConnectMode: ConnectModeReverseTunnel,
+		Status:      EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+
+	// 1. Direct-mode landing (hyonix-la) from cn_mainland MUST remain strictly 2-hop (ZERO transit!).
+	directEntry, directHops, _, err := svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, hyLA.ID, nil, map[int64]int{
+		po0GZ.ID:     15,
+		tencentSH.ID: 40,
+	})
+	require.NoError(t, err)
+	require.Equal(t, po0GZ.ID, directEntry.ID)
+	require.Len(t, directHops, 2)
+	require.Equal(t, []string{"po0-gz", "hyonix-la"}, []string{directHops[0].NodeName, directHops[1].NodeName})
+	require.Equal(t, LinkClassDirect, directHops[1].LinkClass)
+
+	// 2. Fresh per-hub telemetry: hyonix-sg (12ms) and hyonix-la (140ms) host legend-sg's BRT2 tunnel;
+	//    neither CN node hosts it. cn_mainland client MUST stay on CN ingress (po0-gz / tencent-sh),
+	//    NEVER degrade to overseas, and emit signed 3-hop [cn_ingress -> hyonix-sg -> legend-sg]!
+	now := time.Now()
+	_, err = svc.RecordHeartbeat(ctx, hySG.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: legendSG.ID, Reachable: true, RTTMs: 12, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: now.Unix()}},
+		LiveReverseTunnels: []int64{legendSG.ID},
+	}, now)
+	require.NoError(t, err)
+	_, err = svc.RecordHeartbeat(ctx, hyLA.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: legendSG.ID, Reachable: true, RTTMs: 140, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: now.Unix()}},
+		LiveReverseTunnels: []int64{legendSG.ID},
+	}, now)
+	require.NoError(t, err)
+	liveRev := svc.LiveReverseTunnelsSnapshot(now)
+	require.True(t, liveRev[legendSG.ID])
+
+	cnEntry, cnHops, cnCost, err := svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, legendSG.ID, liveRev, map[int64]int{
+		po0GZ.ID:     12,
+		tencentSH.ID: 35,
+	})
+	require.NoError(t, err)
+	require.Equal(t, po0GZ.ID, cnEntry.ID, "cn_mainland must select CN ingress, never overseas hub")
+	require.Equal(t, 12+defaultFabricLogicalCostMs+12, cnCost)
+	require.Len(t, cnHops, 3)
+	require.Equal(t, []string{"po0-gz", "hyonix-sg", "legend-sg"}, []string{cnHops[0].NodeName, cnHops[1].NodeName, cnHops[2].NodeName})
+	require.Equal(t, EdgeRoleIngressRelay, cnHops[0].Role)
+	require.Equal(t, LinkClassDirect, cnHops[0].LinkClass)
+	require.Equal(t, EdgeRoleIngressRelay, cnHops[1].Role)
+	require.Equal(t, LinkClassDirect, cnHops[1].LinkClass)
+	require.Equal(t, EdgeRoleLanding, cnHops[2].Role)
+	require.Equal(t, LinkClassReverseTunnel, cnHops[2].LinkClass)
+
+	// 3. Direct client in overseas zone (where hyonix-sg directly hosts legend-sg) STILL gets 2-hop!
+	osEntry, osHops, osCost, err := svc.SelectBestIngressAndRouteWithRTT(ctx, overseasZoneID, legendSG.ID, liveRev, nil)
+	require.NoError(t, err)
+	require.Equal(t, hySG.ID, osEntry.ID)
+	require.Equal(t, 12, osCost)
+	require.Len(t, osHops, 2)
+	require.Equal(t, []string{"hyonix-sg", "legend-sg"}, []string{osHops[0].NodeName, osHops[1].NodeName})
+	require.Equal(t, LinkClassReverseTunnel, osHops[1].LinkClass)
+
+	// 4. Offline reverse tunnel (liveReverseTunnels[dst] == false) MUST still fail closed!
+	_, _, _, err = svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, legendSG.ID, map[int64]bool{legendSG.ID: false}, nil)
+	require.ErrorIs(t, err, ErrNoRouteAvailable)
+
+	// 5. If all hubs reporting fresh telemetry for legend-sg become non-active (draining/offline) while
+	//    stale-but-in-window measured telemetry exists, fail closed with ErrNoRouteAvailable!
+	_, err = svc.RecordHeartbeat(ctx, hySG.ID, EdgeHeartbeatUpdate{Status: EdgeNodeStatusDraining}, now.Add(time.Second))
+	require.NoError(t, err)
+	_, err = svc.RecordHeartbeat(ctx, hyLA.ID, EdgeHeartbeatUpdate{Status: EdgeNodeStatusOffline}, now.Add(time.Second))
+	require.NoError(t, err)
+	_, _, _, err = svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, legendSG.ID, map[int64]bool{legendSG.ID: true}, nil)
+	require.ErrorIs(t, err, ErrNoRouteAvailable)
+
+	// 6. Static fallback before fresh per-hub telemetry exists: enabled static reverse_tunnel link
+	//    hyonix-sg -> legend-sg lets cn_mainland emit 3-hop [po0-gz -> hyonix-sg -> legend-sg]!
+	svcStatic := NewBerthZoneServiceWithStore(NewMemoryZoneStore(true))
+	zStatic, err := svcStatic.ListZones(ctx)
+	require.NoError(t, err)
+	zStaticSlug := map[string]int64{}
+	for _, z := range zStatic {
+		zStaticSlug[z.Slug] = z.ID
+	}
+	sGZ, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zStaticSlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	sSG, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	sLand, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "legend-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	_, err = svcStatic.CreateLink(ctx, ServerLink{SrcNodeID: sSG.ID, DstNodeID: sLand.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassReverseTunnel, Weight: 5, RTTMs: 15, Enabled: true})
+	require.NoError(t, err)
+
+	stEntry, stHops, stCost, err := svcStatic.SelectBestIngressAndRouteWithRTT(ctx, zStaticSlug["cn_mainland"], sLand.ID, map[int64]bool{sLand.ID: true}, nil)
+	require.NoError(t, err)
+	require.Equal(t, sGZ.ID, stEntry.ID)
+	require.Equal(t, defaultFabricLogicalCostMs+20, stCost)
+	require.Len(t, stHops, 3)
+	require.Equal(t, []string{"po0-gz", "hyonix-sg", "legend-sg"}, []string{stHops[0].NodeName, stHops[1].NodeName, stHops[2].NodeName})
+	require.Equal(t, LinkClassReverseTunnel, stHops[2].LinkClass)
+}

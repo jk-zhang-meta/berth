@@ -776,6 +776,7 @@ mod tests {
                 grant_id: 0,
                 ingress_node_id: 7,
                 landing_node_id: 7,
+                service_tag: String::new(),
                 route_chain: vec![RouteHop {
                     node_id: 7,
                     node_name: "n7".into(),

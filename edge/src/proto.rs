@@ -159,6 +159,8 @@ pub struct SessionLeaseClaims {
     pub ingress_node_id: i64,
     pub landing_node_id: i64,
     #[serde(default)]
+    pub service_tag: String,
+    #[serde(default)]
     pub route_chain: Vec<RouteHop>,
     #[serde(default)]
     pub cohort_timezone: String,
@@ -1057,6 +1059,7 @@ mod tests {
             grant_id: 3,
             ingress_node_id: 7,
             landing_node_id: 15,
+            service_tag: String::new(),
             route_chain: vec![RouteHop {
                 node_id: 15,
                 node_name: "legend-sg".into(),

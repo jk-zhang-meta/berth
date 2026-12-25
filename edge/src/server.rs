@@ -1115,10 +1115,13 @@ impl EdgeServer {
 
         let is_landing_hop = hop_idx == claims.route_chain.len() - 1;
         if !is_landing_hop {
-            // Retire intermediate transit forwarding: only the authorized Ingress node (hop_idx == 0)
-            // may dispatch a single logical leg directly to Landing (len == 2) via HarborFabric or
-            // its local ReverseTunnelHub. Multi-hop transit chains (> 2 hops or hop_idx > 0) fail closed.
-            if hop_idx > 0 || claims.route_chain.len() > 2 {
+            // Retire intermediate transit forwarding: allow ONLY hop 0 -> landing (2-hop) or the
+            // tightly-scoped signed 3-hop BRT2 hub handoff (hop 0 -> brt2_hub -> reverse_tunnel landing).
+            let brt2_hub_handoff = is_signed_brt2_hub_handoff(&claims.route_chain, hop_idx);
+            let allowed_probe_hop = (hop_idx == 0
+                && (claims.route_chain.len() == 2 || brt2_hub_handoff))
+                || (hop_idx == 1 && brt2_hub_handoff);
+            if !allowed_probe_hop {
                 return self.attach_probe_cors_headers(
                     json_response(
                         410,
@@ -1133,6 +1136,19 @@ impl EdgeServer {
             }
             let next_idx = hop_idx + 1;
             let next_hop = &claims.route_chain[next_idx];
+            if hop_idx == 1 && next_hop.link_class != "reverse_tunnel" {
+                return self.attach_probe_cors_headers(
+                    json_response(
+                        410,
+                        &serde_json::json!({
+                            "ok": false,
+                            "code": "transit_forwarding_retired",
+                            "error": "brt2 hub handoff probe hop 1 may only dispatch to local reverse_tunnel landing"
+                        }),
+                    ),
+                    origin.as_deref(),
+                );
+            }
             let service_tag_override = (!claims.service_tag.trim().is_empty())
                 .then_some(claims.service_tag.as_str());
             let req_uri_str = if next_hop.link_class == "reverse_tunnel" {
@@ -1169,7 +1185,7 @@ impl EdgeServer {
 
             let t_start = Instant::now();
             let fwd_res = tokio::time::timeout(Duration::from_secs(10), async {
-                if next_hop.link_class == "reverse_tunnel" {
+                if hop_idx == 1 || next_hop.link_class == "reverse_tunnel" {
                     let hub = self
                         .rev_hub
                         .as_ref()
@@ -1238,6 +1254,16 @@ impl EdgeServer {
                     );
                 }
             };
+            // On BRT2 hub handoff (hop 1), pass Landing's JSON straight back to Ingress (hop 0)
+            // so hop 0 measures the true end-to-end tunnel_ms and preserves ingress identity.
+            if hop_idx == 1 {
+                let passthrough = Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(full_body(body))
+                    .unwrap();
+                return self.attach_probe_cors_headers(passthrough, origin.as_deref());
+            }
             let edge_total_ms = (t_start.elapsed().as_millis() as i64).max(1);
 
             let downstream: serde_json::Value =
@@ -1501,6 +1527,11 @@ impl EdgeServer {
             // early H2C drop: HTTP/2 may have already transmitted request headers/body before the
             // peer's first SETTINGS frame. `FabricTrackedStream` feeds the early drop back into
             // `FabricBridge` so subsequent requests immediately route over the refreshed path.
+            if cur_route.len() > 2 && !is_signed_brt2_hub_handoff(&cur_route, 0) {
+                return transit_forwarding_retired_response();
+            }
+            let service_tag_override = (!cur_claims.service_tag.trim().is_empty())
+                .then_some(cur_claims.service_tag.as_str());
             let resp = match self
                 .next_hop_dispatch(
                     &cur_route,
@@ -1511,6 +1542,7 @@ impl EdgeServer {
                     &target_url,
                     &cur_headers,
                     full_body(body_bytes.clone()),
+                    service_tag_override,
                 )
                 .await
             {
@@ -1664,6 +1696,11 @@ impl EdgeServer {
                 .unwrap();
         }
 
+        if route.len() > 2 && !is_signed_brt2_hub_handoff(&route, 0) {
+            return transit_forwarding_retired_response();
+        }
+        let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
+            .then(|| admitted.claims().service_tag.clone());
         let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
         let bridge_resp = match self
             .next_hop_dispatch(
@@ -1675,6 +1712,7 @@ impl EdgeServer {
                 &connect_target,
                 &headers,
                 channel_body(up_rx),
+                service_tag_override.as_deref(),
             )
             .await
         {
@@ -2207,6 +2245,11 @@ impl EdgeServer {
             return resp_b.body(full_body(Bytes::new())).unwrap();
         }
 
+        if route.len() > 2 && !is_signed_brt2_hub_handoff(&route, 0) {
+            return transit_forwarding_retired_response();
+        }
+        let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
+            .then(|| admitted.claims().service_tag.clone());
         let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
         let bridge_resp = match self
             .next_hop_dispatch(
@@ -2218,6 +2261,7 @@ impl EdgeServer {
                 &target_url,
                 &headers,
                 channel_body(up_rx),
+                service_tag_override.as_deref(),
             )
             .await
         {
@@ -2332,9 +2376,10 @@ impl EdgeServer {
         next_hop: &RouteHop,
         uri: &Uri,
         req: Request<EdgeBody>,
+        service_tag_override: Option<&str>,
     ) -> anyhow::Result<Response<Incoming>> {
         let dial_addr = uri_to_dial_addr(uri)?;
-        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr, None);
+        let desired_intent = self.resolve_h2c_intent(next_hop, &dial_addr, service_tag_override);
         // Defense in depth: inter-VPS cleartext H2C MUST NEVER use opaque passthrough_splice.
         debug_assert!(
             !matches!(desired_intent, FabricTransportIntent::TrunkOpaque { .. }),
@@ -2559,20 +2604,29 @@ impl EdgeServer {
         target: &str,
         orig_headers: &HeaderMap,
         body: EdgeBody,
+        service_tag_override: Option<&str>,
     ) -> anyhow::Result<Response<Incoming>> {
         let next_idx = cur_hop_idx + 1;
         if route.is_empty() || next_idx >= route.len() {
             anyhow::bail!("no next hop in route (len={}, cur={cur_hop_idx})", route.len());
         }
-        // Pure intermediate transit forwarding is retired: Ingress (hop 0) dials Landing (hop 1)
-        // directly over HarborFabric logical routing or its local ReverseTunnelHub.
-        if cur_hop_idx > 0 || next_idx != route.len() - 1 {
+        // Pure intermediate transit forwarding is retired: allow ONLY 2-hop [ingress -> landing]
+        // or the tightly-scoped signed 3-hop BRT2 hub handoff [ingress -> brt2_hub -> reverse_tunnel].
+        let brt2_hub_handoff = is_signed_brt2_hub_handoff(route, cur_hop_idx);
+        let allowed_hop = (cur_hop_idx == 0 && (route.len() == 2 || brt2_hub_handoff))
+            || (cur_hop_idx == 1 && brt2_hub_handoff);
+        if !allowed_hop {
             anyhow::bail!(
                 "transit_forwarding_retired: intermediate Berth transit forwarding is retired (cur_hop={cur_hop_idx}, route_len={}); ingress must route directly to landing via HarborFabric",
                 route.len()
             );
         }
         let next_hop = &route[next_idx];
+        if cur_hop_idx == 1 && next_hop.link_class != "reverse_tunnel" {
+            anyhow::bail!(
+                "transit_forwarding_retired: brt2 hub handoff hop 1 may only dispatch to local reverse_tunnel landing"
+            );
+        }
         let route_hdr = encode_route_header(route)?;
         let req_uri_str = if next_hop.link_class == "reverse_tunnel" {
             format!("http://node-{}.edge.internal{path}", next_hop.node_id)
@@ -2609,18 +2663,19 @@ impl EdgeServer {
         }
 
         let fwd_req = builder.body(body)?;
-        if next_hop.link_class == "reverse_tunnel" {
+        if cur_hop_idx == 1 || next_hop.link_class == "reverse_tunnel" {
             let hub = self
                 .rev_hub
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("reverse tunnel hub unavailable"))?;
             Ok(hub.round_trip(next_hop.node_id, fwd_req).await?)
         } else {
-            self.send_h2c_request_pooled(next_hop, &uri, fwd_req).await
+            self.send_h2c_request_pooled(next_hop, &uri, fwd_req, service_tag_override)
+                .await
         }
     }
 
-    // ---------- Authenticated Landing Tunnel Verification ----------
+    // ---------- Authenticated Tunnel Hop Verification (Landing + Signed BRT2 Hub Handoff) ----------
 
     async fn authenticate_tunnel_hop(
         &self,
@@ -2632,13 +2687,19 @@ impl EdgeServer {
             return Err(text_response(401, "missing session lease token"));
         }
         let is_landing_hop = hop_idx == hdr_route.len() - 1;
-        if !is_landing_hop {
+        let is_brt2_hub_hop = hop_idx == 1 && is_signed_brt2_hub_handoff(&hdr_route, hop_idx);
+        if !is_landing_hop && !is_brt2_hub_hop {
             return Err(transit_forwarding_retired_response());
         }
-        self.check_landing_outbox()?;
+        if is_landing_hop {
+            self.check_landing_outbox()?;
+        } else if self.rev_hub.is_none() {
+            return Err(text_response(503, "reverse tunnel hub unavailable"));
+        }
+        let expected_landing = if is_landing_hop { self.cfg.node_id } else { 0 };
         let admitted = self
             .gate
-            .admit(&lease_token, self.cfg.node_id)
+            .admit(&lease_token, expected_landing)
             .await
             .map_err(|e| admission_error_response(&e))?;
         let signed_route = admitted.claims().route_chain.clone();
@@ -2651,23 +2712,61 @@ impl EdgeServer {
         if hop_idx >= signed_route.len() || signed_route[hop_idx].node_id != self.cfg.node_id {
             return Err(text_response(403, "route hop node mismatch"));
         }
-        if !self.has_role(ROLE_LANDING) && !self.has_role(ROLE_COMPAT) {
-            return Err(text_response(403, "landing/compat role not enabled"));
+        if is_landing_hop {
+            if !self.has_role(ROLE_LANDING) && !self.has_role(ROLE_COMPAT) {
+                return Err(text_response(403, "landing/compat role not enabled"));
+            }
+        } else if !is_signed_brt2_hub_handoff(&signed_route, hop_idx)
+            || signed_route[1].node_id != self.cfg.node_id
+            || signed_route[2].link_class != "reverse_tunnel"
+        {
+            return Err(transit_forwarding_retired_response());
         }
         Ok((admitted, lease_token, signed_route, hop_idx))
     }
 
-    // ---------- /edge/v1/execute (Landing only; intermediate transit retired) ----------
+    // ---------- /edge/v1/execute (Landing + Signed BRT2 Hub Handoff; transit retired) ----------
 
     async fn handle_tunnel_execute(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
         let headers = req.headers().clone();
-        let (admitted, _lease_tok, signed_route, hop_idx) =
+        let (admitted, lease_tok, signed_route, hop_idx) =
             match self.authenticate_tunnel_hop(&headers).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
         if hop_idx < signed_route.len() - 1 {
-            return transit_forwarding_retired_response();
+            if !(hop_idx == 1 && is_signed_brt2_hub_handoff(&signed_route, hop_idx)) {
+                return transit_forwarding_retired_response();
+            }
+            let up_method = match single_header_opt(&headers, HEADER_UPSTREAM_METHOD) {
+                Ok(Some(m)) if !m.is_empty() => m,
+                Ok(_) => "POST".into(),
+                Err(resp) => return resp,
+            };
+            let up_url = match single_header_opt(&headers, HEADER_UPSTREAM_URL) {
+                Ok(Some(u)) if !u.is_empty() => u,
+                Ok(_) => return text_response(400, "missing X-Berth-Upstream-URL"),
+                Err(resp) => return resp,
+            };
+            let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
+                .then(|| admitted.claims().service_tag.clone());
+            return match self
+                .next_hop_dispatch(
+                    &signed_route,
+                    hop_idx,
+                    TUNNEL_EXECUTE_PATH,
+                    &lease_tok,
+                    &up_method,
+                    &up_url,
+                    &headers,
+                    req.into_body().boxed(),
+                    service_tag_override.as_deref(),
+                )
+                .await
+            {
+                Ok(resp) => stream_incoming_with_revocation(resp, admitted),
+                Err(e) => text_response(502, format!("brt2 hub handoff execute failed: {e}")),
+            };
         }
         let up_method = match single_header_opt(&headers, HEADER_UPSTREAM_METHOD) {
             Ok(Some(m)) if !m.is_empty() => m,
@@ -3214,17 +3313,43 @@ impl EdgeServer {
         resp_builder.body(channel_body(rx)).unwrap()
     }
 
-    // ---------- /edge/v1/connect (Landing only; intermediate transit retired) ----------
+    // ---------- /edge/v1/connect (Landing + Signed BRT2 Hub Handoff; transit retired) ----------
 
     async fn handle_tunnel_connect(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
         let headers = req.headers().clone();
-        let (admitted, _lease_tok, signed_route, hop_idx) =
+        let (admitted, lease_tok, signed_route, hop_idx) =
             match self.authenticate_tunnel_hop(&headers).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
         if hop_idx < signed_route.len() - 1 {
-            return transit_forwarding_retired_response();
+            if !(hop_idx == 1 && is_signed_brt2_hub_handoff(&signed_route, hop_idx)) {
+                return transit_forwarding_retired_response();
+            }
+            let connect_target = match single_header_opt(&headers, HEADER_CONNECT_TARGET) {
+                Ok(Some(t)) if !t.is_empty() => t,
+                Ok(_) => return text_response(400, "missing X-Berth-Connect-Target"),
+                Err(resp) => return resp,
+            };
+            let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
+                .then(|| admitted.claims().service_tag.clone());
+            return match self
+                .next_hop_dispatch(
+                    &signed_route,
+                    hop_idx,
+                    TUNNEL_CONNECT_PATH,
+                    &lease_tok,
+                    "CONNECT",
+                    &connect_target,
+                    &headers,
+                    req.into_body().boxed(),
+                    service_tag_override.as_deref(),
+                )
+                .await
+            {
+                Ok(resp) => stream_incoming_with_revocation(resp, admitted),
+                Err(e) => text_response(502, format!("brt2 hub handoff connect failed: {e}")),
+            };
         }
         let connect_target = match single_header_opt(&headers, HEADER_CONNECT_TARGET) {
             Ok(Some(t)) if !t.is_empty() => t,
@@ -3357,17 +3482,43 @@ impl EdgeServer {
             .unwrap()
     }
 
-    // ---------- /edge/v1/ws-bridge (Landing only; intermediate transit retired) ----------
+    // ---------- /edge/v1/ws-bridge (Landing + Signed BRT2 Hub Handoff; transit retired) ----------
 
     async fn handle_tunnel_ws_bridge(self: Arc<Self>, req: Request<Incoming>) -> Response<EdgeBody> {
         let headers = req.headers().clone();
-        let (admitted, _lease_tok, signed_route, hop_idx) =
+        let (admitted, lease_tok, signed_route, hop_idx) =
             match self.authenticate_tunnel_hop(&headers).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
         if hop_idx < signed_route.len() - 1 {
-            return transit_forwarding_retired_response();
+            if !(hop_idx == 1 && is_signed_brt2_hub_handoff(&signed_route, hop_idx)) {
+                return transit_forwarding_retired_response();
+            }
+            let up_url = match single_header_opt(&headers, HEADER_UPSTREAM_URL) {
+                Ok(Some(u)) if !u.is_empty() => u,
+                Ok(_) => return text_response(400, "missing X-Berth-Upstream-URL"),
+                Err(resp) => return resp,
+            };
+            let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
+                .then(|| admitted.claims().service_tag.clone());
+            return match self
+                .next_hop_dispatch(
+                    &signed_route,
+                    hop_idx,
+                    TUNNEL_WS_BRIDGE_PATH,
+                    &lease_tok,
+                    "GET",
+                    &up_url,
+                    &headers,
+                    req.into_body().boxed(),
+                    service_tag_override.as_deref(),
+                )
+                .await
+            {
+                Ok(resp) => stream_incoming_with_revocation_mode(resp, admitted, true),
+                Err(e) => text_response(502, format!("brt2 hub handoff ws-bridge failed: {e}")),
+            };
         }
         let mut up_url = match single_header_opt(&headers, HEADER_UPSTREAM_URL) {
             Ok(Some(u)) if !u.is_empty() => u,
@@ -4850,6 +5001,16 @@ impl IncomingFrameReader {
     }
 }
 
+/// Returns `true` ONLY for the tightly-scoped, Central Ed25519-signed 3-hop Reverse-Tunnel Hub
+/// handoff: `[ingress (direct) -> brt2_hub (direct via HarborFabric) -> landing (reverse_tunnel)]`.
+/// All other multi-hop / intermediate transit chains remain permanently retired (`HTTP 410`).
+fn is_signed_brt2_hub_handoff(route: &[RouteHop], hop_idx: usize) -> bool {
+    route.len() == 3
+        && route[1].link_class != "reverse_tunnel"
+        && route[2].link_class == "reverse_tunnel"
+        && (hop_idx == 0 || hop_idx == 1)
+}
+
 fn transit_forwarding_retired_response() -> Response<EdgeBody> {
     json_response(
         410,
@@ -5216,6 +5377,7 @@ mod failover_tests {
             grant_id: 55,
             ingress_node_id: 7,
             landing_node_id: 7,
+            service_tag: String::new(),
             route_chain: vec![],
             cohort_timezone: String::new(),
             cohort_country_code: String::new(),
@@ -5322,6 +5484,7 @@ mod failover_tests {
             grant_id: 88,
             ingress_node_id: 7,
             landing_node_id: 7,
+            service_tag: String::new(),
             route_chain: vec![RouteHop {
                 node_id: 7,
                 node_name: "self-land-7".into(),
@@ -5454,6 +5617,7 @@ mod failover_tests {
             grant_id: 0,
             ingress_node_id: 1,
             landing_node_id: 3,
+            service_tag: String::new(),
             route_chain: route.clone(),
             cohort_timezone: String::new(),
             cohort_country_code: String::new(),
@@ -5483,6 +5647,435 @@ mod failover_tests {
 
         let _ = stop_tx.send(true);
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn signed_brt2_hub_handoff_routes_execute_connect_ws_and_probe_and_rejects_forged_direct() {
+        use crate::proto::{
+            PROBE_TARGET_GSTATIC_204, ProbeTokenClaims, RevocationSnapshot, WS_CLOSE_NORMAL,
+            WS_OP_TEXT, sign_lease, sign_probe_token, sign_revocation_snapshot,
+        };
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let central_sk = SigningKey::from_bytes(&[31u8; 32]);
+        let hub_sk = SigningKey::from_bytes(&[32u8; 32]);
+        let land_sk = SigningKey::from_bytes(&[33u8; 32]);
+        let now = now_unix();
+
+        let make_gate = || {
+            let g = AdmissionGate::new(Some(central_sk.verifying_key()), None, None, 0, 0);
+            let mut snap = RevocationSnapshot {
+                seq: 1,
+                issued_at: now - 1,
+                valid_until: now + 300,
+                revoked_lease_ids: vec![],
+                revoked_grant_ids: vec![],
+                revoked_api_key_ids: vec![],
+                cage_min_epochs: BTreeMap::new(),
+                kid: String::new(),
+                sig: String::new(),
+            };
+            sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+            g.update_snapshot(snap).unwrap();
+            g
+        };
+
+        // 1) Local upstream test servers (HTTP execute + /generate_204, TCP echo for CONNECT, WS echo).
+        let up_http_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_http_addr = up_http_ln.local_addr().unwrap();
+        let up_http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = up_http_ln.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    if req_text.starts_with("GET /generate_204") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if req_text.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let key = req_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
+                            })
+                            .unwrap_or("");
+                        let accept = compute_websocket_accept(key);
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if s.write_all(hs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let (r, mut w) = s.into_split();
+                        let mut br = BufReader::new(r);
+                        if let Ok((op, payload)) = read_rfc6455_frame(&mut br, 65536).await {
+                            let mut echoed = b"ws-echo:".to_vec();
+                            echoed.extend_from_slice(&payload);
+                            let _ = write_rfc6455_frame(&mut w, op, &echoed, false).await;
+                            let _ = write_rfc6455_close(&mut w, WS_CLOSE_NORMAL, "bye", false).await;
+                        }
+                    } else {
+                        let body = b"{\"ok\":true,\"via\":\"brt2-handoff\"}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let up_tcp_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_tcp_addr = up_tcp_ln.local_addr().unwrap();
+        let up_tcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = up_tcp_ln.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let mut out = b"tcp-echo:".to_vec();
+                        out.extend_from_slice(&buf[..n]);
+                        let _ = s.write_all(&out).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        // 2) Node 2 (hyonix-sg): BRT2 Hub with real ReverseTunnelHub.
+        let mut peer_keys = HashMap::new();
+        peer_keys.insert(2, hub_sk.verifying_key());
+        peer_keys.insert(3, land_sk.verifying_key());
+        let rev_hub = ReverseTunnelHub::new(2, hub_sk, peer_keys.clone());
+        let rev_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rev_addr = rev_ln.local_addr().unwrap();
+        let rev_hub_task = tokio::spawn({
+            let h = Arc::clone(&rev_hub);
+            let rx = stop_rx.clone();
+            async move { h.serve_listener(rev_ln, rx).await }
+        });
+
+        let mut hub_cfg = Config::default();
+        hub_cfg.node_id = 2;
+        hub_cfg.node_name = "hyonix-sg".into();
+        hub_cfg.roles = vec![ROLE_INGRESS_RELAY.into()];
+        hub_cfg.apply_defaults();
+        let hub_guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let hub_exec = LandingCageExecutor::new(Arc::clone(&hub_guard));
+        let hub_srv = EdgeServer::new(
+            hub_cfg,
+            None,
+            make_gate(),
+            None,
+            Some(Arc::clone(&rev_hub)),
+            hub_exec,
+            hub_guard,
+        );
+        let hub_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_ln.local_addr().unwrap();
+        let hub_srv_task = tokio::spawn({
+            let s = Arc::clone(&hub_srv);
+            let rx = stop_rx.clone();
+            async move { s.serve_listener(hub_ln, rx).await }
+        });
+
+        // 3) Node 3 (legend-sg): NAT Landing connected outbound to Node 2's ReverseTunnelHub.
+        let mut land_cfg = Config::default();
+        land_cfg.node_id = 3;
+        land_cfg.node_name = "legend-sg".into();
+        land_cfg.roles = vec![ROLE_LANDING.into()];
+        land_cfg.test_allow_loopback_hosts = vec![up_http_addr.to_string(), up_tcp_addr.to_string()];
+        land_cfg.test_probe_204_url = format!("http://{up_http_addr}/generate_204");
+        land_cfg.apply_defaults();
+        let land_guard = Arc::new(CompatSsrfGuard::new(&[], &land_cfg.test_allow_loopback_hosts));
+        let land_exec = LandingCageExecutor::new(Arc::clone(&land_guard));
+        let land_srv = EdgeServer::new(
+            land_cfg,
+            None,
+            make_gate(),
+            None,
+            None,
+            land_exec,
+            land_guard,
+        );
+        let rev_client = ReverseTunnelClient::new(3, land_sk, rev_addr.to_string(), peer_keys);
+        rev_client.update_allowed_hub_node_ids(HashSet::from([2]));
+        let rev_client_task = tokio::spawn({
+            let c = Arc::clone(&rev_client);
+            let svc = EdgeHttpService {
+                server: Arc::clone(&land_srv),
+            };
+            let rx = stop_rx.clone();
+            async move { c.run(svc, rx).await }
+        });
+        let wait_rev = Instant::now() + Duration::from_secs(3);
+        while !rev_hub.connected_node_ids().contains(&3) {
+            assert!(Instant::now() < wait_rev, "legend-sg must connect to hyonix-sg BRT2 hub");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 4) Node 1 (po0-gz): CN Mainland Ingress (NO rev_hub!).
+        let mut ing_cfg = Config::default();
+        ing_cfg.node_id = 1;
+        ing_cfg.node_name = "po0-gz".into();
+        ing_cfg.roles = vec![ROLE_INGRESS_RELAY.into()];
+        ing_cfg.apply_defaults();
+        let ing_guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let ing_exec = LandingCageExecutor::new(Arc::clone(&ing_guard));
+        let ing_srv = EdgeServer::new(ing_cfg, None, make_gate(), None, None, ing_exec, ing_guard);
+        let ing_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ing_addr = ing_ln.local_addr().unwrap();
+        let ing_srv_task = tokio::spawn({
+            let s = Arc::clone(&ing_srv);
+            let rx = stop_rx.clone();
+            async move { s.serve_listener(ing_ln, rx).await }
+        });
+
+        let brt2_route = vec![
+            RouteHop {
+                node_id: 1,
+                node_name: "po0-gz".into(),
+                role: ROLE_INGRESS_RELAY.into(),
+                addr: ing_addr.to_string(),
+                link_class: "direct".into(),
+            },
+            RouteHop {
+                node_id: 2,
+                node_name: "hyonix-sg".into(),
+                role: ROLE_INGRESS_RELAY.into(),
+                addr: hub_addr.to_string(),
+                link_class: "direct".into(),
+            },
+            RouteHop {
+                node_id: 3,
+                node_name: "legend-sg".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "reverse_tunnel".into(),
+            },
+        ];
+        let lease_claims = SessionLeaseClaims {
+            lease_id: "l-brt2-handoff".into(),
+            jti: "j-brt2-handoff".into(),
+            user_id: 1,
+            api_key_id: 1,
+            work_session_id: 1,
+            platform: "openai".into(),
+            account_id: 1,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 1,
+            landing_node_id: 3,
+            service_tag: String::new(),
+            route_chain: brt2_route.clone(),
+            cohort_timezone: String::new(),
+            cohort_country_code: String::new(),
+            cohort_locale: String::new(),
+            rev_seq: 1,
+            lease_epoch: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let brt2_lease_tok = sign_lease(&central_sk, "k1", &lease_claims).unwrap();
+
+        // A) /edge/v1/execute through full 3-hop [po0-gz -> hyonix-sg -> legend-sg (reverse_tunnel)]!
+        {
+            let mut s = tokio::net::TcpStream::connect(ing_addr).await.unwrap();
+            let req = format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: {ing_addr}\r\nAuthorization: Bearer {brt2_lease_tok}\r\nX-Berth-Upstream-URL: http://{up_http_addr}/v1/responses\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200")
+                    && resp_str.contains("brt2-handoff")
+                    && resp_str.to_ascii_lowercase().contains("x-berth-landing-node: legend-sg"),
+                "3-hop BRT2 hub handoff execute failed: {resp_str}"
+            );
+        }
+
+        // B) /edge/v1/connect through full 3-hop [po0-gz -> hyonix-sg -> legend-sg (reverse_tunnel)]!
+        {
+            let mut s = tokio::net::TcpStream::connect(ing_addr).await.unwrap();
+            let req = format!(
+                "CONNECT {up_tcp_addr} HTTP/1.1\r\nHost: {up_tcp_addr}\r\nX-Berth-Lease: {brt2_lease_tok}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut hs = vec![0u8; 256];
+            let n = s.read(&mut hs).await.unwrap();
+            let hs_str = String::from_utf8_lossy(&hs[..n]);
+            assert!(
+                hs_str.starts_with("HTTP/1.1 200"),
+                "3-hop BRT2 hub handoff CONNECT failed: {hs_str}"
+            );
+            s.write_all(b"hello-connect").await.unwrap();
+            let mut echoed = vec![0u8; 64];
+            let m = s.read(&mut echoed).await.unwrap();
+            assert_eq!(&echoed[..m], b"tcp-echo:hello-connect");
+        }
+
+        // C) /edge/v1/ws-bridge through full 3-hop [po0-gz -> hyonix-sg -> legend-sg (reverse_tunnel)]!
+        {
+            let mut s = tokio::net::TcpStream::connect(ing_addr).await.unwrap();
+            let req = format!(
+                "GET /v1/realtime HTTP/1.1\r\nHost: {up_http_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Berth-Lease: {brt2_lease_tok}\r\nX-Berth-Upstream-URL: ws://{up_http_addr}/v1/realtime\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut br = BufReader::new(s);
+            let mut hs_lines = String::new();
+            loop {
+                let mut line = String::new();
+                tokio::io::AsyncBufReadExt::read_line(&mut br, &mut line)
+                    .await
+                    .unwrap();
+                hs_lines.push_str(&line);
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                hs_lines.starts_with("HTTP/1.1 101"),
+                "3-hop BRT2 hub handoff WS upgrade failed: {hs_lines}"
+            );
+            write_rfc6455_frame(br.get_mut(), 0x80 | WS_OP_TEXT, b"ping-ws", true)
+                .await
+                .unwrap();
+            let (op, payload) = read_rfc6455_frame(&mut br, 65536).await.unwrap();
+            assert_eq!(op & 0x0F, WS_OP_TEXT);
+            assert_eq!(&payload, b"ws-echo:ping-ws");
+        }
+
+        // D) /edge/v1/probe/204 through full 3-hop [po0-gz -> hyonix-sg -> legend-sg (reverse_tunnel)]!
+        {
+            let probe_claims = ProbeTokenClaims {
+                jti: "probe-brt2-1".into(),
+                user_id: 1,
+                proxy_id: 53,
+                ingress_node_id: 1,
+                landing_node_id: 3,
+                service_tag: String::new(),
+                traffic_class: String::new(),
+                route_chain: brt2_route.clone(),
+                probe_target: PROBE_TARGET_GSTATIC_204.into(),
+                iat: now - 1,
+                exp: now + 60,
+            };
+            let probe_tok = sign_probe_token(&central_sk, "k1", &probe_claims).unwrap();
+            let mut s = tokio::net::TcpStream::connect(ing_addr).await.unwrap();
+            let req = format!(
+                "POST {TUNNEL_PROBE_204_PATH} HTTP/1.1\r\nHost: {ing_addr}\r\nX-Berth-Probe-Token: {probe_tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200"),
+                "3-hop BRT2 hub handoff probe/204 failed: {resp_str}"
+            );
+            let body_json: serde_json::Value =
+                serde_json::from_str(resp_str.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body_json["ok"], serde_json::json!(true));
+            assert_eq!(body_json["upstream_status"], serde_json::json!(204));
+            assert_eq!(body_json["ingress_node_id"], serde_json::json!(1));
+            assert_eq!(body_json["landing_node_id"], serde_json::json!(3));
+            assert_eq!(body_json["landing_node_name"], serde_json::json!("legend-sg"));
+            assert_eq!(
+                body_json["route_hops"],
+                serde_json::json!(["po0-gz", "hyonix-sg", "legend-sg"])
+            );
+        }
+
+        // E) Security regression checks:
+        //    1) Signed 3-hop DIRECT landing (route[2].link_class == "direct") -> HTTP 410 transit_forwarding_retired
+        //       on execute, connect, ws-bridge, AND probe/204!
+        //    2) Forged header claiming link_class == "reverse_tunnel" against a signed direct lease -> HTTP 403!
+        let mut direct_3hop = brt2_route.clone();
+        direct_3hop[2].link_class = "direct".into();
+        direct_3hop[2].addr = "127.0.0.1:9".into();
+        let mut direct_claims = lease_claims.clone();
+        direct_claims.lease_id = "l-direct-3hop".into();
+        direct_claims.jti = "j-direct-3hop".into();
+        direct_claims.route_chain = direct_3hop.clone();
+        let direct_lease_tok = sign_lease(&central_sk, "k1", &direct_claims).unwrap();
+        let direct_route_hdr = encode_route_header(&direct_3hop).unwrap();
+        let forged_brt2_hdr = encode_route_header(&brt2_route).unwrap();
+
+        for path in [TUNNEL_EXECUTE_PATH, TUNNEL_CONNECT_PATH, TUNNEL_WS_BRIDGE_PATH] {
+            let mut s = tokio::net::TcpStream::connect(hub_addr).await.unwrap();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {hub_addr}\r\nX-Berth-Route: {direct_route_hdr}\r\nX-Berth-Hop-Index: 1\r\nX-Berth-Lease: {direct_lease_tok}\r\nX-Berth-Upstream-URL: http://{up_http_addr}/v1/responses\r\nX-Berth-Connect-Target: {up_tcp_addr}\r\nContent-Length: 0\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                resp.starts_with("HTTP/1.1 410") && resp.contains("transit_forwarding_retired"),
+                "direct 3-hop must return 410 on {path}, got: {resp}"
+            );
+
+            // Forged header claiming reverse_tunnel while signed lease has direct -> 403!
+            let mut sf = tokio::net::TcpStream::connect(hub_addr).await.unwrap();
+            let forged_req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {hub_addr}\r\nX-Berth-Route: {forged_brt2_hdr}\r\nX-Berth-Hop-Index: 1\r\nX-Berth-Lease: {direct_lease_tok}\r\nX-Berth-Upstream-URL: http://{up_http_addr}/v1/responses\r\nX-Berth-Connect-Target: {up_tcp_addr}\r\nContent-Length: 0\r\n\r\n"
+            );
+            sf.write_all(forged_req.as_bytes()).await.unwrap();
+            let nf = sf.read(&mut buf).await.unwrap();
+            let resp_f = String::from_utf8_lossy(&buf[..nf]);
+            assert!(
+                resp_f.starts_with("HTTP/1.1 403"),
+                "forged reverse_tunnel header against direct lease must return 403 on {path}, got: {resp_f}"
+            );
+        }
+
+        let direct_probe_claims = ProbeTokenClaims {
+            jti: "probe-direct-3hop".into(),
+            user_id: 1,
+            proxy_id: 53,
+            ingress_node_id: 1,
+            landing_node_id: 3,
+            service_tag: String::new(),
+            traffic_class: String::new(),
+            route_chain: direct_3hop,
+            probe_target: PROBE_TARGET_GSTATIC_204.into(),
+            iat: now - 1,
+            exp: now + 60,
+        };
+        let direct_probe_tok = sign_probe_token(&central_sk, "k1", &direct_probe_claims).unwrap();
+        let mut sp = tokio::net::TcpStream::connect(hub_addr).await.unwrap();
+        let probe_req = format!(
+            "POST {TUNNEL_PROBE_204_PATH} HTTP/1.1\r\nHost: {hub_addr}\r\nX-Berth-Probe-Token: {direct_probe_tok}\r\nX-Berth-Hop-Index: 1\r\nContent-Length: 0\r\n\r\n"
+        );
+        sp.write_all(probe_req.as_bytes()).await.unwrap();
+        let mut pbuf = vec![0u8; 2048];
+        let pn = sp.read(&mut pbuf).await.unwrap();
+        let presp = String::from_utf8_lossy(&pbuf[..pn]);
+        assert!(
+            presp.starts_with("HTTP/1.1 410") && presp.contains("transit_forwarding_retired"),
+            "direct 3-hop probe at hop 1 must return 410, got: {presp}"
+        );
+
+        let _ = stop_tx.send(true);
+        up_http_task.abort();
+        up_tcp_task.abort();
+        let _ = ing_srv_task.await;
+        let _ = hub_srv_task.await;
+        let _ = rev_client_task.await;
+        let _ = rev_hub_task.await;
     }
 
     #[test]

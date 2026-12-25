@@ -1234,7 +1234,87 @@ func writeTransitForwardingRetired(w http.ResponseWriter) {
 	})
 }
 
-// ---------- Tunnel Dispatch Helpers (Ingress -> Landing Direct / Fabric / Reverse Tunnel) ----------
+// isSignedBRT2HubHandoff reports whether route is the tightly-scoped 3-hop signed BRT2 hub handoff:
+// [ingress (direct) -> brt2_hub (direct) -> landing (reverse_tunnel)] at hopIdx 0 or 1.
+func isSignedBRT2HubHandoff(route []edgeproto.RouteHop, hopIdx int) bool {
+	return len(route) == 3 &&
+		route[1].LinkClass != "reverse_tunnel" &&
+		route[2].LinkClass == "reverse_tunnel" &&
+		(hopIdx == 0 || hopIdx == 1)
+}
+
+func (s *EdgeServer) handleBRT2HubHandoff(
+	w http.ResponseWriter,
+	r *http.Request,
+	hdrRoute []edgeproto.RouteHop,
+	hopIdx int,
+	path string,
+	method string,
+	target string,
+) {
+	if hopIdx != 1 || !isSignedBRT2HubHandoff(hdrRoute, hopIdx) {
+		writeTransitForwardingRetired(w)
+		return
+	}
+	if s.reverseHub == nil {
+		http.Error(w, "reverse tunnel hub unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	leaseToken := extractBearerLease(r)
+	if leaseToken == "" {
+		http.Error(w, "missing session lease token", http.StatusUnauthorized)
+		return
+	}
+	admitted, err := s.gate.Admit(r.Context(), leaseToken, 0, nil)
+	if err != nil {
+		writeAdmissionError(w, err)
+		return
+	}
+	defer admitted.Release()
+
+	signedRoute := admitted.Claims().RouteChain
+	if len(signedRoute) != len(hdrRoute) || !isSignedBRT2HubHandoff(signedRoute, hopIdx) || signedRoute[1].NodeID != s.cfg.NodeID {
+		http.Error(w, "tunnel route header conflicts with signed lease route", http.StatusForbidden)
+		return
+	}
+	for i := range signedRoute {
+		if signedRoute[i] != hdrRoute[i] {
+			http.Error(w, "tunnel route header conflicts with signed lease route", http.StatusForbidden)
+			return
+		}
+	}
+
+	resp, err := s.nextHopDispatch(admitted.Context(), signedRoute, hopIdx, path, leaseToken, method, target, r.Header, r.Body)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("brt2 hub handoff failed: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	copyForwardHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// ---------- Tunnel Dispatch Helpers (Ingress -> Landing / Signed BRT2 Hub Handoff) ----------
 
 func (s *EdgeServer) nextHopDispatch(
 	ctx context.Context,
@@ -1255,13 +1335,18 @@ func (s *EdgeServer) nextHopDispatch(
 		// Current node IS the final landing hop — execute directly locally via internal dispatch!
 		return nil, errors.New("edge: no next hop in route")
 	}
-	// Pure intermediate transit forwarding is retired: Ingress (hop 0) dials Landing (hop 1)
-	// directly via HarborFabric logical routing or its local ReverseTunnelHub.
-	if curHopIdx > 0 || nextIdx != len(route)-1 {
+	// Pure intermediate transit forwarding is retired: allow ONLY 2-hop [ingress -> landing]
+	// or the tightly-scoped signed 3-hop BRT2 hub handoff [ingress -> brt2_hub -> reverse_tunnel].
+	brt2Handoff := isSignedBRT2HubHandoff(route, curHopIdx)
+	allowedHop := (curHopIdx == 0 && (len(route) == 2 || brt2Handoff)) || (curHopIdx == 1 && brt2Handoff)
+	if !allowedHop {
 		return nil, ErrTransitForwardingRetired
 	}
 
 	nextHop := route[nextIdx]
+	if curHopIdx == 1 && nextHop.LinkClass != "reverse_tunnel" {
+		return nil, ErrTransitForwardingRetired
+	}
 	routeHdr, err := edgeproto.EncodeRouteHeader(route)
 	if err != nil {
 		return nil, err
@@ -1427,8 +1512,17 @@ func (s *EdgeServer) handleTunnelConnect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Intermediate Berth transit forwarding is retired; HarborFabric owns multi-hop physical forwarding.
+	// Intermediate Berth transit forwarding is retired; allow ONLY signed 3-hop BRT2 hub handoff at hop 1.
 	if hopIdx < len(route)-1 {
+		if hopIdx == 1 && isSignedBRT2HubHandoff(route, hopIdx) {
+			connectTarget := strings.TrimSpace(r.Header.Get(edgeproto.HeaderConnectTarget))
+			if connectTarget == "" {
+				http.Error(w, "missing X-Berth-Connect-Target", http.StatusBadRequest)
+				return
+			}
+			s.handleBRT2HubHandoff(w, r, route, hopIdx, edgeproto.TunnelConnectPath, http.MethodConnect, connectTarget)
+			return
+		}
 		writeTransitForwardingRetired(w)
 		return
 	}
@@ -1643,8 +1737,21 @@ func (s *EdgeServer) handleTunnelExecute(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Intermediate Berth transit forwarding is retired; HarborFabric owns multi-hop physical forwarding.
+	// Intermediate Berth transit forwarding is retired; allow ONLY signed 3-hop BRT2 hub handoff at hop 1.
 	if hopIdx < len(route)-1 {
+		if hopIdx == 1 && isSignedBRT2HubHandoff(route, hopIdx) {
+			upMethod := strings.TrimSpace(r.Header.Get(edgeproto.HeaderUpstreamMethod))
+			if upMethod == "" {
+				upMethod = http.MethodPost
+			}
+			upURL := strings.TrimSpace(r.Header.Get(edgeproto.HeaderUpstreamURL))
+			if upURL == "" {
+				http.Error(w, "missing X-Berth-Upstream-URL", http.StatusBadRequest)
+				return
+			}
+			s.handleBRT2HubHandoff(w, r, route, hopIdx, edgeproto.TunnelExecutePath, upMethod, upURL)
+			return
+		}
 		writeTransitForwardingRetired(w)
 		return
 	}
@@ -1885,8 +1992,17 @@ func (s *EdgeServer) handleTunnelWSBridge(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Intermediate Berth transit forwarding is retired; HarborFabric owns multi-hop physical forwarding.
+	// Intermediate Berth transit forwarding is retired; allow ONLY signed 3-hop BRT2 hub handoff at hop 1.
 	if hopIdx < len(route)-1 {
+		if hopIdx == 1 && isSignedBRT2HubHandoff(route, hopIdx) {
+			upURL := strings.TrimSpace(r.Header.Get(edgeproto.HeaderUpstreamURL))
+			if upURL == "" {
+				http.Error(w, "missing X-Berth-Upstream-URL", http.StatusBadRequest)
+				return
+			}
+			s.handleBRT2HubHandoff(w, r, route, hopIdx, edgeproto.TunnelWSBridgePath, http.MethodGet, upURL)
+			return
+		}
 		writeTransitForwardingRetired(w)
 		return
 	}

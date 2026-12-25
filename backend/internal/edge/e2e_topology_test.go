@@ -335,13 +335,14 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	)
 	go func() { _ = revHub.Serve(ctx, revHubLn) }()
 
+	transitCentralClient := edge.NewCentralClient(centralSrv.URL, transitNode.ID, transitPriv, nil)
 	transitCfg := &edge.Config{
 		NodeID: transitNode.ID, NodeName: transitNode.Name,
 		Roles: []string{edge.RoleTransit},
 	}
 	transitSrv, err := edge.NewEdgeServer(edge.EdgeServerOptions{
 		Config: transitCfg, CentralPubKey: centralPub,
-		CentralClient: edge.NewCentralClient(centralSrv.URL, transitNode.ID, transitPriv, nil),
+		CentralClient: transitCentralClient,
 		ReverseHub:    revHub,
 	})
 	require.NoError(t, err)
@@ -426,13 +427,14 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	require.NoError(t, err)
 	go func() { _ = relaySrv.Serve(ctx, relayLn) }()
 
-	// Push fresh signed RevocationSnapshot + active grant limits from Central heartbeat to Relay + both Landings!
+	// Push fresh signed RevocationSnapshot + active grant limits from Central heartbeat to Relay, BRT2 Hub, and both Landings!
 	syncSnapshots := func() {
 		for _, pair := range []struct {
 			c *edge.CentralClient
 			s *edge.EdgeServer
 		}{
 			{relayCentralClient, relaySrv},
+			{transitCentralClient, transitSrv},
 			{directCentralClient, landDirectSrv},
 			{revCentralClient, landRevSrv},
 		} {
@@ -481,8 +483,9 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 		LandingNodeID: landRevNode.ID, PeerCountryCode: "CN",
 	})
 	require.NoError(t, err)
-	require.Len(t, leaseRev.RouteChain, 2) // gz-relay =(rev)=> tokyo-home
-	require.Equal(t, service.LinkClassReverseTunnel, leaseRev.RouteChain[1].LinkClass)
+	require.Len(t, leaseRev.RouteChain, 3) // gz-relay -> sh-jp-iplc (BRT2 hub) =(rev)=> tokyo-home
+	require.Equal(t, service.LinkClassDirect, leaseRev.RouteChain[1].LinkClass)
+	require.Equal(t, service.LinkClassReverseTunnel, leaseRev.RouteChain[2].LinkClass)
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	relayURL := "http://" + relayLn.Addr().String()
