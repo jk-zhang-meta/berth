@@ -1,13 +1,22 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use chrono::DateTime;
 use ed25519_dalek::SigningKey;
+use fabric_proto::TrunkProtectionMode;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use reqwest::Client;
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio_rustls::TlsConnector;
+use url::Url;
 
+use crate::fabric::FabricBridge;
 use crate::prober::{MeasuredPeerLink, ProbeTarget};
 use crate::proto::{
     HEADER_NODE_ID, HEADER_NODE_SIGNATURE, HEADER_NODE_TIMESTAMP, RevocationSnapshot, RouteHop,
@@ -232,30 +241,116 @@ pub struct FailoverResult {
     pub recommended_cohort: Option<serde_json::Value>,
 }
 
+const MAX_CENTRAL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const CENTRAL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const CENTRAL_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(35);
+
 pub struct CentralClient {
     base_url: String,
+    central_host: String,
+    central_port: u16,
+    central_host_header: String,
     node_id: i64,
     priv_key: SigningKey,
     http: Client,
     long_poll_http: Client,
+    fabric: Option<Arc<FabricBridge>>,
+    tls_connector: TlsConnector,
+}
+
+fn build_central_tls_connector() -> Result<TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    build_central_tls_connector_with_roots(roots)
+}
+
+fn build_central_tls_connector_with_roots(roots: rustls::RootCertStore) -> Result<TlsConnector> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configure rustls protocol versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
 impl CentralClient {
     pub fn new(base_url: &str, node_id: i64, priv_key: SigningKey) -> Result<Self> {
+        Self::new_with_fabric(base_url, node_id, priv_key, None)
+    }
+
+    pub fn new_with_fabric(
+        base_url: &str,
+        node_id: i64,
+        priv_key: SigningKey,
+        fabric: Option<Arc<FabricBridge>>,
+    ) -> Result<Self> {
+        let tls_connector = build_central_tls_connector()?;
+        Self::new_with_fabric_and_tls(base_url, node_id, priv_key, fabric, tls_connector)
+    }
+
+    fn new_with_fabric_and_tls(
+        base_url: &str,
+        node_id: i64,
+        priv_key: SigningKey,
+        fabric: Option<Arc<FabricBridge>>,
+        tls_connector: TlsConnector,
+    ) -> Result<Self> {
+        let trimmed = base_url.trim().trim_end_matches('/').to_string();
+        let parsed = Url::parse(&trimmed)
+            .with_context(|| format!("parse central_url `{trimmed}`"))?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            bail!("unsupported central_url scheme `{scheme}`");
+        }
+        if fabric.is_some() && scheme != "https" {
+            bail!(
+                "central_url `{trimmed}` must use https:// when HarborFabric berth.bhe1 transport is enabled (e2e_tls13)"
+            );
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("central_url `{trimmed}` must not contain query or fragment");
+        }
+        let base_path = parsed.path().trim_end_matches('/');
+        if fabric.is_some() && !base_path.is_empty() {
+            bail!(
+                "central_url `{trimmed}` must use root path (Central serves /api/v1/internal/edge at root; non-root prefix `{base_path}` is unsupported)"
+            );
+        }
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| anyhow!("central_url `{trimmed}` missing host"))?
+            .to_owned();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| anyhow!("central_url `{trimmed}` missing port"))?;
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let host_header = if port == default_port {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
         let http = Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(CENTRAL_RPC_TIMEOUT)
             .build()
             .context("build central http client")?;
         let long_poll_http = Client::builder()
-            .timeout(Duration::from_secs(35))
+            .timeout(CENTRAL_LONG_POLL_TIMEOUT)
             .build()
             .context("build central long-poll client")?;
         Ok(Self {
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            base_url: trimmed,
+            central_host: host,
+            central_port: port,
+            central_host_header: host_header,
             node_id,
             priv_key,
             http,
             long_poll_http,
+            fabric,
+            tls_connector,
         })
     }
 
@@ -276,6 +371,24 @@ impl CentralClient {
             ts,
             &body_bytes,
         )?;
+        if let Some(ref fb) = self.fabric {
+            let timeout = if std::ptr::eq(client, &self.long_poll_http) {
+                CENTRAL_LONG_POLL_TIMEOUT
+            } else {
+                CENTRAL_RPC_TIMEOUT
+            };
+            return self
+                .do_signed_json_via_fabric(
+                    fb,
+                    method.as_str(),
+                    path_with_query,
+                    ts,
+                    &sig,
+                    body_bytes,
+                    timeout,
+                )
+                .await;
+        }
         let url = format!("{}{}", self.base_url, path_with_query);
         let mut req = client
             .request(method, &url)
@@ -290,6 +403,75 @@ impl CentralClient {
         let status = resp.status().as_u16();
         let raw = resp.bytes().await?.to_vec();
         Ok((status, raw))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn do_signed_json_via_fabric(
+        &self,
+        fb: &FabricBridge,
+        method_str: &str,
+        path_with_query: &str,
+        ts: i64,
+        sig: &str,
+        body_bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        let target_addr = format!("{}:{}", self.central_host, self.central_port);
+        let intent = fb.resolve_trunk_mgmt_intent(&target_addr);
+        let Some((peer_node_id, service_tag)) = intent.peer_and_service() else {
+            bail!(
+                "central request via HarborFabric fail-closed: trunk_mgmt_peer_node_id not configured for `{target_addr}`"
+            );
+        };
+        let method = http::Method::from_bytes(method_str.as_bytes())
+            .context("invalid central HTTP method")?;
+        let req = http::Request::builder()
+            .method(method)
+            .uri(path_with_query)
+            .header(http::header::HOST, &self.central_host_header)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::CONNECTION, "close")
+            .header(HEADER_NODE_ID, self.node_id.to_string())
+            .header(HEADER_NODE_TIMESTAMP, ts.to_string())
+            .header(HEADER_NODE_SIGNATURE, sig)
+            .body(Full::new(Bytes::from(body_bytes)))
+            .context("build central fabric HTTP/1.1 request")?;
+
+        let sni = ServerName::try_from(self.central_host.clone())
+            .map_err(|_| anyhow!("invalid central TLS SNI host `{}`", self.central_host))?;
+
+        let std_deadline = Instant::now() + timeout;
+        let tokio_deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(tokio_deadline, async {
+            let dialed = fb
+                .dial_trunk(
+                    peer_node_id,
+                    service_tag,
+                    TrunkProtectionMode::E2eTls13,
+                    None,
+                    std_deadline,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "central HarborFabric trunk dial peer={peer_node_id} tag={service_tag} path={path_with_query}"
+                    )
+                })?;
+
+            let tls_stream = self
+                .tls_connector
+                .connect(sni, dialed.stream)
+                .await
+                .with_context(|| {
+                    format!(
+                        "central TLS handshake over {service_tag} to {}",
+                        self.central_host
+                    )
+                })?;
+            send_http1_once(tls_stream, req).await
+        })
+        .await
+        .map_err(|_| anyhow!("central fabric request {path_with_query} timed out"))?
     }
 
     pub async fn heartbeat_full(&self, report: &HeartbeatReport) -> Result<HeartbeatResult> {
@@ -750,6 +932,40 @@ impl CentralClient {
     }
 }
 
+async fn send_http1_once<IO>(
+    stream: IO,
+    req: http::Request<Full<Bytes>>,
+) -> Result<(u16, Vec<u8>)>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .context("central HTTP/1.1 handshake")?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(req)
+        .await
+        .context("central HTTP/1.1 send_request")?;
+    let status = resp.status().as_u16();
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.context("read central HTTP/1.1 body frame")?;
+        if let Some(chunk) = frame.data_ref() {
+            if out.len().saturating_add(chunk.len()) > MAX_CENTRAL_RESPONSE_BYTES {
+                conn_task.abort();
+                bail!("central response body exceeded {MAX_CENTRAL_RESPONSE_BYTES} bytes");
+            }
+            out.extend_from_slice(chunk);
+        }
+    }
+    let _ = conn_task.await;
+    Ok((status, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +1129,359 @@ mod tests {
             .await
             .unwrap();
         h3.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn central_client_with_fabric_fails_closed_without_mgmt_peer_and_never_dials_direct() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&direct_hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut fcfg = crate::fabric::FabricIntegrationConfig::default();
+        fcfg.enabled = Some(true);
+        fcfg.trunk_enabled = true;
+        fcfg.socket = dir.path().join("absent.sock").to_string_lossy().into_owned();
+        // Deliberately omit trunk_mgmt_peer_node_id: CentralClient MUST fail closed!
+        let fb = FabricBridge::start_with_timing(
+            fcfg,
+            2,
+            "tencent-sh",
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge");
+
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        // 1) Plaintext http:// MUST be rejected fail-closed when HarborFabric is enabled!
+        let http_err = match CentralClient::new_with_fabric(
+            &format!("http://{addr}"),
+            2,
+            key.clone(),
+            Some(Arc::clone(&fb)),
+        ) {
+            Ok(_) => panic!("must reject http:// central_url when HarborFabric is enabled"),
+            Err(e) => e,
+        };
+        assert!(http_err.to_string().contains("https://"));
+
+        // 2) Non-root central_url path prefix MUST be rejected fail-closed (Central serves at root)!
+        let prefix_err = match CentralClient::new_with_fabric(
+            &format!("https://{addr}/berth"),
+            2,
+            key.clone(),
+            Some(Arc::clone(&fb)),
+        ) {
+            Ok(_) => panic!("must reject non-root central_url path prefix when HarborFabric is enabled"),
+            Err(e) => e,
+        };
+        assert!(prefix_err.to_string().contains("root path"));
+
+        // 3) Even with https:// root URL, missing trunk_mgmt_peer_node_id MUST fail closed with zero direct hits!
+        let cli = CentralClient::new_with_fabric(
+            &format!("https://{addr}"),
+            2,
+            key,
+            Some(Arc::clone(&fb)),
+        )
+        .unwrap();
+        let err = cli
+            .heartbeat_snapshot()
+            .await
+            .expect_err("must fail closed when trunk_mgmt_peer_node_id is unset");
+        assert!(
+            err.to_string().contains("fail-closed"),
+            "unexpected error: {err}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "CentralClient with FabricBridge must never fall back to direct TCP"
+        );
+
+        srv.abort();
+        fb.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn central_client_with_fabric_sends_signed_https_request_with_base_path_over_berth_bhe1() {
+        use boring::asn1::Asn1Time;
+        use boring::hash::MessageDigest;
+        use boring::pkey::PKey;
+        use boring::rsa::Rsa;
+        use boring::ssl::{SslAcceptor, SslMethod};
+        use boring::x509::extension::SubjectAlternativeName;
+        use boring::x509::{X509Builder, X509NameBuilder};
+        use fabric_proto::{
+            DataplaneCapabilityStatus, DialTrunkRequest, DialTrunkResponse, HealthResponse,
+            HttpResponse, PlanTrunkRequest, PlanTrunkResponse, RegisterBusinessResponse,
+            TrunkCipherDto, TrunkPlannedPath, read_http_request, write_http_response,
+        };
+        use tokio::net::UnixListener;
+
+        // Generate ephemeral X.509 cert for SAN `DNS:berth.test` so tokio-rustls verifies real TLS 1.3!
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "berth.test").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(7).unwrap()).unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("berth.test")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(&san).unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+        let cert_der = cert.to_der().unwrap();
+
+        let mut acceptor_builder = SslAcceptor::mozilla_modern(SslMethod::tls()).unwrap();
+        acceptor_builder.set_private_key(&pkey).unwrap();
+        acceptor_builder.set_certificate(&cert).unwrap();
+        let acceptor = Arc::new(acceptor_builder.build());
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(cert_der))
+            .unwrap();
+        let tls_connector = build_central_tls_connector_with_roots(roots).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_sock = dir.path().join("fabricd.sock");
+        let data_sock = dir.path().join("trunk-data.sock");
+        let ctrl_ln = UnixListener::bind(&ctrl_sock).unwrap();
+        let data_ln = UnixListener::bind(&data_sock).unwrap();
+
+        let captured_tag = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_dst = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_path = Arc::new(tokio::sync::Mutex::new(String::new()));
+
+        let key = SigningKey::from_bytes(&[12u8; 32]);
+        let verifying_key = key.verifying_key();
+
+        let data_path_c = Arc::clone(&captured_path);
+        let acceptor_c = Arc::clone(&acceptor);
+        let data_task = tokio::spawn(async move {
+            let (mut s, _) = data_ln.accept().await.unwrap();
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            while s.read_exact(&mut b).await.is_ok() {
+                line.push(b[0]);
+                if b[0] == b'\n' {
+                    break;
+                }
+            }
+            assert!(line.starts_with(b"HFT1-ATTACH "));
+            s.write_all(b"OK\n").await.unwrap();
+
+            // Terminate real TLS over the trunk stream and verify the exact Ed25519 request
+            // signature against the received HTTP method, path, timestamp, and body (matching Central).
+            let mut tls_srv = tokio_boring::accept(&acceptor_c, s).await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = tls_srv.read(&mut buf).await.unwrap();
+            let raw = &buf[..n];
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP header/body separator");
+            let head = std::str::from_utf8(&raw[..sep]).unwrap();
+            let body_slice = &raw[sep + 4..];
+            let mut lines = head.lines();
+            let first_line = lines.next().unwrap_or("").to_string();
+            *data_path_c.lock().await = first_line.clone();
+            let parts: Vec<&str> = first_line.split_whitespace().collect();
+            assert_eq!(parts[0], "POST");
+            assert_eq!(parts[1], "/api/v1/internal/edge/grant-slice");
+
+            let mut hdr_node_id = None;
+            let mut hdr_ts = None;
+            let mut hdr_sig = None;
+            for l in lines {
+                if let Some((k, v)) = l.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let vt = v.trim();
+                    if kl == HEADER_NODE_ID.to_ascii_lowercase() {
+                        hdr_node_id = Some(vt.parse::<i64>().unwrap());
+                    } else if kl == HEADER_NODE_TIMESTAMP.to_ascii_lowercase() {
+                        hdr_ts = Some(vt.parse::<i64>().unwrap());
+                    } else if kl == HEADER_NODE_SIGNATURE.to_ascii_lowercase() {
+                        hdr_sig = Some(vt.to_string());
+                    }
+                }
+            }
+            crate::proto::verify_node_request(
+                &verifying_key,
+                hdr_node_id.expect("node id header"),
+                parts[0],
+                parts[1],
+                hdr_ts.expect("ts header"),
+                body_slice,
+                hdr_sig.as_deref().expect("sig header"),
+                now_unix(),
+            )
+            .expect("Ed25519 signature over berth.bhe1 must match Central verification");
+
+            let body = r#"{"code":0,"data":{"slice_id":"bhe1-slice","granted_bytes":4096}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls_srv.write_all(resp.as_bytes()).await.unwrap();
+            tls_srv.flush().await.unwrap();
+        });
+
+        let tag_c = Arc::clone(&captured_tag);
+        let dst_c = Arc::clone(&captured_dst);
+        let data_ep = format!("unix://{}", data_sock.display());
+        let ctrl_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ctrl_ln.accept().await {
+                let tag_c = Arc::clone(&tag_c);
+                let dst_c = Arc::clone(&dst_c);
+                let data_ep = data_ep.clone();
+                tokio::spawn(async move {
+                    let Ok(req) = read_http_request(&mut s).await else { return };
+                    let resp = match (req.method.as_str(), req.path.as_str()) {
+                        ("GET", "/v1/health") => HttpResponse::json(
+                            200,
+                            serde_json::to_vec(&HealthResponse {
+                                status: "ok".into(),
+                                node_id: "tencent-sh".into(),
+                                version: "0.2.0".into(),
+                                protocol: "v1".into(),
+                                kernel_fastpath: true,
+                                dataplane_name: "splice".into(),
+                                capabilities: DataplaneCapabilityStatus::default(),
+                                active_businesses: 1,
+                                active_routes: 0,
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/businesses/register") => HttpResponse::json(
+                            200,
+                            serde_json::to_vec(&RegisterBusinessResponse {
+                                lease_id: "lease-bhe1".into(),
+                                ttl_secs: 60,
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/trunk/plan") => {
+                            let preq: PlanTrunkRequest = serde_json::from_slice(&req.body).unwrap();
+                            HttpResponse::json(
+                                200,
+                                serde_json::to_vec(&PlanTrunkResponse {
+                                    eligible: true,
+                                    dst_node_id: preq.dst_node_id,
+                                    service_tag: preq.service_tag,
+                                    mode: preq.mode,
+                                    selected: Some(TrunkPlannedPath {
+                                        manifest_id: "m-bhe1".into(),
+                                        manifest_hash_hex: "a".repeat(64),
+                                        effective_chain: vec!["tencent-sh".into(), "isvoro-hk".into()],
+                                        hop_count: 1,
+                                        recommended_cipher: TrunkCipherDto::Auto,
+                                        recommended_lanes: 1,
+                                        max_lanes: 1,
+                                        est_rtt_ms: 40.0,
+                                        backup_only: false,
+                                        route_generation: 1,
+                                        graph_epoch: 1,
+                                        expires_at_ms: 9_999_999_999,
+                                    }),
+                                    alternates: Vec::new(),
+                                    error_code: None,
+                                    reason: String::new(),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        ("POST", "/v1/trunk/dial") => {
+                            let dreq: DialTrunkRequest = serde_json::from_slice(&req.body).unwrap();
+                            *tag_c.lock().await = dreq.service_tag.clone();
+                            *dst_c.lock().await = dreq.dst_node_id.clone();
+                            HttpResponse::json(
+                                200,
+                                serde_json::to_vec(&DialTrunkResponse {
+                                    flow_id: "0123456789abcdef0123456789abcdef".into(),
+                                    attach_endpoint: data_ep,
+                                    attach_ticket: "b".repeat(64),
+                                    attach_timeout_ms: 3_000,
+                                    channel_binding_hex: "c".repeat(64),
+                                    effective_chain: vec!["tencent-sh".into(), "isvoro-hk".into()],
+                                    mode: dreq.mode,
+                                    cipher: TrunkCipherDto::Aes128Gcm,
+                                    route_generation: 1,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        _ => HttpResponse::json(200, b"{}".to_vec()),
+                    };
+                    let _ = write_http_response(&mut s, &resp).await;
+                });
+            }
+        });
+
+        let mut fcfg = crate::fabric::FabricIntegrationConfig::default();
+        fcfg.enabled = Some(true);
+        fcfg.trunk_enabled = true;
+        fcfg.socket = ctrl_sock.to_string_lossy().into_owned();
+        fcfg.trunk_mgmt_peer_node_id = Some("isvoro-hk".into());
+        let fb = FabricBridge::start_with_timing(
+            fcfg,
+            2,
+            "tencent-sh",
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge");
+
+        // Non-resolvable host `berth.test` proves real TLS 1.3 + Ed25519 auth exclusively
+        // over the UDS HarborFabric berth.bhe1 trunk!
+        let cli = CentralClient::new_with_fabric_and_tls(
+            "https://berth.test",
+            2,
+            key,
+            Some(Arc::clone(&fb)),
+            tls_connector,
+        )
+        .unwrap();
+        let (sid, bytes, exp) = cli.request_grant_slice(7, 4096, "op-bhe1").await.unwrap();
+        assert_eq!(sid, "bhe1-slice");
+        assert_eq!(bytes, 4096);
+        assert_eq!(exp, 0);
+        assert_eq!(*captured_tag.lock().await, "berth.bhe1");
+        assert_eq!(*captured_dst.lock().await, "isvoro-hk");
+        assert!(
+            captured_path
+                .lock()
+                .await
+                .contains("POST /api/v1/internal/edge/grant-slice HTTP/1.1"),
+            "unexpected path: {}",
+            *captured_path.lock().await
+        );
+
+        data_task.await.unwrap();
+        ctrl_task.abort();
+        fb.shutdown().await;
     }
 }

@@ -9,6 +9,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, Semaphore, watch};
 
+use crate::fabric::FabricBridge;
 use crate::proto::now_unix;
 use crate::reverse_tunnel::{EdgeBody, ReverseTunnelHub};
 
@@ -41,6 +42,7 @@ struct ProberState {
 pub struct PeerProber {
     self_node_id: i64,
     rev_hub: Option<Arc<ReverseTunnelHub>>,
+    fabric: Option<Arc<FabricBridge>>,
     http: Client,
     interval: Duration,
     state: RwLock<ProberState>,
@@ -51,6 +53,15 @@ impl PeerProber {
     pub fn new(
         self_node_id: i64,
         rev_hub: Option<Arc<ReverseTunnelHub>>,
+        interval: Duration,
+    ) -> Arc<Self> {
+        Self::new_with_fabric(self_node_id, rev_hub, None, interval)
+    }
+
+    pub fn new_with_fabric(
+        self_node_id: i64,
+        rev_hub: Option<Arc<ReverseTunnelHub>>,
+        fabric: Option<Arc<FabricBridge>>,
         interval: Duration,
     ) -> Arc<Self> {
         let interval = if interval.is_zero() {
@@ -66,6 +77,7 @@ impl PeerProber {
         Arc::new(Self {
             self_node_id,
             rev_hub,
+            fabric,
             http,
             interval,
             state: RwLock::new(ProberState {
@@ -77,6 +89,14 @@ impl PeerProber {
     }
 
     pub fn update_targets(&self, targets: Vec<ProbeTarget>) {
+        // When HarborFabric is active, inter-node reachability is measured exclusively by
+        // `fabricd`; never keep raw cross-node HTTP `/healthz` targets.
+        if self.fabric.is_some() {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.targets.clear();
+            st.measured.retain(|_, m| m.link_class == "reverse_tunnel");
+            return;
+        }
         let mut clean = Vec::with_capacity(targets.len());
         let mut seen = HashSet::new();
         for t in targets {
@@ -140,7 +160,9 @@ impl PeerProber {
     }
 
     pub async fn probe_once(self: &Arc<Self>) {
-        let targets = {
+        let targets = if self.fabric.is_some() {
+            Vec::new()
+        } else {
             self.state
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -281,5 +303,55 @@ impl PeerProber {
             .map(|h| h.connected_node_ids())
             .unwrap_or_default();
         (links, live_rev)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn fabric_enabled_prober_never_sends_bare_direct_http_healthz() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_s, _)) = ln.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut fcfg = crate::fabric::FabricIntegrationConfig::default();
+        fcfg.enabled = Some(true);
+        fcfg.trunk_enabled = true;
+        fcfg.socket = dir.path().join("absent.sock").to_string_lossy().into_owned();
+        let fb = FabricBridge::start_with_timing(
+            fcfg,
+            1,
+            "po0-gz",
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge");
+
+        let prober = PeerProber::new_with_fabric(1, None, Some(Arc::clone(&fb)), Duration::from_secs(60));
+        prober.update_targets(vec![ProbeTarget {
+            node_id: 8,
+            node_name: "hyonix-la".into(),
+            addr,
+            roles: vec!["ingress_relay".into()],
+        }]);
+        assert!(prober.targets().is_empty(), "fabric prober must drop direct targets");
+        prober.probe_once().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "fabric prober must never dial bare /healthz");
+
+        srv.abort();
+        fb.shutdown().await;
     }
 }

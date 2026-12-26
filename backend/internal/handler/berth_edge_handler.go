@@ -547,6 +547,7 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 	edgeRelease, _, _ := service.LookupEdgeRelease(service.ResolveEdgeReleaseDir(), osName, archName)
 	probeTargets, _ := h.zones.ProbeTargetsForNode(c.Request.Context(), nodeID)
 	peerPubKeys := make(map[int64]string)
+	peerRoles := make(map[int64][]string)
 	if allNodes, lErr := h.zones.ListNodes(c.Request.Context()); lErr == nil {
 		for _, n := range allNodes {
 			if n.Status == service.EdgeNodeStatusSuspended {
@@ -554,6 +555,11 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 			}
 			if pk := strings.TrimSpace(n.PubkeyEd25519); pk != "" {
 				peerPubKeys[n.ID] = pk
+			}
+			if len(n.Roles) > 0 {
+				rolesCopy := make([]string, len(n.Roles))
+				copy(rolesCopy, n.Roles)
+				peerRoles[n.ID] = rolesCopy
 			}
 		}
 	}
@@ -568,6 +574,7 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 		"central_pubkey":      h.leases.PublicKeyBase64(),
 		"probe_targets":       probeTargets,
 		"peer_public_keys":    peerPubKeys,
+		"peer_roles":          peerRoles,
 		"grant_limits":        grantLimits,
 	}
 	if edgeRelease != nil {

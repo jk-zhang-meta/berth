@@ -154,6 +154,19 @@ async fn main() -> Result<()> {
     if cfg.roles.is_empty() {
         bail!("berth-edge: at least one role is required");
     }
+    match cfg.fabric.enabled {
+        None => {
+            bail!(
+                "berth-edge: explicit fabric.enabled (true/false) is required; refusing silent unmanaged fallback"
+            );
+        }
+        Some(true) if !cfg.fabric.trunk_enabled => {
+            bail!(
+                "berth-edge: fabric.enabled=true requires fabric.trunk_enabled=true (legacy L4 ExistingRoute is retired)"
+            );
+        }
+        _ => {}
+    }
 
     let node_priv = load_node_private_key(&cfg).context("load node private key")?;
     let central_pub = if !cfg.central_pubkey.trim().is_empty() {
@@ -209,11 +222,14 @@ async fn main() -> Result<()> {
         OutboxWal::open(wal_dir.join("outbox_wal.jsonl")).context("open outbox WAL")?,
     );
 
+    let fabric = FabricBridge::start_if_enabled(&cfg).await;
+
     let central = if !cfg.central_url.trim().is_empty() {
-        Some(Arc::new(CentralClient::new(
+        Some(Arc::new(CentralClient::new_with_fabric(
             &cfg.central_url,
             cfg.node_id,
             node_priv.clone(),
+            fabric.clone(),
         )?))
     } else {
         None
@@ -225,8 +241,6 @@ async fn main() -> Result<()> {
             initial_peer_keys.insert(id, pk);
         }
     }
-
-    let fabric = FabricBridge::start_if_enabled(&cfg).await;
 
     let rev_hub = if !cfg.reverse_tunnel_hub_addr.trim().is_empty() {
         let hub = ReverseTunnelHub::new(
@@ -352,7 +366,12 @@ async fn main() -> Result<()> {
         fabric.clone(),
     );
 
-    let prober = PeerProber::new(cfg.node_id, rev_hub.clone(), Duration::from_secs(20));
+    let prober = PeerProber::new_with_fabric(
+        cfg.node_id,
+        rev_hub.clone(),
+        fabric.clone(),
+        Duration::from_secs(20),
+    );
     let self_sha256 = compute_self_sha256();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 

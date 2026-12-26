@@ -249,6 +249,21 @@ func wireBerthV2(deps berthV2Deps) (func(), error) {
 	)
 	deps.handlers.BerthEdge.SetLeaseStatusService(leaseStatusService)
 
+	if fabricBHE1Cfg, ok := service.BerthFabricBHE1ConfigFromEnv(func(lookupCtx context.Context, nodeID int64) (ed25519.PublicKey, error) {
+		return zoneService.LookupNodePubKey(lookupCtx, nodeID)
+	}); ok {
+		fabricBHE1, fbErr := service.NewBerthFabricBHE1Bridge(fabricBHE1Cfg)
+		if fbErr != nil {
+			runCleanup()
+			return nil, fmt.Errorf("berth-v2 harbor-fabric bhe1 init: %w", fbErr)
+		}
+		if fbErr := fabricBHE1.Start(ctx); fbErr != nil {
+			runCleanup()
+			return nil, fmt.Errorf("berth-v2 harbor-fabric bhe1 start: %w", fbErr)
+		}
+		cleanups = append(cleanups, fabricBHE1.Stop)
+	}
+
 	// Track E: Per-account Dubias (lmfpd) model fingerprint diagnostics.
 	if deps.handlers.Admin != nil && deps.handlers.Admin.Account != nil {
 		if ats := deps.handlers.Admin.Account.AccountTestService(); ats != nil {

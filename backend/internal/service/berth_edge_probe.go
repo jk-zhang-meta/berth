@@ -89,10 +89,6 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 	if err != nil {
 		return nil, err
 	}
-	links, err := s.zones.ListLinks(ctx)
-	if err != nil {
-		return nil, err
-	}
 
 	var landing *EdgeNode
 	for i := range nodes {
@@ -136,7 +132,7 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 		}
 		// Use the exact same logical (ingress -> landing) intent builder as production routing;
 		// HarborFabric (`fabricd`) converges optimal multi-hop physical paths under redlines.
-		hops, pathCost, rErr := buildLogicalRouteHops(nodes, links, freshMeasured, ing.ID, landing.ID, liveRev, true)
+		hops, pathCost, rErr := buildLogicalRouteHops(nodes, freshMeasured, ing.ID, landing.ID, liveRev, true)
 		if rErr != nil || len(hops) == 0 {
 			continue
 		}

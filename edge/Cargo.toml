@@ -1,6 +1,6 @@
 [package]
 name = "berth-edge"
-version = "8.0.0"
+version = "8.1.0"
 edition = "2024"
 description = "Pure-Rust Berth Edge multi-role daemon (BoringSSL+H2 Cage, ingress_relay, transit, landing, compat, mgmt_entry)"
 

@@ -137,7 +137,18 @@ func TestBerthZoneService_LogicalRouteIntentAndReverseTunnelLiveness(t *testing.
 	require.Len(t, selfHops, 1)
 	require.Equal(t, 0, selfCost)
 
-	// Live reverse-tunnel landing yields a 2-hop [ingress, landing(reverse_tunnel)] route.
+	// Live reverse-tunnel landing requires a known hosting hub in measured telemetry.
+	_, _, err = svc.ResolveLogicalRoute(ctx, sh.ID, tokyoHome.ID, map[int64]bool{tokyoHome.ID: true})
+	require.ErrorIs(t, err, ErrNoRouteAvailable)
+	now := time.Now()
+	_, err = svc.RecordHeartbeat(ctx, sh.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		LiveReverseTunnels: []int64{tokyoHome.ID},
+		MeasuredLinks: []MeasuredPeerLink{
+			{TargetNodeID: tokyoHome.ID, Reachable: true, RTTMs: 12, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: now.Unix()},
+		},
+	}, now)
+	require.NoError(t, err)
 	revHops, _, err := svc.ResolveLogicalRoute(ctx, sh.ID, tokyoHome.ID, map[int64]bool{tokyoHome.ID: true})
 	require.NoError(t, err)
 	require.Len(t, revHops, 2)
@@ -217,36 +228,39 @@ func TestBerthZoneService_PublicAddrEntryAndEndToEndRTTRouting(t *testing.T) {
 		Name:        "la-land",
 		ZoneID:      overseasZoneID,
 		Roles:       []string{EdgeRoleLanding},
-		ConnectMode: ConnectModeReverseTunnel,
+		TunnelAddr:  "127.0.0.1:19443",
+		ConnectMode: ConnectModeDirect,
 		Status:      EdgeNodeStatusActive,
 	})
 	require.NoError(t, err)
 
-	_, err = svc.CreateLink(ctx, ServerLink{SrcNodeID: gz.ID, DstNodeID: landing.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassReverseTunnel, Weight: 5, RTTMs: 135, Enabled: true})
+	// Legacy static berth_server_links MUST be ignored by routing (HarborFabric owns physical paths).
+	_, err = svc.CreateLink(ctx, ServerLink{SrcNodeID: gz.ID, DstNodeID: landing.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 500, RTTMs: 999, Enabled: true})
 	require.NoError(t, err)
-	_, err = svc.CreateLink(ctx, ServerLink{SrcNodeID: sh.ID, DstNodeID: landing.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassReverseTunnel, Weight: 5, RTTMs: 125, Enabled: true})
+	_, err = svc.CreateLink(ctx, ServerLink{SrcNodeID: sh.ID, DstNodeID: landing.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 1, RTTMs: 1, Enabled: true})
 	require.NoError(t, err)
 	_ = internalOnly
 
-	// Without client RTT, sh (130) beats gz (140), and internal-only is never picked as client entry.
-	entry, hops, cost, err := svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, landing.ID, map[int64]bool{landing.ID: true}, nil)
+	// Without client RTT, static server_links weights/RTT are ignored (deterministic lowest ID gz wins,
+	// and internal-only is never picked as client entry).
+	entry, hops, cost, err := svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, landing.ID, nil, nil)
 	require.NoError(t, err)
-	require.Equal(t, sh.ID, entry.ID)
-	require.Equal(t, 130, cost)
+	require.Equal(t, gz.ID, entry.ID)
+	require.Equal(t, defaultFabricLogicalCostMs, cost)
 	require.Len(t, hops, 2)
-	require.Equal(t, sh.ID, hops[0].NodeID)
+	require.Equal(t, gz.ID, hops[0].NodeID)
 	require.Equal(t, landing.ID, hops[1].NodeID)
 
-	// With client RTT (Guangzhou client: 8ms to gz, 45ms to sh), gz wins end-to-end (148 < 175)!
-	entry2, hops2, cost2, err := svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, landing.ID, map[int64]bool{landing.ID: true}, map[int64]int{
-		gz.ID: 8,
-		sh.ID: 45,
+	// With client RTT (Shanghai client: 45ms to gz, 8ms to sh), sh wins purely by client RTT!
+	entry2, hops2, cost2, err := svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, landing.ID, nil, map[int64]int{
+		gz.ID: 45,
+		sh.ID: 8,
 	})
 	require.NoError(t, err)
-	require.Equal(t, gz.ID, entry2.ID)
-	require.Equal(t, 148, cost2)
+	require.Equal(t, sh.ID, entry2.ID)
+	require.Equal(t, defaultFabricLogicalCostMs+8, cost2)
 	require.Len(t, hops2, 2)
-	require.Equal(t, gz.ID, hops2[0].NodeID)
+	require.Equal(t, sh.ID, hops2[0].NodeID)
 }
 
 func TestBerthZoneService_FR125ReverseTunnelHubAttributionAndSnapshotSafety(t *testing.T) {
@@ -265,11 +279,10 @@ func TestBerthZoneService_FR125ReverseTunnelHubAttributionAndSnapshotSafety(t *t
 	require.NoError(t, err)
 
 	now := time.Now()
-	// 1. ProbeTargetsForNode excludes self and reverse_tunnel nodes.
+	// 1. ProbeTargetsForNode always returns empty (HarborFabric owns inter-node health probing).
 	targets, err := svc.ProbeTargetsForNode(ctx, gz.ID)
 	require.NoError(t, err)
-	require.Len(t, targets, 1)
-	require.Equal(t, hyLA.ID, targets[0].NodeID)
+	require.Empty(t, targets)
 
 	// 2. hyonix-la reports houston-vm100 connected on its ReverseTunnelHub (18ms).
 	_, err = svc.RecordHeartbeat(ctx, hyLA.ID, EdgeHeartbeatUpdate{
@@ -552,8 +565,8 @@ func TestBerthZoneService_CNMainlandToOverseasReverseTunnelHubHandoff(t *testing
 	_, _, _, err = svc.SelectBestIngressAndRouteWithRTT(ctx, cnZoneID, legendSG.ID, map[int64]bool{legendSG.ID: true}, nil)
 	require.ErrorIs(t, err, ErrNoRouteAvailable)
 
-	// 6. Static fallback before fresh per-hub telemetry exists: enabled static reverse_tunnel link
-	//    hyonix-sg -> legend-sg lets cn_mainland emit 3-hop [po0-gz -> hyonix-sg -> legend-sg]!
+	// 6. Legacy static berth_server_links MUST NOT synthesize manual hubs or weights,
+	//    and without live hub telemetry a reverse-tunnel landing fails closed (ErrNoRouteAvailable).
 	svcStatic := NewBerthZoneServiceWithStore(NewMemoryZoneStore(true))
 	zStatic, err := svcStatic.ListZones(ctx)
 	require.NoError(t, err)
@@ -561,7 +574,7 @@ func TestBerthZoneService_CNMainlandToOverseasReverseTunnelHubHandoff(t *testing
 	for _, z := range zStatic {
 		zStaticSlug[z.Slug] = z.ID
 	}
-	sGZ, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zStaticSlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive})
+	_, err = svcStatic.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zStaticSlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive})
 	require.NoError(t, err)
 	sSG, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", Status: EdgeNodeStatusActive})
 	require.NoError(t, err)
@@ -570,11 +583,6 @@ func TestBerthZoneService_CNMainlandToOverseasReverseTunnelHubHandoff(t *testing
 	_, err = svcStatic.CreateLink(ctx, ServerLink{SrcNodeID: sSG.ID, DstNodeID: sLand.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassReverseTunnel, Weight: 5, RTTMs: 15, Enabled: true})
 	require.NoError(t, err)
 
-	stEntry, stHops, stCost, err := svcStatic.SelectBestIngressAndRouteWithRTT(ctx, zStaticSlug["cn_mainland"], sLand.ID, map[int64]bool{sLand.ID: true}, nil)
-	require.NoError(t, err)
-	require.Equal(t, sGZ.ID, stEntry.ID)
-	require.Equal(t, defaultFabricLogicalCostMs+20, stCost)
-	require.Len(t, stHops, 3)
-	require.Equal(t, []string{"po0-gz", "hyonix-sg", "legend-sg"}, []string{stHops[0].NodeName, stHops[1].NodeName, stHops[2].NodeName})
-	require.Equal(t, LinkClassReverseTunnel, stHops[2].LinkClass)
+	_, _, _, err = svcStatic.SelectBestIngressAndRouteWithRTT(ctx, zStaticSlug["cn_mainland"], sLand.ID, map[int64]bool{sLand.ID: true}, nil)
+	require.ErrorIs(t, err, ErrNoRouteAvailable)
 }

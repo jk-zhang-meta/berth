@@ -29,7 +29,7 @@ func TestBuildProbePlanForLandingNode_SignsValidMultiIngressProbeTokens(t *testi
 	}
 
 	hb := time.Now().UTC()
-	nCN, err := zoneSvc.CreateNode(ctx, EdgeNode{
+	_, err = zoneSvc.CreateNode(ctx, EdgeNode{
 		Name:            "po0-gz",
 		ZoneID:          zCN.ID,
 		Roles:           []string{EdgeRoleIngressRelay},
@@ -67,15 +67,13 @@ func TestBuildProbePlanForLandingNode_SignsValidMultiIngressProbeTokens(t *testi
 		t.Fatalf("CreateNode landing: %v", err)
 	}
 
-	if _, err := zoneSvc.CreateLink(ctx, ServerLink{
-		SrcNodeID: nCN.ID, DstNodeID: nHK.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassIPLC, Weight: 5, RTTMs: 10, Enabled: true,
-	}); err != nil {
-		t.Fatalf("CreateLink CN->HK: %v", err)
-	}
-	if _, err := zoneSvc.CreateLink(ctx, ServerLink{
-		SrcNodeID: nHK.ID, DstNodeID: nLanding.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassReverseTunnel, Weight: 5, RTTMs: 180, Enabled: true,
-	}); err != nil {
-		t.Fatalf("CreateLink HK->Landing: %v", err)
+	// Report live reverse-tunnel telemetry from hyonix-hk (static server_links are retired).
+	if _, err := zoneSvc.RecordHeartbeat(ctx, nHK.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: nLanding.ID, Reachable: true, RTTMs: 18, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: hb.Unix()}},
+		LiveReverseTunnels: []int64{nLanding.ID},
+	}, hb); err != nil {
+		t.Fatalf("RecordHeartbeat HK: %v", err)
 	}
 
 	leaseSvc := NewBerthEdgeLeaseServiceWithStore(NewMemoryEdgeLeaseStore(nil), zoneSvc, nil, pub, priv, "k1")

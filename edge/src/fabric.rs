@@ -57,7 +57,7 @@ use crate::config::Config;
 /// Default local Unix Domain Socket path for `fabricd`.
 pub const DEFAULT_FABRIC_SOCKET: &str = DEFAULT_SOCKET_PATH;
 /// Default HarborFabric application tenant identifier for Berth.
-pub const DEFAULT_FABRIC_TENANT_ID: &str = "berth";
+pub const DEFAULT_FABRIC_TENANT_ID: &str = "default";
 /// Default business ID registered by `berth-edge`.
 pub const DEFAULT_FABRIC_BUSINESS_ID: &str = "berth-edge";
 /// Default human-readable business display name.
@@ -161,7 +161,7 @@ pub struct FabricIntegrationConfig {
     /// Optional shared authentication token sent to `fabricd`.
     #[serde(default)]
     pub auth_token: String,
-    /// Application tenant identifier registered with `fabricd` (defaults to `"berth"`).
+    /// Application tenant identifier registered with `fabricd` (defaults to `"default"`).
     #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
     /// Registered business identifier (defaults to `"berth-edge"`).
@@ -2103,20 +2103,84 @@ impl FabricBridge {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "POST /v1/trunk/accept timed out".into(),
             })?
-            .map_err(|e| {
-                let mapped = FabricTrunkError::from_sdk_error(&proto_error_to_fabric_error(e));
-                if let FabricTrunkError::AuthorizedFallback { reason, .. } = &mapped {
-                    let lower = reason.to_ascii_lowercase();
-                    if lower.contains("service_not_found")
-                        || lower.contains("invalid_service")
-                        || lower.contains("service_expired")
-                    {
-                        if let Ok(mut ids) = self.brt2_service_ids.try_write() {
-                            ids.remove(&req.service_tag);
-                        }
+            .map_err(|e| match e {
+                // `fabricd` maps `ServiceRegistryError::AcceptTimedOut(service_tag)` to
+                // HTTP 503 `service_unavailable` whose message is the exact `service_tag`.
+                // Classify ONLY that documented idle long-poll response as `accept_idle_timeout`
+                // so genuine 503 failures still back off and recover cleanly.
+                FabricClientError::Api {
+                    status: 503,
+                    ref code,
+                    ref message,
+                } if code.eq_ignore_ascii_case("service_unavailable")
+                    && message.trim() == req.service_tag =>
+                {
+                    FabricTrunkError::AuthorizedFallback {
+                        code: Some(TrunkErrorCode::ServiceUnavailable),
+                        reason: format!("accept_idle_timeout: {code}: {}", message.trim()),
                     }
                 }
-                mapped
+                // `fabricd` maps `ServiceRegistryError::ServiceNotFound(service_id)` to
+                // HTTP 404 `service_unavailable` (or `service_not_found`/`invalid_service`).
+                // Evict cached service_id and trigger recoverable re-registration (NEVER hard-deny).
+                FabricClientError::Api {
+                    status: 404,
+                    ref code,
+                    ref message,
+                } if matches!(
+                    code.to_ascii_lowercase().as_str(),
+                    "service_unavailable"
+                        | "service_not_found"
+                        | "invalid_service"
+                        | "service_expired"
+                        | "unknown_service"
+                ) =>
+                {
+                    if let Ok(mut ids) = self.brt2_service_ids.try_write() {
+                        ids.remove(&req.service_tag);
+                    }
+                    let detail = if message.is_empty() {
+                        code.clone()
+                    } else {
+                        format!("{code}: {message}")
+                    };
+                    FabricTrunkError::AuthorizedFallback {
+                        code: Some(TrunkErrorCode::ServiceUnavailable),
+                        reason: format!("service_not_found: {detail}"),
+                    }
+                }
+                FabricClientError::Api {
+                    status: 409,
+                    ref code,
+                    ref message,
+                } if code.eq_ignore_ascii_case("stale_generation") => {
+                    if let Ok(mut ids) = self.brt2_service_ids.try_write() {
+                        ids.remove(&req.service_tag);
+                    }
+                    FabricTrunkError::StaleGeneration {
+                        reason: if message.is_empty() {
+                            code.clone()
+                        } else {
+                            format!("{code}: {message}")
+                        },
+                    }
+                }
+                other => {
+                    let mapped =
+                        FabricTrunkError::from_sdk_error(&proto_error_to_fabric_error(other));
+                    if let FabricTrunkError::AuthorizedFallback { reason, .. } = &mapped {
+                        let lower = reason.to_ascii_lowercase();
+                        if lower.contains("service_not_found")
+                            || lower.contains("invalid_service")
+                            || lower.contains("service_expired")
+                        {
+                            if let Ok(mut ids) = self.brt2_service_ids.try_write() {
+                                ids.remove(&req.service_tag);
+                            }
+                        }
+                    }
+                    mapped
+                }
             })?;
 
         if !is_valid_hex_256(&resp.channel_binding_hex) {
@@ -2399,30 +2463,33 @@ pub async fn dial_stream_with_intent_tracked(
             .map(DialedStream::from);
     };
 
-    if fb.trunk_enabled()
-        && let (Some(mode), Some((peer_node_id, service_tag))) =
-            (intent.protection_mode(), intent.peer_and_service())
-    {
-        return fb
-            .dial_trunk(peer_node_id, service_tag, mode, authorization_ref, deadline)
-            .await
-            .map_err(|err| {
-                log_and_map_managed_fabric_error(peer_node_id, service_tag, err)
-            });
+    if !fb.trunk_enabled() {
+        let err = FabricError::NoLegalPath(
+            "HarborFabric trunk_enabled=false; legacy L4 ExistingRoute fallback is forbidden"
+                .into(),
+        );
+        return Err(log_and_map_managed_fabric_error(
+            target_node_id,
+            route_id,
+            err,
+        ));
     }
-
-    // Fabric-managed non-trunk L4 route: fail closed on policy denials and daemon unavailability!
-    fb.dial_managed_tcp_route(
-        route_id,
-        target_node_id,
-        direct_addr,
-        direction,
-        scope,
-        deadline,
-    )
-    .await
-    .map(DialedStream::from)
-    .map_err(|err| log_and_map_managed_fabric_error(target_node_id, route_id, err))
+    let (Some(mode), Some((peer_node_id, service_tag))) =
+        (intent.protection_mode(), intent.peer_and_service())
+    else {
+        let err = FabricError::NoLegalPath(format!(
+            "unresolved HarborFabric trunk peer for `{target_node_id}` (route `{route_id}`); legacy L4 ExistingRoute / direct fallback is forbidden"
+        ));
+        return Err(log_and_map_managed_fabric_error(
+            target_node_id,
+            route_id,
+            err,
+        ));
+    };
+    let _ = (direction, scope);
+    fb.dial_trunk(peer_node_id, service_tag, mode, authorization_ref, deadline)
+        .await
+        .map_err(|err| log_and_map_managed_fabric_error(peer_node_id, service_tag, err))
 }
 
 /// Dials a pre-validated TCP target via `FabricBridge` when fabric-managed, or directly when
@@ -3064,6 +3131,7 @@ mod tests {
         cancelled_flows: Vec<String>,
         plan_error: Option<(u16, String, String)>,
         dial_error: Option<(u16, String, String)>,
+        accept_error: Option<(u16, String, String)>,
         route_error: Option<(u16, String, String)>,
     }
 
@@ -3412,6 +3480,31 @@ mod tests {
                     },
                 )
             }
+            ("POST", "/v1/trunk/accept") => {
+                let req: AcceptTrunkRequest = serde_json::from_slice(body).unwrap();
+                let mut st = state.lock().await;
+                if let Err(resp) =
+                    verify_mock_business_auth(&mut st, &req.business_id, method, path, auth_hdr)
+                {
+                    return resp;
+                }
+                if let Some((status, code, message)) = st.accept_error.clone() {
+                    return json_resp(
+                        status,
+                        &ApiErrorResponse {
+                            code,
+                            error: message,
+                        },
+                    );
+                }
+                json_resp(
+                    503,
+                    &ApiErrorResponse {
+                        code: "service_unavailable".into(),
+                        error: req.service_tag,
+                    },
+                )
+            }
             ("DELETE", p) if p.starts_with("/v1/trunk/flows/") => {
                 let flow_id = p.trim_start_matches("/v1/trunk/flows/").to_owned();
                 let mut st = state.lock().await;
@@ -3573,7 +3666,7 @@ mod tests {
         );
 
         assert_eq!(st.registered_services.len(), 1);
-        assert_eq!(st.registered_services[0].tenant_id, "berth");
+        assert_eq!(st.registered_services[0].tenant_id, "default");
         drop(st);
 
         bridge.shutdown().await;
@@ -3678,7 +3771,28 @@ mod tests {
         .expect_err("NoLegalPath MUST fail closed");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
-        // 4) Non-trunk managed L4 dial (`dial_tcp_with_fallback_tracked`) with 403 -> PermissionDenied, 0 direct dials & zero physical overrides on wire!
+        // 4) Unresolved ExistingRoute intent under active FabricBridge MUST fail closed
+        //    (NEVER silently fall back to legacy L4 register_route or direct TCP dial)!
+        let err = dial_stream_with_intent_tracked(
+            Some(&bridge),
+            "berth-hop-7-unmapped",
+            "unmapped-peer",
+            &direct_addr,
+            LinkDirection::Unidirectional,
+            NetworkScope::PublicInternet,
+            &FabricTransportIntent::ExistingRoute,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("ExistingRoute under FabricBridge MUST fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            mock.state.lock().await.last_route_raw.is_none(),
+            "ExistingRoute must NEVER invoke legacy /v1/routes/register"
+        );
+
+        // 5) Non-trunk managed L4 dial (`dial_tcp_with_fallback_tracked`) with 403 -> PermissionDenied, 0 direct dials & zero physical overrides on wire!
         mock.state.lock().await.route_error = Some((
             403,
             "carrier_policy_rejected".into(),
@@ -3947,6 +4061,106 @@ mod tests {
             );
         }
         drop(st);
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn accept_trunk_distinguishes_503_idle_timeout_from_404_service_not_found() {
+        let mock = MockUdsFabric::start().await;
+        let mut cfg = FabricIntegrationConfig::default();
+        cfg.enabled = Some(true);
+        cfg.socket = mock.control_socket.to_string_lossy().into_owned();
+        cfg.trunk_enabled = true;
+
+        let bridge = FabricBridge::start_with_timing(
+            cfg,
+            5,
+            "hyonix-hk",
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge");
+
+        let accept_req = AcceptTrunkRequest {
+            business_id: bridge.business_id().to_owned(),
+            tenant_id: None,
+            service_id: "tsvc-2".into(),
+            service_tag: "berth.brt2".into(),
+            flow_id: None,
+            wait_timeout_ms: 5_000,
+            authorization_ref: None,
+        };
+
+        // 1) HTTP 503 service_unavailable: berth.brt2 (exact service_tag) -> normal idle poll timeout!
+        mock.state.lock().await.accept_error = Some((
+            503,
+            "service_unavailable".into(),
+            "berth.brt2".into(),
+        ));
+        let err503 = bridge
+            .accept_trunk(&accept_req, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect_err("expected idle timeout");
+        assert!(
+            crate::reverse_tunnel::is_trunk_accept_idle_timeout(&err503, "berth.brt2"),
+            "HTTP 503 service_unavailable: <service_tag> from fabricd must classify as idle timeout: {err503:?}"
+        );
+        assert!(!err503.is_hard_deny());
+
+        // 2) Genuine non-idle HTTP 503 (different message) MUST NOT classify as idle timeout!
+        mock.state.lock().await.accept_error = Some((
+            503,
+            "service_unavailable".into(),
+            "daemon overloaded".into(),
+        ));
+        let err503_other = bridge
+            .accept_trunk(&accept_req, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect_err("expected non-idle 503");
+        assert!(
+            !crate::reverse_tunnel::is_trunk_accept_idle_timeout(&err503_other, "berth.brt2"),
+            "non-idle HTTP 503 must not spin as idle timeout: {err503_other:?}"
+        );
+
+        // 3) HTTP 404 service_unavailable: tsvc-2 -> service invalidated (re-register, NOT idle timeout, NOT hard deny)!
+        mock.state.lock().await.accept_error = Some((
+            404,
+            "service_unavailable".into(),
+            "tsvc-2".into(),
+        ));
+        let err404 = bridge
+            .accept_trunk(&accept_req, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect_err("expected service not found");
+        assert!(
+            !crate::reverse_tunnel::is_trunk_accept_idle_timeout(&err404, "berth.brt2"),
+            "HTTP 404 service_unavailable must trigger re-register, not idle timeout: {err404:?}"
+        );
+        assert!(
+            !err404.is_hard_deny(),
+            "HTTP 404 service_unavailable must not hard-deny: {err404:?}"
+        );
+
+        // 4) HTTP 409 stale_generation -> recoverable re-register, NOT idle timeout, NOT hard deny!
+        mock.state.lock().await.accept_error = Some((
+            409,
+            "stale_generation".into(),
+            "stale service_mapping_generation (expected 2, got 1)".into(),
+        ));
+        let err409 = bridge
+            .accept_trunk(&accept_req, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect_err("expected stale generation");
+        assert!(
+            !crate::reverse_tunnel::is_trunk_accept_idle_timeout(&err409, "berth.brt2"),
+            "HTTP 409 stale_generation must not classify as idle timeout: {err409:?}"
+        );
+        assert!(
+            !err409.is_hard_deny(),
+            "HTTP 409 stale_generation must trigger recoverable re-register: {err409:?}"
+        );
 
         bridge.shutdown().await;
     }

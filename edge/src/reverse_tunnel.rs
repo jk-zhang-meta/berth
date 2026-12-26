@@ -815,7 +815,7 @@ impl ReverseTunnelHub {
                                 }
                             }
                             Err(e) => {
-                                if is_trunk_accept_idle_timeout(&e) {
+                                if is_trunk_accept_idle_timeout(&e, &service_tag) {
                                     // Normal idle poll timeout (no incoming connection within 5s):
                                     // stay in accept loop instead of re-registering every 5s!
                                     continue;
@@ -832,12 +832,19 @@ impl ReverseTunnelHub {
                                         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                                     }
                                 } else {
-                                    // Genuine service-invalidated / stale generation / transport error -> re-register.
+                                    // Genuine service-invalidated / stale generation / 503 overload /
+                                    // transport error -> back off briefly and re-register cleanly.
                                     warn!(
                                         service_tag = %service_tag,
                                         error = %e,
                                         "HarborFabric BRT2 trunk accept invalidated; re-registering service"
                                     );
+                                    tokio::select! {
+                                        _ = shutdown.changed() => {
+                                            if *shutdown.borrow() { return; }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                    }
                                     break;
                                 }
                             }
@@ -1618,30 +1625,19 @@ pub fn derive_allowed_hub_node_ids(
 /// Returns `true` when `err` from `FabricBridge::accept_trunk` represents a normal idle long-poll
 /// timeout (no incoming connection within `wait_timeout_ms`), so `run_trunk_accept_loop` keeps
 /// polling without churning `register_trunk_service` every 5 seconds.
-pub(crate) fn is_trunk_accept_idle_timeout(err: &FabricTrunkError) -> bool {
+pub(crate) fn is_trunk_accept_idle_timeout(err: &FabricTrunkError, service_tag: &str) -> bool {
     match err {
         FabricTrunkError::AuthorizedFallback {
-            code: Some(TrunkErrorCode::TrunkUnavailable),
+            code: Some(TrunkErrorCode::TrunkUnavailable | TrunkErrorCode::ServiceUnavailable),
             reason,
         } => {
-            let lower = reason.to_ascii_lowercase();
-            if lower == "trunk accept deadline expired" {
-                return true;
-            }
-            if lower.contains("service_not_found")
-                || lower.contains("invalid_service")
-                || lower.contains("not found")
-                || lower.contains("expired")
-                || lower.contains("stale_generation")
-                || lower.contains("connection refused")
-                || lower.contains("broken pipe")
-                || lower.contains("reset")
-                || lower.contains("disconnected")
-                || lower.contains("eof")
-            {
-                return false;
-            }
-            lower.contains("timed out") || lower.contains("timeout") || lower.contains("408")
+            let lower = reason.trim().to_ascii_lowercase();
+            let exact_idle = format!("service_unavailable: {}", service_tag.to_ascii_lowercase());
+            lower == "trunk accept deadline expired"
+                || lower == "post /v1/trunk/accept timed out"
+                || lower == "accept wait timed out"
+                || lower.starts_with("accept_idle_timeout:")
+                || lower == exact_idle
         }
         _ => false,
     }
@@ -1678,49 +1674,105 @@ mod tests {
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "accept wait timed out".into(),
-            }
+            },
+            "berth.brt2",
         ));
         assert!(is_trunk_accept_idle_timeout(
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "POST /v1/trunk/accept timed out".into(),
-            }
+            },
+            "berth.brt2",
         ));
         assert!(is_trunk_accept_idle_timeout(
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "trunk accept deadline expired".into(),
-            }
+            },
+            "berth.brt2",
+        ));
+        assert!(is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::ServiceUnavailable),
+                reason: "accept_idle_timeout: service_unavailable: berth.brt2".into(),
+            },
+            "berth.brt2",
+        ));
+        assert!(is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::TrunkUnavailable),
+                reason: "service_unavailable: berth.brt2".into(),
+            },
+            "berth.brt2",
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::ServiceUnavailable),
+                reason: "service_unavailable: daemon overloaded".into(),
+            },
+            "berth.brt2",
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::ServiceUnavailable),
+                reason: "service_unavailable: upstream timeout".into(),
+            },
+            "berth.brt2",
+        ));
+        assert!(!is_trunk_accept_idle_timeout(
+            &FabricTrunkError::AuthorizedFallback {
+                code: Some(TrunkErrorCode::ServiceUnavailable),
+                reason: "service_not_found: service_unavailable: tsvc-2".into(),
+            },
+            "berth.brt2",
         ));
         assert!(!is_trunk_accept_idle_timeout(
             &FabricTrunkError::StaleGeneration {
                 reason: "stale_generation".into(),
-            }
+            },
+            "berth.brt2",
         ));
         assert!(!is_trunk_accept_idle_timeout(
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::ServiceUnavailable),
                 reason: "service_not_found".into(),
-            }
+            },
+            "berth.brt2",
         ));
         assert!(!is_trunk_accept_idle_timeout(
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "service `berth.brt2` not found or expired".into(),
-            }
+            },
+            "berth.brt2",
         ));
         assert!(!is_trunk_accept_idle_timeout(
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "HTTP 404 (invalid_service): invalid service".into(),
-            }
+            },
+            "berth.brt2",
         ));
         assert!(!is_trunk_accept_idle_timeout(
             &FabricTrunkError::AuthorizedFallback {
                 code: Some(TrunkErrorCode::TrunkUnavailable),
                 reason: "connection refused".into(),
-            }
+            },
+            "berth.brt2",
         ));
+    }
+
+    #[test]
+    fn derive_allowed_hub_node_ids_retains_hubs_from_peer_roles_when_probe_targets_empty() {
+        let mut peer_roles = HashMap::new();
+        peer_roles.insert(5, vec!["ingress_relay".to_string(), "transit".to_string()]);
+        peer_roles.insert(8, vec!["ingress_relay".to_string(), "landing".to_string()]);
+        peer_roles.insert(14, vec!["landing".to_string()]);
+        let allowed = derive_allowed_hub_node_ids(15, "", &[], &[], Some(&peer_roles), &[]);
+        assert!(allowed.contains(&5), "hub 5 must stay authorized via peer_roles");
+        assert!(allowed.contains(&8), "hub 8 must stay authorized via peer_roles");
+        assert!(!allowed.contains(&14), "pure landing node must not be authorized as hub");
+        assert!(!allowed.contains(&15), "self must not be authorized as hub");
     }
 
     #[test]

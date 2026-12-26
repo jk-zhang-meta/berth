@@ -192,16 +192,22 @@ func TestBerthEdgeHandler_RoutesAuthAndContracts(t *testing.T) {
 	w = doReq(http.MethodPost, "/api/v1/internal/edge/heartbeat", map[string]any{"status": "active"}, nil)
 	require.Equal(t, http.StatusUnauthorized, w.Code)
 
-	// Signed heartbeat returns fresh signed RevocationSnapshot!
+	// Signed heartbeat returns fresh signed RevocationSnapshot, empty probe_targets,
+	// and authoritative peer_roles (decoupling reverse-tunnel hub auth from probe scheduling).
 	w = doEdgeReq(landEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/heartbeat", map[string]any{"status": "active"})
 	require.Equal(t, http.StatusOK, w.Code)
 	var hbEnv struct {
 		Data struct {
 			RevocationSnapshot edgeproto.RevocationSnapshot `json:"revocation_snapshot"`
+			ProbeTargets       []service.EdgeProbeTarget    `json:"probe_targets"`
+			PeerRoles          map[int64][]string           `json:"peer_roles"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &hbEnv))
 	require.NoError(t, edgeproto.VerifyRevocationSnapshot(centralPub, &hbEnv.Data.RevocationSnapshot, time.Now()))
+	require.Empty(t, hbEnv.Data.ProbeTargets)
+	require.Equal(t, []string{service.EdgeRoleIngressRelay}, hbEnv.Data.PeerRoles[relayEnv.Data.ID])
+	require.Equal(t, []string{service.EdgeRoleLanding}, hbEnv.Data.PeerRoles[landEnv.Data.ID])
 
 	// Signed grant-slice reserves bytes atomically!
 	w = doEdgeReq(landEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/grant-slice", map[string]any{

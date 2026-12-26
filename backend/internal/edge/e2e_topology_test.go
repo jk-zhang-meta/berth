@@ -430,15 +430,19 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	// Push fresh signed RevocationSnapshot + active grant limits from Central heartbeat to Relay, BRT2 Hub, and both Landings!
 	syncSnapshots := func() {
 		for _, pair := range []struct {
-			c *edge.CentralClient
-			s *edge.EdgeServer
+			c   *edge.CentralClient
+			s   *edge.EdgeServer
+			rev []int64
 		}{
-			{relayCentralClient, relaySrv},
-			{transitCentralClient, transitSrv},
-			{directCentralClient, landDirectSrv},
-			{revCentralClient, landRevSrv},
+			{relayCentralClient, relaySrv, nil},
+			{transitCentralClient, transitSrv, []int64{landRevNode.ID}},
+			{directCentralClient, landDirectSrv, nil},
+			{revCentralClient, landRevSrv, nil},
 		} {
-			hbRes, hbErr := pair.c.HeartbeatFull(ctx, edge.HeartbeatReport{Status: "active"})
+			hbRes, hbErr := pair.c.HeartbeatFull(ctx, edge.HeartbeatReport{
+				Status:             "active",
+				LiveReverseTunnels: pair.rev,
+			})
 			require.NoError(t, hbErr)
 			require.NoError(t, pair.s.Gate().UpdateSnapshot(hbRes.RevocationSnapshot))
 			if hbRes.GrantLimits != nil {

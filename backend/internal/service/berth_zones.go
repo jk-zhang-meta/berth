@@ -422,7 +422,27 @@ func (s *BerthZoneService) RecordHeartbeat(ctx context.Context, nodeID int64, up
 		}
 		nextRev := prev.liveReverseTunnels
 		if upd.LiveReverseTunnels != nil {
-			nextRev = append([]int64(nil), upd.LiveReverseTunnels...)
+			// Preserve non-nil empty slice semantics (make+copy instead of append(nil, ...)).
+			nextRev = make([]int64, len(upd.LiveReverseTunnels))
+			copy(nextRev, upd.LiveReverseTunnels)
+			if len(nextLinks) > 0 {
+				// Prune stale reverse-tunnel measurements whenever a hub supplies an
+				// authoritative liveReverseTunnels snapshot (even when MeasuredLinks also arrives).
+				liveSet := make(map[int64]struct{}, len(nextRev))
+				for _, id := range nextRev {
+					liveSet[id] = struct{}{}
+				}
+				filtered := make([]MeasuredPeerLink, 0, len(nextLinks))
+				for _, m := range nextLinks {
+					if m.LinkClass == LinkClassReverseTunnel {
+						if _, ok := liveSet[m.TargetNodeID]; !ok {
+							continue
+						}
+					}
+					filtered = append(filtered, m)
+				}
+				nextLinks = filtered
+			}
 		}
 		s.measuredByNode[nodeID] = nodeMeasuredReport{
 			reportedAt:         at,
@@ -517,28 +537,11 @@ func mergeEdgeHeartbeatMeta(existing, incoming json.RawMessage) json.RawMessage 
 	return b
 }
 
-// ProbeTargetsForNode returns all active direct peer nodes that nodeID should probe under FR-125.
-func (s *BerthZoneService) ProbeTargetsForNode(ctx context.Context, nodeID int64) ([]EdgeProbeTarget, error) {
-	nodes, err := s.store.ListNodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]EdgeProbeTarget, 0, len(nodes))
-	for _, n := range nodes {
-		if n.ID == nodeID || n.Status != EdgeNodeStatusActive || n.ConnectMode == ConnectModeReverseTunnel {
-			continue
-		}
-		addr := cleanDialAddr(nodeDialAddr(&n))
-		if addr == "" {
-			continue
-		}
-		out = append(out, EdgeProbeTarget{
-			NodeID:   n.ID,
-			NodeName: n.Name,
-			Addr:     addr,
-		})
-	}
-	return out, nil
+// ProbeTargetsForNode returns an empty list because inter-node reachability and
+// RTT measurement are owned exclusively by HarborFabric (`fabricd`), never by
+// raw cross-node HTTP `/healthz` probes.
+func (s *BerthZoneService) ProbeTargetsForNode(_ context.Context, _ int64) ([]EdgeProbeTarget, error) {
+	return []EdgeProbeTarget{}, nil
 }
 
 // LiveReverseTunnelsSnapshot returns the set of landing node IDs currently connected
@@ -589,23 +592,25 @@ func (s *BerthZoneService) snapshotFreshMeasured(now time.Time) map[int64]nodeMe
 	cp := make(map[int64]nodeMeasuredReport, len(s.measuredByNode))
 	for nodeID, rep := range s.measuredByNode {
 		if now.Sub(rep.reportedAt) <= measuredTopologyFreshTTL {
+			var revCopy []int64
+			if rep.liveReverseTunnels != nil {
+				revCopy = make([]int64, len(rep.liveReverseTunnels))
+				copy(revCopy, rep.liveReverseTunnels)
+			}
 			cp[nodeID] = nodeMeasuredReport{
 				reportedAt:         rep.reportedAt,
 				links:              append([]MeasuredPeerLink(nil), rep.links...),
-				liveReverseTunnels: append([]int64(nil), rep.liveReverseTunnels...),
+				liveReverseTunnels: revCopy,
 			}
 		}
 	}
 	return cp
 }
 
-// ListMeasuredTopology returns all fresh auto-discovered reachable directional edges for UI inspection.
+// ListMeasuredTopology returns fresh reverse-tunnel telemetry edges reported by active nodes.
+// Static berth_server_links overrides are retired; HarborFabric owns physical topology.
 func (s *BerthZoneService) ListMeasuredTopology(ctx context.Context) ([]LiveTopologyEdge, error) {
 	nodes, err := s.store.ListNodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	staticLinks, err := s.store.ListLinks(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -613,10 +618,9 @@ func (s *BerthZoneService) ListMeasuredTopology(ctx context.Context) ([]LiveTopo
 	for i := range nodes {
 		nodeMap[nodes[i].ID] = &nodes[i]
 	}
-	disabledPairs, weightBias := indexStaticOverrides(staticLinks)
 	fresh := s.snapshotFreshMeasured(time.Now())
 
-	out := make([]LiveTopologyEdge, 0, 32)
+	out := make([]LiveTopologyEdge, 0, 16)
 	seen := make(map[[2]int64]struct{})
 	for srcID, rep := range fresh {
 		srcNode := nodeMap[srcID]
@@ -632,14 +636,10 @@ func (s *BerthZoneService) ListMeasuredTopology(ctx context.Context) ([]LiveTopo
 				continue
 			}
 			pair := [2]int64{srcID, m.TargetNodeID}
-			if disabledPairs[pair] {
-				continue
-			}
 			rtt := m.RTTMs
 			if rtt < 1 {
 				rtt = 1
 			}
-			bias := weightBias[pair]
 			lc := m.LinkClass
 			if lc == "" {
 				lc = LinkClassDirect
@@ -656,31 +656,30 @@ func (s *BerthZoneService) ListMeasuredTopology(ctx context.Context) ([]LiveTopo
 				DstNodeName:    dstNode.Name,
 				LinkClass:      lc,
 				RTTMs:          rtt,
-				WeightBias:     bias,
-				EffectiveCost:  rtt + bias,
+				WeightBias:     0,
+				EffectiveCost:  rtt,
 				MeasuredAtUnix: m.MeasuredAtUnix,
 				Source:         srcTag,
 			})
 		}
 		for _, dstID := range rep.liveReverseTunnels {
 			pair := [2]int64{srcID, dstID}
-			if _, ok := seen[pair]; ok || disabledPairs[pair] {
+			if _, ok := seen[pair]; ok {
 				continue
 			}
 			dstNode := nodeMap[dstID]
 			if dstNode == nil || dstNode.Status != EdgeNodeStatusActive {
 				continue
 			}
-			bias := weightBias[pair]
 			out = append(out, LiveTopologyEdge{
 				SrcNodeID:      srcID,
 				SrcNodeName:    srcNode.Name,
 				DstNodeID:      dstNode.ID,
 				DstNodeName:    dstNode.Name,
 				LinkClass:      LinkClassReverseTunnel,
-				RTTMs:          25,
-				WeightBias:     bias,
-				EffectiveCost:  25 + bias,
+				RTTMs:          defaultReverseTunnelCostMs,
+				WeightBias:     0,
+				EffectiveCost:  defaultReverseTunnelCostMs,
 				MeasuredAtUnix: rep.reportedAt.Unix(),
 				Source:         "reverse_tunnel",
 			})
@@ -873,11 +872,7 @@ func (s *BerthZoneService) ResolveLogicalRoute(
 	if err != nil {
 		return nil, 0, err
 	}
-	links, err := s.store.ListLinks(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	return buildLogicalRouteHops(nodes, links, s.snapshotFreshMeasured(time.Now()), srcNodeID, dstNodeID, liveReverseTunnels, false)
+	return buildLogicalRouteHops(nodes, s.snapshotFreshMeasured(time.Now()), srcNodeID, dstNodeID, liveReverseTunnels, false)
 }
 
 // FindShortestPath is retained as a compatibility alias for ResolveLogicalRoute.
@@ -924,38 +919,28 @@ func nodeDialAddr(n *EdgeNode) string {
 	return cleanDialAddr(n.PublicAddr)
 }
 
-func indexStaticOverrides(links []ServerLink) (disabled map[[2]int64]bool, weightBias map[[2]int64]int) {
-	disabled = make(map[[2]int64]bool)
-	weightBias = make(map[[2]int64]int)
-	for _, l := range links {
-		p := [2]int64{l.SrcNodeID, l.DstNodeID}
-		if !l.Enabled {
-			disabled[p] = true
-			if l.Direction == LinkDirectionBidirectional {
-				disabled[[2]int64{l.DstNodeID, l.SrcNodeID}] = true
-			}
-			continue
-		}
-		if l.Weight > 0 {
-			weightBias[p] = l.Weight
-			if l.Direction == LinkDirectionBidirectional {
-				weightBias[[2]int64{l.DstNodeID, l.SrcNodeID}] = l.Weight
-			}
-		}
-	}
-	return disabled, weightBias
-}
-
 const (
 	defaultFabricLogicalCostMs = 50
 	defaultReverseTunnelCostMs = 25
-	defaultUnboundRevHubCostMs = 200
 )
 
 func measuredReverseTunnelRTT(measured map[int64]nodeMeasuredReport, srcNodeID, dstNodeID int64) (int, bool) {
 	rep, ok := measured[srcNodeID]
 	if !ok {
 		return 0, false
+	}
+	// When the hub reports an authoritative liveReverseTunnels slice, require dstNodeID to be live.
+	if rep.liveReverseTunnels != nil {
+		hosted := false
+		for _, id := range rep.liveReverseTunnels {
+			if id == dstNodeID {
+				hosted = true
+				break
+			}
+		}
+		if !hosted {
+			return 0, false
+		}
 	}
 	for _, m := range rep.links {
 		if m.Reachable && m.TargetNodeID == dstNodeID && m.LinkClass == LinkClassReverseTunnel {
@@ -966,85 +951,19 @@ func measuredReverseTunnelRTT(measured map[int64]nodeMeasuredReport, srcNodeID, 
 			return rtt, true
 		}
 	}
-	for _, id := range rep.liveReverseTunnels {
-		if id == dstNodeID {
-			return defaultReverseTunnelCostMs, true
-		}
+	if rep.liveReverseTunnels != nil {
+		return defaultReverseTunnelCostMs, true
 	}
 	return 0, false
 }
 
 func anyMeasuredNodeHostsReverseTunnel(measured map[int64]nodeMeasuredReport, dstNodeID int64) bool {
-	for _, rep := range measured {
-		for _, id := range rep.liveReverseTunnels {
-			if id == dstNodeID {
-				return true
-			}
-		}
-		for _, m := range rep.links {
-			if m.Reachable && m.TargetNodeID == dstNodeID && m.LinkClass == LinkClassReverseTunnel {
-				return true
-			}
+	for srcID := range measured {
+		if _, ok := measuredReverseTunnelRTT(measured, srcID, dstNodeID); ok {
+			return true
 		}
 	}
 	return false
-}
-
-func directLinkCost(links []ServerLink, measured map[int64]nodeMeasuredReport, srcNodeID, dstNodeID int64, wantReverse bool) (int, bool) {
-	_, weightBias := indexStaticOverrides(links)
-	pair := [2]int64{srcNodeID, dstNodeID}
-	if wantReverse {
-		if rtt, ok := measuredReverseTunnelRTT(measured, srcNodeID, dstNodeID); ok {
-			return rtt + weightBias[pair], true
-		}
-	} else if rep, ok := measured[srcNodeID]; ok {
-		for _, m := range rep.links {
-			if m.Reachable && m.TargetNodeID == dstNodeID {
-				rtt := m.RTTMs
-				if rtt < 1 {
-					rtt = 1
-				}
-				return rtt + weightBias[pair], true
-			}
-		}
-	}
-	for _, l := range links {
-		if !l.Enabled {
-			continue
-		}
-		if l.SrcNodeID == srcNodeID && l.DstNodeID == dstNodeID {
-			c := l.Weight + l.RTTMs
-			if c < 1 {
-				c = 1
-			}
-			return c, true
-		}
-		if l.Direction == LinkDirectionBidirectional && l.SrcNodeID == dstNodeID && l.DstNodeID == srcNodeID {
-			c := l.Weight + l.RTTMs
-			if c < 1 {
-				c = 1
-			}
-			return c, true
-		}
-	}
-	return 0, false
-}
-
-func staticReverseTunnelCost(links []ServerLink, srcNodeID, dstNodeID int64) (int, bool) {
-	for _, l := range links {
-		if !l.Enabled || l.LinkClass != LinkClassReverseTunnel {
-			continue
-		}
-		if (l.SrcNodeID == srcNodeID && l.DstNodeID == dstNodeID) ||
-			(l.Direction == LinkDirectionBidirectional && l.SrcNodeID == dstNodeID && l.DstNodeID == srcNodeID) {
-			c := l.Weight + l.RTTMs
-			if c < 1 {
-				c = 1
-			}
-			return c, true
-		}
-	}
-	return 0, false
 }
 
 // isSignedBRT2HubHandoffChain reports whether chain is the tightly-scoped 3-hop
@@ -1061,16 +980,13 @@ func isAllowedLogicalRouteChain(chain []edgeproto.RouteHop) bool {
 	return len(chain) <= 2 || isSignedBRT2HubHandoffChain(chain)
 }
 
-// buildLogicalRouteHops constructs a 1-hop (same-node), 2-hop (`[ingress, landing]`), or
-// tightly-scoped 3-hop Reverse-Tunnel Hub handoff (`[ingress, brt2_hub, reverse_tunnel_landing]`)
-// with ZERO arbitrary intermediate Berth transit hops.
+// buildLogicalRouteHops constructs a declarative 1-hop (same-node) or 2-hop (`[ingress, landing]`)
+// route intent (plus live-telemetry-only BRT2 hub handoff for legacy NAT reverse-tunnel nodes).
 //
-// - Preserves reverse-tunnel liveness enforcement and hub attribution for NAT landings.
-// - Never runs multi-hop physical Dijkstra or synthesizes `transit` hops; `fabricd` owns
-//   physical multi-hop convergence under carrier redlines.
+// Legacy `berth_server_links` manual hops, weights, and RTT overrides are retired: HarborFabric
+// (`fabricd`) exclusively owns physical multi-hop convergence, carrier redlines, and failover.
 func buildLogicalRouteHops(
 	nodes []EdgeNode,
-	links []ServerLink,
 	measured map[int64]nodeMeasuredReport,
 	srcNodeID, dstNodeID int64,
 	liveReverseTunnels map[int64]bool,
@@ -1112,15 +1028,12 @@ func buildLogicalRouteHops(
 			return nil, 0, ErrNoRouteAvailable
 		}
 		linkClass = LinkClassReverseTunnel
-		_, weightBias := indexStaticOverrides(links)
-		hasMeasuredHub := anyMeasuredNodeHostsReverseTunnel(measured, dstNodeID)
-
-		if hasMeasuredHub {
+		if anyMeasuredNodeHostsReverseTunnel(measured, dstNodeID) {
 			// 1. Direct 2-hop if srcNode itself hosts dstNode's live BRT2 tunnel.
 			if rtt, hostedHere := measuredReverseTunnelRTT(measured, srcNodeID, dstNodeID); hostedHere {
-				cost = rtt + weightBias[[2]int64{srcNodeID, dstNodeID}]
+				cost = rtt
 			} else {
-				// 2. Signed 3-hop BRT2 hub handoff: [srcNode -> best active hub -> dstNode].
+				// 2. Signed 3-hop BRT2 hub handoff from live hub telemetry only (no static server_links).
 				var bestHub *EdgeNode
 				bestCost := math.MaxInt
 				for i := range nodes {
@@ -1132,11 +1045,7 @@ func buildLogicalRouteHops(
 					if !ok {
 						continue
 					}
-					srcToHubCost := defaultFabricLogicalCostMs + weightBias[[2]int64{srcNodeID, hub.ID}]
-					if c, ok := directLinkCost(links, measured, srcNodeID, hub.ID, false); ok {
-						srcToHubCost = c
-					}
-					totalCost := srcToHubCost + rtt + weightBias[[2]int64{hub.ID, dstNodeID}]
+					totalCost := defaultFabricLogicalCostMs + rtt
 					if bestHub == nil || totalCost < bestCost || (totalCost == bestCost && hub.ID < bestHub.ID) {
 						bestHub = hub
 						bestCost = totalCost
@@ -1169,66 +1078,11 @@ func buildLogicalRouteHops(
 					},
 				}, bestCost, nil
 			}
-		} else if c, ok := staticReverseTunnelCost(links, srcNodeID, dstNodeID); ok {
-			// No fresh per-hub telemetry yet; static reverse_tunnel link pins srcNode directly.
-			cost = c
 		} else {
-			// No fresh per-hub telemetry yet; check if another active direct-mode hub holds an
-			// enabled static reverse_tunnel link to dstNode.
-			var bestHub *EdgeNode
-			bestCost := math.MaxInt
-			for i := range nodes {
-				hub := &nodes[i]
-				if hub.ID == srcNodeID || hub.ID == dstNodeID || hub.Status != EdgeNodeStatusActive || hub.ConnectMode == ConnectModeReverseTunnel {
-					continue
-				}
-				hubToDstCost, ok := staticReverseTunnelCost(links, hub.ID, dstNodeID)
-				if !ok {
-					continue
-				}
-				srcToHubCost := defaultFabricLogicalCostMs + weightBias[[2]int64{srcNodeID, hub.ID}]
-				if c, ok := directLinkCost(links, measured, srcNodeID, hub.ID, false); ok {
-					srcToHubCost = c
-				}
-				totalCost := srcToHubCost + hubToDstCost
-				if bestHub == nil || totalCost < bestCost || (totalCost == bestCost && hub.ID < bestHub.ID) {
-					bestHub = hub
-					bestCost = totalCost
-				}
-			}
-			if bestHub != nil {
-				return []edgeproto.RouteHop{
-					{
-						NodeID:    srcNode.ID,
-						NodeName:  srcNode.Name,
-						Role:      EdgeRoleIngressRelay,
-						Addr:      nodeDialAddr(srcNode),
-						LinkClass: LinkClassDirect,
-					},
-					{
-						NodeID:    bestHub.ID,
-						NodeName:  bestHub.Name,
-						Role:      EdgeRoleIngressRelay,
-						Addr:      nodeDialAddr(bestHub),
-						LinkClass: LinkClassDirect,
-					},
-					{
-						NodeID:    dstNode.ID,
-						NodeName:  dstNode.Name,
-						Role:      landingHopRole(dstNode),
-						Addr:      nodeDialAddr(dstNode),
-						LinkClass: LinkClassReverseTunnel,
-					},
-				}, bestCost, nil
-			}
-			if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, true); ok {
-				cost = c
-			} else {
-				cost = defaultUnboundRevHubCostMs
-			}
+			// No active hub reports a live reverse-tunnel session for dstNodeID:
+			// fail closed instead of synthesizing an unroutable 2-hop route.
+			return nil, 0, ErrNoRouteAvailable
 		}
-	} else if c, ok := directLinkCost(links, measured, srcNodeID, dstNodeID, false); ok {
-		cost = c
 	}
 
 	hops := []edgeproto.RouteHop{
@@ -1288,10 +1142,6 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	links, err := s.store.ListLinks(ctx)
-	if err != nil {
-		return nil, nil, 0, err
-	}
 
 	candidates := make([]EdgeNode, 0, 8)
 	for _, n := range nodes {
@@ -1318,7 +1168,7 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 				continue
 			}
 			hops, pathCost, err := buildLogicalRouteHops(
-				nodes, links, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false,
+				nodes, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false,
 			)
 			if err != nil {
 				continue
