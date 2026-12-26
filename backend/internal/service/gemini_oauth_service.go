@@ -432,11 +432,8 @@ func (s *GeminiOAuthService) RefreshAccountGoogleOneTier(
 		extra["drive_tier_updated_at"] = time.Now().Format(time.RFC3339)
 	}
 
-	// 构建 credentials 数据
-	credentials = make(map[string]any)
-	for k, v := range account.Credentials {
-		credentials[k] = v
-	}
+	// 构建 credentials 数据（仅保留非敏感配置并写入新 tier_id，避免覆盖并发刷新的 token）
+	credentials = StripSensitiveCreds(account.Credentials)
 	credentials["tier_id"] = tierID
 
 	return tierID, extra, credentials, nil

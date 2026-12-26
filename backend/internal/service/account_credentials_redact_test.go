@@ -82,9 +82,28 @@ func TestMergePreservingSensitiveCreds_NonSensitiveDeletionAllowed(t *testing.T)
 
 func TestIsSensitiveCredentialKey(t *testing.T) {
 	require.True(t, IsSensitiveCredentialKey("refresh_token"))
+	require.True(t, IsSensitiveCredentialKey("grok_refresh_token"))
 	require.True(t, IsSensitiveCredentialKey("api_key"))
 	require.True(t, IsSensitiveCredentialKey("private_key"))
 	require.False(t, IsSensitiveCredentialKey("base_url"))
 	require.False(t, IsSensitiveCredentialKey(""))
 	require.False(t, IsSensitiveCredentialKey("model_mapping"))
+}
+
+func TestMergePreservingSensitiveCreds_PreservesGrokRefreshTokenAndStripSensitiveCreds(t *testing.T) {
+	existing := map[string]any{
+		"grok_refresh_token": "grt-old",
+		"access_token":       "at-old",
+		"base_url":           "https://api.x.ai",
+	}
+	out := MergePreservingSensitiveCreds(existing, map[string]any{
+		"base_url": "https://api.x.ai",
+	})
+	require.Equal(t, "grt-old", out["grok_refresh_token"])
+	require.Equal(t, "at-old", out["access_token"])
+
+	stripped := StripSensitiveCreds(existing)
+	require.NotContains(t, stripped, "grok_refresh_token")
+	require.NotContains(t, stripped, "access_token")
+	require.Equal(t, "https://api.x.ai", stripped["base_url"])
 }

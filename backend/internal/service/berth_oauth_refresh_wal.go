@@ -279,6 +279,20 @@ type oauthRefreshWALPreDialTokenVerifier interface {
 	LoadActiveCageAndRefreshTokenForAccount(ctx context.Context, accountID int64) (cageID int64, credentialVersion int64, refreshToken string, clientID string, err error)
 }
 
+// WALUnknownQuarantineOutcome reports the authoritative account_cages outcome
+// observed inside MarkUnknownQuarantinedWithOutcome so callers distinguish
+// genuine OAuth supersession from stronger durable restrictions or missing cages.
+type WALUnknownQuarantineOutcome struct {
+	CageQuarantined   bool
+	CageMissing       bool
+	ObservedGateState string
+	ObservedLastError string
+}
+
+type oauthRefreshWALVersionedQuarantineStore interface {
+	MarkUnknownQuarantinedWithOutcome(ctx context.Context, journalID, cageID int64, errClass, errDetail string) (WALUnknownQuarantineOutcome, error)
+}
+
 func refreshTokenFingerprintMatches(expectedClientID, expectedFP, storedClientID, storedRT string) bool {
 	rt := strings.TrimSpace(storedRT)
 	if rt == "" || strings.TrimSpace(expectedFP) == "" {
@@ -311,6 +325,14 @@ func NewPostgresOAuthRefreshWALStore(db *sql.DB) *PostgresOAuthRefreshWALStore {
 	return &PostgresOAuthRefreshWALStore{db: db}
 }
 
+// oauthRefreshWALCageStateLoader is an optional store capability used during
+// reconciliation to verify BOTH the last OAuth reauthorization credential
+// version (distinct from unrelated credential_version bumps) AND gate_state /
+// last_error before quarantining LiveGate.
+type oauthRefreshWALCageStateLoader interface {
+	LoadActiveCageStateForAccount(ctx context.Context, accountID int64) (cageID int64, lastOAuthReauthCredVer int64, gateState string, lastError string, err error)
+}
+
 func (s *PostgresOAuthRefreshWALStore) LoadActiveCageForAccount(ctx context.Context, accountID int64) (int64, int64, error) {
 	var cageID, credVer int64
 	err := s.db.QueryRowContext(ctx, `
@@ -325,6 +347,30 @@ func (s *PostgresOAuthRefreshWALStore) LoadActiveCageForAccount(ctx context.Cont
 		return 0, 0, err
 	}
 	return cageID, credVer, nil
+}
+
+func (s *PostgresOAuthRefreshWALStore) LoadActiveCageStateForAccount(ctx context.Context, accountID int64) (int64, int64, string, string, error) {
+	var (
+		cageID                 int64
+		lastOAuthReauthCredVer int64
+		gateState              string
+		lastError              string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id,
+		       COALESCE(NULLIF(extra_identity ->> 'last_oauth_reauth_cred_ver', '')::bigint, 0),
+		       COALESCE(gate_state, ''),
+		       COALESCE(last_error, '')
+		  FROM account_cages
+		 WHERE account_id = $1 AND deleted_at IS NULL
+	`, accountID).Scan(&cageID, &lastOAuthReauthCredVer, &gateState, &lastError)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, "", "", ErrCageNotFound
+	}
+	if err != nil {
+		return 0, 0, "", "", err
+	}
+	return cageID, lastOAuthReauthCredVer, gateState, lastError, nil
 }
 
 // LoadActiveCageAndRefreshTokenForAccount atomically reads the active cage version
@@ -434,9 +480,26 @@ func (s *PostgresOAuthRefreshWALStore) MarkPreSendAborted(ctx context.Context, j
 }
 
 func (s *PostgresOAuthRefreshWALStore) MarkUnknownQuarantined(ctx context.Context, journalID, cageID int64, errClass, errDetail string) error {
+	_, err := s.MarkUnknownQuarantinedWithOutcome(ctx, journalID, cageID, errClass, errDetail)
+	return err
+}
+
+// MarkUnknownQuarantinedWithOutcome transitions the pending WAL row to
+// `unknown_quarantined` and quarantines `account_cages` ONLY when:
+//  1. No verified OAuth reauthorization superseded the journal row's
+//     `base_credential_version` (`last_oauth_reauth_cred_ver <= base_credential_version`);
+//     unrelated credential_version bumps (e.g. api_key edits) do NOT suppress quarantine.
+//  2. The cage is in an OAuth-eligible state (`open`, `checking`, or already
+//     `quarantined` with an `oauth_refresh_` error prefix), preserving stronger
+//     security/manual quarantines and deliberately `closed` cages.
+//
+// If an operator already replaced OAuth credentials while this refresh was in
+// flight, the old token stays quarantined in `oauth_refresh_journal` while the
+// freshly re-authorized cage is NOT re-quarantined.
+func (s *PostgresOAuthRefreshWALStore) MarkUnknownQuarantinedWithOutcome(ctx context.Context, journalID, cageID int64, errClass, errDetail string) (WALUnknownQuarantineOutcome, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return WALUnknownQuarantineOutcome{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -449,30 +512,86 @@ func (s *PostgresOAuthRefreshWALStore) MarkUnknownQuarantined(ctx context.Contex
 		 WHERE id = $1 AND stage = 'pending'
 	`, journalID, errClass, errDetail)
 	if err != nil {
-		return err
+		return WALUnknownQuarantineOutcome{}, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("mark oauth_refresh_journal unknown_quarantined rows affected: %w", err)
+		return WALUnknownQuarantineOutcome{}, fmt.Errorf("mark oauth_refresh_journal unknown_quarantined rows affected: %w", err)
 	}
 	if n != 1 {
-		return fmt.Errorf("oauth_refresh_journal %d not pending for unknown_quarantined (rows_affected=%d)", journalID, n)
+		return WALUnknownQuarantineOutcome{}, fmt.Errorf("oauth_refresh_journal %d not pending for unknown_quarantined (rows_affected=%d)", journalID, n)
 	}
 
+	var outcome WALUnknownQuarantineOutcome
 	if cageID > 0 {
-		if _, err := tx.ExecContext(ctx, `
+		// Strict supersession & precedence guards:
+		//  1. Suppress quarantine ONLY when a verified OAuth reauthorization
+		//     superseded base_credential_version (last_oauth_reauth_cred_ver >
+		//     base_credential_version). Unrelated authentication edits (e.g.
+		//     api_key / aws_access_key_id) advance credential_version without
+		//     advancing last_oauth_reauth_cred_ver and MUST NOT suppress WAL
+		//     quarantine of an unchanged failed refresh token.
+		//  2. NEVER overwrite a stronger security/manual quarantine
+		//     (non-'oauth_refresh_' last_error) or convert a deliberately
+		//     'closed' cage into an OAuth-reopenable quarantine.
+		cageRes, execErr := tx.ExecContext(ctx, `
 			UPDATE account_cages
 			   SET gate_state = 'quarantined',
 			       gate_epoch = gate_epoch + 1,
 			       lease_expires_at = NULL,
 			       last_error = $2
-			 WHERE id = $1 AND deleted_at IS NULL
-		`, cageID, "oauth_refresh_unknown_quarantined: "+errDetail); err != nil {
-			return err
+			 WHERE id = $1
+			   AND deleted_at IS NULL
+			   AND COALESCE(NULLIF(extra_identity ->> 'last_oauth_reauth_cred_ver', '')::bigint, 0) <= (
+			       SELECT base_credential_version
+			         FROM oauth_refresh_journal
+			        WHERE id = $3
+			   )
+			   AND (
+			       gate_state IN ('open', 'checking')
+			       OR (
+			           gate_state = 'quarantined'
+			           AND LEFT(COALESCE(last_error, ''), 14) = 'oauth_refresh_'
+			       )
+			   )
+		`, cageID, "oauth_refresh_unknown_quarantined: "+errDetail, journalID)
+		if execErr != nil {
+			return WALUnknownQuarantineOutcome{}, execErr
+		}
+		rows, rowsErr := cageRes.RowsAffected()
+		if rowsErr != nil {
+			return WALUnknownQuarantineOutcome{}, fmt.Errorf("mark account_cages unknown_quarantined rows affected: %w", rowsErr)
+		}
+		if rows > 0 {
+			outcome.CageQuarantined = true
+		} else {
+			// Distinguish genuine OAuth supersession from stronger durable
+			// restrictions or a missing cage inside the same transaction so
+			// callers can immediately converge stale in-process LiveGate state.
+			var obsState, obsErr string
+			obsQueryErr := tx.QueryRowContext(ctx, `
+				SELECT COALESCE(gate_state, ''), COALESCE(last_error, '')
+				  FROM account_cages
+				 WHERE id = $1 AND deleted_at IS NULL
+			`, cageID).Scan(&obsState, &obsErr)
+			if errors.Is(obsQueryErr, sql.ErrNoRows) {
+				outcome.CageMissing = true
+			} else if obsQueryErr != nil {
+				return WALUnknownQuarantineOutcome{}, fmt.Errorf("inspect account_cages after conditional quarantine: %w", obsQueryErr)
+			} else {
+				outcome.ObservedGateState = obsState
+				outcome.ObservedLastError = obsErr
+			}
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		// Our own quarantine UPDATE rolled back, but any already-committed
+		// durable restriction observed by the SELECT remains authoritative.
+		outcome.CageQuarantined = false
+		return outcome, err
+	}
+	return outcome, nil
 }
 
 // CommitRefreshTx atomically persists rotated credentials + account_cages.credential_version CAS
@@ -663,6 +782,122 @@ func wrapUnknownQuarantinedCause(cause error) error {
 	return fmt.Errorf("%w: %w", ErrRefreshOutcomeUnknownQuarantined, cause)
 }
 
+func (w *BerthOAuthRefreshWAL) withCageTransitionLock(cageID int64, fn func()) {
+	if w != nil && w.cageService != nil && cageID > 0 {
+		w.cageService.withCageTransitionLock(cageID, fn)
+		return
+	}
+	fn()
+}
+
+func (w *BerthOAuthRefreshWAL) markUnknownQuarantined(
+	ctx context.Context,
+	journalID, cageID int64,
+	errClass, errDetail string,
+) (WALUnknownQuarantineOutcome, error) {
+	if versioned, ok := w.store.(oauthRefreshWALVersionedQuarantineStore); ok {
+		return versioned.MarkUnknownQuarantinedWithOutcome(ctx, journalID, cageID, errClass, errDetail)
+	}
+	if err := w.store.MarkUnknownQuarantined(ctx, journalID, cageID, errClass, errDetail); err != nil {
+		return WALUnknownQuarantineOutcome{}, err
+	}
+	return WALUnknownQuarantineOutcome{CageQuarantined: cageID > 0}, nil
+}
+
+func isOAuthQuarantineEligibleCageState(gateState, lastError string) bool {
+	switch gateState {
+	case CageGateStateOpen, CageGateStateChecking:
+		return true
+	case CageGateStateQuarantined:
+		return isOAuthRefreshQuarantineError(lastError)
+	default:
+		return false
+	}
+}
+
+func (w *BerthOAuthRefreshWAL) applyUnknownQuarantineOutcomeToLiveGate(
+	cageID int64,
+	outcome WALUnknownQuarantineOutcome,
+	gateReason string,
+) {
+	if w == nil || w.cageService == nil || cageID <= 0 {
+		return
+	}
+	switch {
+	case outcome.CageQuarantined:
+		w.quarantineLiveGateOAuth(cageID, gateReason)
+	case outcome.CageMissing:
+		_, _ = w.cageService.LiveGate(cageID).CloseIfNotQuarantined("durable_cage_missing")
+	case outcome.ObservedGateState == CageGateStateQuarantined || outcome.ObservedGateState == CageGateStateClosed:
+		w.cageService.reconcileObservedDurableRestriction(cageID, outcome.ObservedGateState, outcome.ObservedLastError)
+	}
+}
+
+func (w *BerthOAuthRefreshWAL) reconcileLiveGateForReconciledUnknownQuarantine(
+	ctx context.Context,
+	accountID, cageID int64,
+	reconciled *OAuthRefreshJournalEntry,
+	gateReason string,
+) {
+	if w == nil || w.cageService == nil || cageID <= 0 {
+		return
+	}
+	if reconciled == nil {
+		w.quarantineLiveGateOAuth(cageID, gateReason)
+		return
+	}
+	if stateLoader, ok := w.store.(oauthRefreshWALCageStateLoader); ok {
+		curCageID, lastOAuthReauthCredVer, gateState, lastError, err := stateLoader.LoadActiveCageStateForAccount(ctx, accountID)
+		if errors.Is(err, ErrCageNotFound) {
+			_, _ = w.cageService.LiveGate(cageID).CloseIfNotQuarantined("durable_cage_missing")
+			return
+		}
+		if err != nil {
+			// Fail closed on lookup error (QuarantinePreservingStronger still protects
+			// any stronger local LiveGate restriction).
+			w.quarantineLiveGateOAuth(cageID, gateReason)
+			return
+		}
+		if curCageID != cageID {
+			_, _ = w.cageService.LiveGate(cageID).CloseIfNotQuarantined("durable_cage_replaced")
+			return
+		}
+		// Always reconcile observed durable restrictions (IP drift, manual
+		// quarantine, explicit closure, or durable oauth_refresh_ quarantine)
+		// into LiveGate so a stale open gate never outlives a durable restriction.
+		if gateState == CageGateStateQuarantined || gateState == CageGateStateClosed {
+			w.cageService.reconcileObservedDurableRestriction(cageID, gateState, lastError)
+			return
+		}
+		// Durable cage is open/checking: quarantine locally ONLY if no verified
+		// OAuth reauthorization superseded this journal's base_credential_version.
+		if lastOAuthReauthCredVer <= reconciled.BaseCredentialVersion && isOAuthQuarantineEligibleCageState(gateState, lastError) {
+			w.quarantineLiveGateOAuth(cageID, gateReason)
+		}
+		return
+	}
+	curCageID, curCredVer, err := w.store.LoadActiveCageForAccount(ctx, accountID)
+	if errors.Is(err, ErrCageNotFound) {
+		_, _ = w.cageService.LiveGate(cageID).CloseIfNotQuarantined("durable_cage_missing")
+		return
+	}
+	if err != nil {
+		// Fail closed on lookup error only if we cannot prove credentials moved on.
+		w.quarantineLiveGateOAuth(cageID, gateReason)
+		return
+	}
+	if curCageID == cageID && curCredVer == reconciled.BaseCredentialVersion {
+		w.quarantineLiveGateOAuth(cageID, gateReason)
+	}
+}
+
+func (w *BerthOAuthRefreshWAL) quarantineLiveGateOAuth(cageID int64, reason string) {
+	if w == nil || w.cageService == nil || cageID <= 0 {
+		return
+	}
+	_, _ = w.cageService.LiveGate(cageID).QuarantinePreservingStronger(oauthRefreshQuarantineErrorPrefix, reason)
+}
+
 func (w *BerthOAuthRefreshWAL) abortPendingPreSend(
 	persistCtx context.Context,
 	req WALRefreshRequest,
@@ -691,9 +926,9 @@ func (w *BerthOAuthRefreshWAL) abortPendingPreSend(
 		case RefreshJournalStageCommitted:
 			return committedWALResult(reconciled), nil
 		case RefreshJournalStageUnknownQuarantined:
-			if w.cageService != nil && cageID > 0 {
-				w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_unknown_quarantined")
-			}
+			w.withCageTransitionLock(cageID, func() {
+				w.reconcileLiveGateForReconciledUnknownQuarantine(persistCtx, req.AccountID, cageID, reconciled, "oauth_refresh_unknown_quarantined")
+			})
 			if cause != nil {
 				return nil, fmt.Errorf("%w: journal_id=%d transitioned to unknown_quarantined before pre-send abort: %w", ErrRefreshOutcomeUnknownQuarantined, journalID, cause)
 			}
@@ -711,33 +946,47 @@ func (w *BerthOAuthRefreshWAL) quarantineUnknownOutcome(
 	errClass, errDetail, gateReason string,
 	cause error,
 ) (*WALRefreshResult, error) {
-	qErr := w.store.MarkUnknownQuarantined(persistCtx, journalID, cageID, errClass, errDetail)
-	if qErr == nil {
-		if w.cageService != nil && cageID > 0 {
-			w.cageService.LiveGate(cageID).Quarantine(gateReason)
-		}
-		return nil, wrapUnknownQuarantinedCause(cause)
-	}
-	slog.Warn("oauth_refresh_wal.mark_unknown_quarantined_failed",
-		"journal_id", journalID,
-		"cage_id", cageID,
-		"account_id", req.AccountID,
-		"platform", req.Platform,
-		"error_class", errClass,
-		"error", qErr,
+	var (
+		qErr                 error
+		reconciledCommitted  *WALRefreshResult
+		unknownQuarantineHit bool
 	)
-	reconciled, findErr := w.store.FindLatestByTokenFingerprint(persistCtx, req.Platform, tokenFP)
-	if findErr == nil && reconciled != nil && reconciled.ID == journalID {
-		switch reconciled.Stage {
-		case RefreshJournalStageCommitted:
-			// Row was already committed by another goroutine/path; NEVER quarantine LiveGate.
-			return committedWALResult(reconciled), nil
-		case RefreshJournalStageUnknownQuarantined:
-			if w.cageService != nil && cageID > 0 {
-				w.cageService.LiveGate(cageID).Quarantine(gateReason)
-			}
-			return nil, wrapUnknownQuarantinedCause(cause)
+	w.withCageTransitionLock(cageID, func() {
+		var outcome WALUnknownQuarantineOutcome
+		outcome, qErr = w.markUnknownQuarantined(persistCtx, journalID, cageID, errClass, errDetail)
+		if qErr == nil {
+			w.applyUnknownQuarantineOutcomeToLiveGate(cageID, outcome, gateReason)
+			unknownQuarantineHit = true
+			return
 		}
+		// Even on SQL/commit error, enforce any already-committed durable
+		// restriction observed before rollback.
+		w.applyUnknownQuarantineOutcomeToLiveGate(cageID, outcome, gateReason)
+		slog.Warn("oauth_refresh_wal.mark_unknown_quarantined_failed",
+			"journal_id", journalID,
+			"cage_id", cageID,
+			"account_id", req.AccountID,
+			"platform", req.Platform,
+			"error_class", errClass,
+			"error", qErr,
+		)
+		reconciled, findErr := w.store.FindLatestByTokenFingerprint(persistCtx, req.Platform, tokenFP)
+		if findErr == nil && reconciled != nil && reconciled.ID == journalID {
+			switch reconciled.Stage {
+			case RefreshJournalStageCommitted:
+				// Row was already committed by another goroutine/path; NEVER quarantine LiveGate.
+				reconciledCommitted = committedWALResult(reconciled)
+			case RefreshJournalStageUnknownQuarantined:
+				w.reconcileLiveGateForReconciledUnknownQuarantine(persistCtx, req.AccountID, cageID, reconciled, gateReason)
+				unknownQuarantineHit = true
+			}
+		}
+	})
+	if reconciledCommitted != nil {
+		return reconciledCommitted, nil
+	}
+	if unknownQuarantineHit {
+		return nil, wrapUnknownQuarantinedCause(cause)
 	}
 	if cause != nil {
 		return nil, fmt.Errorf("oauth refresh WAL mark unknown_quarantined failed for journal_id=%d: %w (cause: %w)", journalID, qErr, cause)
@@ -798,6 +1047,9 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 	if latest != nil {
 		switch latest.Stage {
 		case RefreshJournalStageUnknownQuarantined:
+			w.withCageTransitionLock(cageID, func() {
+				w.reconcileLiveGateForReconciledUnknownQuarantine(ctx, req.AccountID, cageID, latest, "oauth_refresh_unknown_quarantined")
+			})
 			return nil, fmt.Errorf("%w: journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
 		case RefreshJournalStagePending:
 			refTime := latest.UpdatedAt
@@ -808,8 +1060,20 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 				// Abandoned pending WAL row (e.g. crashed worker process): transition safely
 				// to unknown_quarantined instead of leaving the account permanently stuck in_flight.
 				persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), refreshWALPersistTimeout)
-				qErr := w.store.MarkUnknownQuarantined(persistCtx, latest.ID, cageID, "stale_pending_abandoned", "pending refresh timed out without completion")
-				if qErr != nil {
+				var (
+					qErr                 error
+					reconciledCommitted  *WALRefreshResult
+					unknownQuarantineHit bool
+				)
+				w.withCageTransitionLock(cageID, func() {
+					var outcome WALUnknownQuarantineOutcome
+					outcome, qErr = w.markUnknownQuarantined(persistCtx, latest.ID, cageID, "stale_pending_abandoned", "pending refresh timed out without completion")
+					if qErr == nil {
+						w.applyUnknownQuarantineOutcomeToLiveGate(cageID, outcome, "oauth_refresh_stale_pending")
+						unknownQuarantineHit = true
+						return
+					}
+					w.applyUnknownQuarantineOutcomeToLiveGate(cageID, outcome, "oauth_refresh_stale_pending")
 					slog.Warn("oauth_refresh_wal.stale_pending_quarantine_failed",
 						"journal_id", latest.ID,
 						"cage_id", cageID,
@@ -818,27 +1082,26 @@ func (w *BerthOAuthRefreshWAL) executeSingleFlight(
 						"error", qErr,
 					)
 					reconciled, findErr := w.store.FindLatestByTokenFingerprint(persistCtx, req.Platform, tokenFP)
-					persistCancel()
 					if findErr == nil && reconciled != nil && reconciled.ID == latest.ID {
 						switch reconciled.Stage {
 						case RefreshJournalStageCommitted:
 							if !isRetainedSameRefreshToken(reconciled, tokenFP, baseCredVer) {
-								return committedWALResult(reconciled), nil
+								reconciledCommitted = committedWALResult(reconciled)
 							}
 						case RefreshJournalStageUnknownQuarantined:
-							if w.cageService != nil && cageID > 0 {
-								w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_stale_pending")
-							}
-							return nil, fmt.Errorf("%w: abandoned pending journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
+							w.reconcileLiveGateForReconciledUnknownQuarantine(persistCtx, req.AccountID, cageID, reconciled, "oauth_refresh_stale_pending")
+							unknownQuarantineHit = true
 						}
 					}
-					return nil, fmt.Errorf("stale pending recovery failed for journal_id=%d: %w", latest.ID, qErr)
-				}
+				})
 				persistCancel()
-				if w.cageService != nil && cageID > 0 {
-					w.cageService.LiveGate(cageID).Quarantine("oauth_refresh_stale_pending")
+				if reconciledCommitted != nil {
+					return reconciledCommitted, nil
 				}
-				return nil, fmt.Errorf("%w: abandoned pending journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
+				if unknownQuarantineHit {
+					return nil, fmt.Errorf("%w: abandoned pending journal_id=%d", ErrRefreshOutcomeUnknownQuarantined, latest.ID)
+				}
+				return nil, fmt.Errorf("stale pending recovery failed for journal_id=%d: %w", latest.ID, qErr)
 			}
 			return nil, fmt.Errorf("%w: journal_id=%d", ErrRefreshInFlight, latest.ID)
 		case RefreshJournalStagePreSendAborted:

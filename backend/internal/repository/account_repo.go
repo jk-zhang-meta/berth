@@ -15,6 +15,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -95,12 +97,14 @@ func stripCodexFingerprintSeedFromExtraUpdate(extra map[string]any) map[string]a
 	if extra == nil {
 		return nil
 	}
-	if _, exists := extra["codex_fingerprint_seed"]; !exists {
+	_, hasSeed := extra["codex_fingerprint_seed"]
+	_, hasCageSync := extra[service.BerthCageCredSyncExtraKey]
+	if !hasSeed && !hasCageSync {
 		return extra
 	}
-	stripped := make(map[string]any, len(extra)-1)
+	stripped := make(map[string]any, len(extra))
 	for key, value := range extra {
-		if key == "codex_fingerprint_seed" {
+		if key == "codex_fingerprint_seed" || key == service.BerthCageCredSyncExtraKey {
 			continue
 		}
 		stripped[key] = value
@@ -536,9 +540,32 @@ func (r *accountRepository) updateLockedAccount(
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
 ) (*dbent.Account, error) {
+	var (
+		pendingCageSync         *service.PendingCageCredentialSync
+		hasPendingCageSyncState bool
+	)
+	if settings.TrackCageCredentialSync || (!settings.PreserveCredentials && settings.PreserveLockedSensitiveCreds) {
+		var err error
+		pendingCageSync, err = prepareLockedCredentialSync(ctx, client, account, settings)
+		if err != nil {
+			return nil, err
+		}
+		hasPendingCageSyncState = settings.TrackCageCredentialSync
+	}
+
 	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
 	if err != nil {
 		return nil, err
+	}
+	if hasPendingCageSyncState {
+		if pendingCageSync != nil {
+			if extra == nil {
+				extra = make(map[string]any, 1)
+			}
+			extra[service.BerthCageCredSyncExtraKey] = pendingCageSync.ToMap()
+		} else if extra != nil {
+			delete(extra, service.BerthCageCredSyncExtraKey)
+		}
 	}
 	account.Extra = extra
 
@@ -550,7 +577,6 @@ func (r *accountRepository) updateLockedAccount(
 	builder := client.Account.UpdateOneID(account.ID).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
 		SetExtra(extra).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -558,6 +584,10 @@ func (r *accountRepository) updateLockedAccount(
 		SetErrorMessage(account.ErrorMessage).
 		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
+
+	if !settings.PreserveCredentials {
+		builder.SetCredentials(normalizeJSONMap(account.Credentials))
+	}
 
 	if settings.SetName {
 		builder.SetName(account.Name)
@@ -627,6 +657,175 @@ func (r *accountRepository) updateLockedAccount(
 	builder.SetNillableParentAccountID(account.ParentAccountID)
 
 	return builder.Save(ctx)
+}
+
+func prepareLockedCredentialSync(
+	ctx context.Context,
+	client *dbent.Client,
+	account *service.Account,
+	settings service.AccountBillingSettingsUpdate,
+) (*service.PendingCageCredentialSync, error) {
+	rows, err := client.QueryContext(ctx, `
+		SELECT credentials, COALESCE(extra -> '_berth_cage_cred_sync', 'null'::jsonb)
+		  FROM accounts
+		 WHERE id = $1 AND deleted_at IS NULL
+		 FOR NO KEY UPDATE
+	`, account.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, service.ErrAccountNotFound
+	}
+	var (
+		rawCreds   []byte
+		rawPending []byte
+	)
+	if err := rows.Scan(&rawCreds, &rawPending); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	prevPending := service.ParsePendingCageCredentialSync(rawPending)
+	lockedCreds := make(map[string]any)
+	if len(rawCreds) > 0 {
+		if err := json.Unmarshal(rawCreds, &lockedCreds); err != nil {
+			return nil, fmt.Errorf("unmarshal locked account credentials: %w", err)
+		}
+	}
+	var delta service.AccountCredentialChangeDelta
+	effectiveCreds := lockedCreds
+	if !settings.PreserveCredentials {
+		if settings.PreserveLockedSensitiveCreds {
+			merged := make(map[string]any, len(account.Credentials)+len(service.SensitiveCredentialKeys))
+			for k, v := range account.Credentials {
+				merged[k] = v
+			}
+			for _, key := range service.SensitiveCredentialKeys {
+				if _, explicit := settings.ExplicitSensitiveKeys[key]; explicit {
+					continue
+				}
+				if lockedVal, ok := lockedCreds[key]; ok {
+					merged[key] = lockedVal
+				} else {
+					delete(merged, key)
+				}
+			}
+			account.Credentials = service.SanitizeStoredCredentials(account.Platform, merged)
+		}
+		effectiveCreds = account.Credentials
+		delta = service.DetectAccountCredentialChangesDelta(lockedCreds, account.Credentials)
+	}
+
+	nextPending := prevPending
+	if settings.TrackCageCredentialSync {
+		nextPending = service.NextPendingCageCredentialSync(prevPending, delta, effectiveCreds)
+	}
+
+	if settings.LockedCredentialDelta != nil {
+		settings.LockedCredentialDelta.Applied = true
+		settings.LockedCredentialDelta.AuthChanged = delta.AuthChanged
+		settings.LockedCredentialDelta.OAuthReauthUpdated = delta.OAuthReauthUpdated
+		settings.LockedCredentialDelta.PendingSync = nextPending
+	}
+	return nextPending, nil
+}
+
+// ClearPendingCageCredentialSync atomically marks accounts.extra['_berth_cage_cred_sync']
+// as non-pending ONLY when its stored monotonic seq still equals seq (retaining
+// seq so future credential updates continue increasing monotonically and delayed
+// syncs for older sequences can never clobber newer pending updates).
+func (r *accountRepository) ClearPendingCageCredentialSync(ctx context.Context, accountID int64, seq int64) error {
+	if accountID <= 0 || seq <= 0 {
+		return nil
+	}
+	exec := r.sql
+	if contextTx := dbent.TxFromContext(ctx); contextTx != nil {
+		exec = contextTx.Client()
+	}
+	_, err := exec.ExecContext(ctx, `
+		UPDATE accounts
+		   SET extra = jsonb_set(
+		           COALESCE(extra, '{}'::jsonb),
+		           '{_berth_cage_cred_sync}',
+		           jsonb_build_object('seq', $2::bigint, 'pending', false),
+		           true
+		       )
+		 WHERE id = $1
+		   AND deleted_at IS NULL
+		   AND COALESCE((extra -> '_berth_cage_cred_sync' ->> 'seq')::bigint, 0) = $2
+		   AND COALESCE((extra -> '_berth_cage_cred_sync' ->> 'pending')::boolean, false) = true
+	`, accountID, seq)
+	return err
+}
+
+func lockAndPlanBulkCredentialSync(
+	ctx context.Context,
+	exec sqlExecutor,
+	ids []int64,
+	credPatch map[string]any,
+	report *service.AccountBulkCredentialDeltaReport,
+) (map[int64]*service.PendingCageCredentialSync, error) {
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id, platform, credentials, COALESCE(extra -> '_berth_cage_cred_sync', 'null'::jsonb)
+		  FROM accounts
+		 WHERE id = ANY($1)
+		   AND deleted_at IS NULL
+		   AND parent_account_id IS NULL
+		 ORDER BY id ASC
+		 FOR NO KEY UPDATE
+	`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	targets := make(map[int64]service.AccountBulkCredentialSyncTarget, len(ids))
+	toPersist := make(map[int64]*service.PendingCageCredentialSync)
+	for rows.Next() {
+		var (
+			id         int64
+			platform   string
+			rawCreds   []byte
+			rawPending []byte
+		)
+		if err := rows.Scan(&id, &platform, &rawCreds, &rawPending); err != nil {
+			return nil, err
+		}
+		lockedCreds := make(map[string]any)
+		if len(rawCreds) > 0 {
+			if err := json.Unmarshal(rawCreds, &lockedCreds); err != nil {
+				return nil, fmt.Errorf("unmarshal locked bulk account %d credentials: %w", id, err)
+			}
+		}
+		prevPending := service.ParsePendingCageCredentialSync(rawPending)
+		delta, mergedCreds := service.DetectBulkAccountCredentialChangesDelta(lockedCreds, credPatch)
+		nextPending := service.NextPendingCageCredentialSync(prevPending, delta, mergedCreds)
+		targets[id] = service.AccountBulkCredentialSyncTarget{
+			AccountID:          id,
+			Platform:           platform,
+			AuthChanged:        delta.AuthChanged,
+			OAuthReauthUpdated: delta.OAuthReauthUpdated,
+			PendingSync:        nextPending,
+		}
+		if nextPending != nil && !nextPending.Equal(prevPending) {
+			toPersist[id] = nextPending
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if report != nil {
+		report.Applied = true
+		report.Targets = targets
+	}
+	return toPersist, nil
 }
 
 func lockAndMergeAccountProbeExtra(
@@ -3464,6 +3663,15 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 
+	var pendingSyncPersist map[int64]*service.PendingCageCredentialSync
+	if updates.TrackCageCredentialSync && len(updates.Credentials) > 0 {
+		var planErr error
+		pendingSyncPersist, planErr = lockAndPlanBulkCredentialSync(ctx, exec, ids, updates.Credentials, updates.LockedCredentialDeltas)
+		if planErr != nil {
+			return 0, planErr
+		}
+	}
+
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -3484,6 +3692,34 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if rows != expectedRows {
 			return 0, service.ErrUpstreamBillingProbeAccountInvalid
+		}
+	}
+	if len(pendingSyncPersist) > 0 {
+		persistIDs := make([]int64, 0, len(pendingSyncPersist))
+		for id := range pendingSyncPersist {
+			persistIDs = append(persistIDs, id)
+		}
+		sort.Slice(persistIDs, func(i, j int) bool { return persistIDs[i] < persistIDs[j] })
+		for _, id := range persistIDs {
+			payload, mErr := json.Marshal(pendingSyncPersist[id].ToMap())
+			if mErr != nil {
+				return 0, mErr
+			}
+			pRes, pErr := exec.ExecContext(ctx, `
+				UPDATE accounts
+				   SET extra = jsonb_set(COALESCE(extra, '{}'::jsonb), '{_berth_cage_cred_sync}', $2::jsonb, true)
+				 WHERE id = $1 AND deleted_at IS NULL
+			`, id, string(payload))
+			if pErr != nil {
+				return 0, pErr
+			}
+			pRows, rowsErr := pRes.RowsAffected()
+			if rowsErr != nil {
+				return 0, fmt.Errorf("persist bulk pending cage cred sync rows affected for account %d: %w", id, rowsErr)
+			}
+			if pRows != 1 {
+				return 0, fmt.Errorf("persist bulk pending cage cred sync for account %d expected 1 row, got %d", id, pRows)
+			}
 		}
 	}
 	if rows > 0 {

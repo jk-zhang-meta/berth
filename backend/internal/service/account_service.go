@@ -136,12 +136,117 @@ type AccountDuplicateRepository interface {
 	CreateWithAccountGroups(ctx context.Context, account *Account, groups []AccountGroup) error
 }
 
+// BerthCageCredSyncExtraKey is a system-managed accounts.extra JSONB object
+// that durably tracks a per-account monotonic credential-sync sequence (`seq`)
+// and whether synchronization to account_cages is still pending.
+const BerthCageCredSyncExtraKey = "_berth_cage_cred_sync"
+
+// PendingCageCredentialSync captures a durable monotonic credential-sync
+// sequence between accounts and account_cages across the B1 post-commit boundary.
+// Monotonic Seq guarantees arrival-order-independent idempotency when multiple
+// credential updates overlap or retry out of order. OAuthReauthSeq tracks the
+// originating authorization sequence so already-applied OAuth reopen intent can
+// never be replayed by a later unrelated credential edit after marker-clear
+// failure. AuthCredKey and AuthCredFP bind carried OAuthReauth intent strictly
+// to the specific newly authorized credential so removing or replacing it
+// revokes reopen eligibility.
+type PendingCageCredentialSync struct {
+	Seq            int64  `json:"seq"`
+	Pending        bool   `json:"pending"`
+	OAuthReauth    bool   `json:"oauth_reauth,omitempty"`
+	OAuthReauthSeq int64  `json:"oauth_seq,omitempty"`
+	RefreshTokenFP string `json:"rt_fp,omitempty"`
+	AuthCredKey    string `json:"auth_key,omitempty"`
+	AuthCredFP     string `json:"auth_fp,omitempty"`
+}
+
+// IsPending reports whether this record represents an unsynchronized credential change.
+func (p *PendingCageCredentialSync) IsPending() bool {
+	return p != nil && p.Seq > 0 && p.Pending
+}
+
+// Equal reports whether two PendingCageCredentialSync markers have identical
+// persisted fields.
+func (p *PendingCageCredentialSync) Equal(other *PendingCageCredentialSync) bool {
+	if p == nil || other == nil {
+		return p == other
+	}
+	return *p == *other
+}
+
+// ToMap serializes the sync state into a JSONB-ready map.
+func (p *PendingCageCredentialSync) ToMap() map[string]any {
+	if p == nil || p.Seq <= 0 {
+		return nil
+	}
+	out := map[string]any{
+		"seq":     p.Seq,
+		"pending": p.Pending,
+	}
+	if p.Pending {
+		if p.OAuthReauth {
+			out["oauth_reauth"] = true
+			if p.OAuthReauthSeq > 0 {
+				out["oauth_seq"] = p.OAuthReauthSeq
+			}
+		}
+		if p.RefreshTokenFP != "" {
+			out["rt_fp"] = p.RefreshTokenFP
+		}
+		if p.AuthCredKey != "" {
+			out["auth_key"] = p.AuthCredKey
+		}
+		if p.AuthCredFP != "" {
+			out["auth_fp"] = p.AuthCredFP
+		}
+	}
+	return out
+}
+
+// AccountCredentialChangeReport records credential changes observed against
+// the locked accounts row inside UpdateWithAccountBillingSettings.
+type AccountCredentialChangeReport struct {
+	Applied            bool
+	AuthChanged        bool
+	OAuthReauthUpdated bool
+	PendingSync        *PendingCageCredentialSync
+}
+
+// AccountBulkCredentialSyncTarget records the locked pre-write credential delta
+// and durable monotonic sync state for a single account in BulkUpdate.
+type AccountBulkCredentialSyncTarget struct {
+	AccountID          int64
+	Platform           string
+	AuthChanged        bool
+	OAuthReauthUpdated bool
+	PendingSync        *PendingCageCredentialSync
+}
+
+// AccountBulkCredentialDeltaReport captures per-account credential deltas
+// computed from locked accounts rows inside BulkUpdate.
+type AccountBulkCredentialDeltaReport struct {
+	Applied bool
+	Targets map[int64]AccountBulkCredentialSyncTarget
+}
+
+// AccountCageCredSyncRepository exposes conditional clearing of the durable
+// pending credential-sync flag after account_cages commits seq (while retaining
+// seq monotonically on accounts.extra).
+type AccountCageCredSyncRepository interface {
+	ClearPendingCageCredentialSync(ctx context.Context, accountID int64, seq int64) error
+}
+
 // AccountBillingSettingsUpdate carries explicit edits to fields shared with the billing probe.
 // Omitted fields retain the values in the locked row.
 type AccountBillingSettingsUpdate struct {
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+	PreserveCredentials                             bool
+	PreserveLockedSensitiveCreds                    bool
+	TrackCageCredentialSync                         bool
+	ExplicitSensitiveKeys                           map[string]struct{}
+	LockedCredentialDelta                           *AccountCredentialChangeReport
 }
 
 type AccountBillingSettingsRepository interface {
@@ -173,6 +278,11 @@ type AccountBulkUpdate struct {
 	// EnsureCodexFingerprintSeed asks the repository to atomically preserve an
 	// existing valid Codex fingerprint seed or create one for eligible rows.
 	EnsureCodexFingerprintSeed bool
+	// TrackCageCredentialSync locks target accounts rows inside BulkUpdate,
+	// computes exact credential deltas, and atomically persists durable pending
+	// cage-sync nonces for changed rows.
+	TrackCageCredentialSync bool
+	LockedCredentialDeltas  *AccountBulkCredentialDeltaReport
 }
 
 // CreateAccountRequest 创建账号请求

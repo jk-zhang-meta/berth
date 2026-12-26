@@ -14,6 +14,7 @@ import (
 	mathrand "math/rand/v2"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,8 @@ const (
 	CageGateStateChecking    = "checking"
 	CageGateStateOpen        = "open"
 	CageGateStateQuarantined = "quarantined"
+
+	oauthRefreshQuarantineErrorPrefix = "oauth_refresh_"
 )
 
 var (
@@ -499,6 +502,36 @@ type BerthAccountCageService struct {
 	transportPool *cage.CageTransportPool
 	edgeLeaseSvc  *BerthEdgeLeaseService
 	gates         sync.Map // key: cageID (int64) -> *cage.CageGate
+	cageLocks     sync.Map // key: cageID (int64) -> *sync.Mutex (serializes DB+LiveGate transitions)
+	// Test-only hooks for deterministic lock-contention assertions (nil in production).
+	onBeforeCageLockWait    func(cageID int64)
+	onAfterCageLockAcquired func(cageID int64)
+}
+
+func (s *BerthAccountCageService) cageTransitionMu(cageID int64) *sync.Mutex {
+	if existing, ok := s.cageLocks.Load(cageID); ok {
+		return existing.(*sync.Mutex)
+	}
+	created := &sync.Mutex{}
+	actual, _ := s.cageLocks.LoadOrStore(cageID, created)
+	return actual.(*sync.Mutex)
+}
+
+func (s *BerthAccountCageService) withCageTransitionLock(cageID int64, fn func()) {
+	if s == nil || cageID <= 0 {
+		fn()
+		return
+	}
+	if s.onBeforeCageLockWait != nil {
+		s.onBeforeCageLockWait(cageID)
+	}
+	mu := s.cageTransitionMu(cageID)
+	mu.Lock()
+	defer mu.Unlock()
+	if s.onAfterCageLockAcquired != nil {
+		s.onAfterCageLockAcquired(cageID)
+	}
+	fn()
 }
 
 // NewBerthAccountCageService creates a BerthAccountCageService backed by PostgreSQL.
@@ -832,6 +865,10 @@ func (s *BerthAccountCageService) AnchorFirstUseExit(
 		probeSource = "ipwho.is"
 	}
 
+	mu := s.cageTransitionMu(cageID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -957,18 +994,23 @@ func (s *BerthAccountCageService) VerifyExitAndCheckDrift(
 
 	drifted, reason = CheckExitDrift(anchor, observed, accountCage.DriftPolicy)
 	if drifted {
-		var newEpoch int64
-		execErr := s.db.QueryRowContext(ctx, `
-			UPDATE account_cages
-			   SET gate_state = 'quarantined',
-			       gate_epoch = gate_epoch + 1,
-			       lease_expires_at = NULL,
-			       last_error = $2
-			 WHERE id = $1 AND deleted_at IS NULL
-			 RETURNING gate_epoch
-		`, cageID, reason).Scan(&newEpoch)
-		// Always quarantine the live gate immediately even if DB write hits a transient error (fail-closed!).
-		s.LiveGate(cageID).Quarantine(reason)
+		var (
+			newEpoch int64
+			execErr  error
+		)
+		s.withCageTransitionLock(cageID, func() {
+			execErr = s.db.QueryRowContext(ctx, `
+				UPDATE account_cages
+				   SET gate_state = 'quarantined',
+				       gate_epoch = gate_epoch + 1,
+				       lease_expires_at = NULL,
+				       last_error = $2
+				 WHERE id = $1 AND deleted_at IS NULL
+				 RETURNING gate_epoch
+			`, cageID, reason).Scan(&newEpoch)
+			// Always quarantine the live gate immediately even if DB write hits a transient error (fail-closed!).
+			s.LiveGate(cageID).Quarantine(reason)
+		})
 		if execErr == nil && newEpoch > 0 {
 			_, _ = s.db.ExecContext(ctx, `
 				INSERT INTO berth_edge_cage_min_epochs (cage_id, min_epoch, updated_at)
@@ -986,18 +1028,39 @@ func (s *BerthAccountCageService) VerifyExitAndCheckDrift(
 		return true, reason, nil
 	}
 
-	leaseUntil := time.Now().UTC().Add(cage.DefaultGateLease)
-	_, err = s.db.ExecContext(ctx, `
-		UPDATE account_cages
-		   SET lease_expires_at = $2,
-		       last_verified_at = NOW(),
-		       last_error = NULL
-		 WHERE id = $1 AND deleted_at IS NULL AND gate_state = 'open'
-	`, cageID, leaseUntil)
-	if err != nil {
-		return false, "", fmt.Errorf("renew cage lease: %w", err)
+	var renewErr error
+	s.withCageTransitionLock(cageID, func() {
+		leaseUntil := time.Now().UTC().Truncate(time.Microsecond).Add(cage.DefaultGateLease)
+		res, execErr := s.db.ExecContext(ctx, `
+			UPDATE account_cages
+			   SET lease_expires_at = $2,
+			       last_verified_at = NOW(),
+			       last_error = NULL
+			 WHERE id = $1 AND deleted_at IS NULL AND gate_state = 'open'
+		`, cageID, leaseUntil)
+		if execErr != nil {
+			renewErr = execErr
+			return
+		}
+		n, rowsErr := res.RowsAffected()
+		if rowsErr != nil {
+			renewErr = fmt.Errorf("renew cage lease rows affected: %w", rowsErr)
+			return
+		}
+		if n != 1 {
+			// Durable gate is no longer open (quarantined or closed elsewhere);
+			// fail closed locally without downgrading an existing quarantine.
+			_, _ = s.LiveGate(cageID).CloseIfNotQuarantined("durable_gate_not_open")
+			renewErr = cage.ErrCageClosed
+			return
+		}
+		if gateErr := s.LiveGate(cageID).RenewLeaseUntil(leaseUntil); gateErr != nil {
+			renewErr = gateErr
+		}
+	})
+	if renewErr != nil {
+		return false, "", fmt.Errorf("renew cage lease: %w", renewErr)
 	}
-	_ = s.LiveGate(cageID).RenewLease(cage.DefaultGateLease)
 	return false, "", nil
 }
 
@@ -1181,6 +1244,10 @@ func (s *BerthAccountCageService) RebindAccountProxy(
 		}
 	}
 
+	mu := s.cageTransitionMu(existing.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1306,9 +1373,11 @@ func (s *BerthAccountCageService) RebindAccountProxy(
 	}
 
 	// Evict in-process transport pool and update Edge revocation snapshot state immediately.
-	s.LiveGate(existing.ID).Quarantine(reason)
 	if reopened {
+		s.LiveGate(existing.ID).ReanchorAndCheck(reason)
 		_, _ = s.LiveGate(existing.ID).Open(cage.DefaultGateLease)
+	} else {
+		s.LiveGate(existing.ID).Quarantine(reason)
 	}
 	if s.edgeLeaseSvc != nil && newEpoch > 0 {
 		s.edgeLeaseSvc.recordLocalCageMinEpoch(existing.ID, newEpoch)
@@ -1316,19 +1385,711 @@ func (s *BerthAccountCageService) RebindAccountProxy(
 	return nil
 }
 
-// BumpCredentialVersionForAccount increments account_cages.credential_version on
-// manual credential edits / reauthorization so OAuth Refresh WAL entries and CAS
-// checks align with the newly persisted credentials.
-func (s *BerthAccountCageService) BumpCredentialVersionForAccount(ctx context.Context, accountID int64) error {
-	if s == nil || s.db == nil || accountID <= 0 {
+var oauthReauthCredentialKeys = []string{
+	"refresh_token",
+	"grok_refresh_token",
+	"access_token",
+}
+
+// additionalAuthCredentialKeys lists non-redacted authentication keys whose
+// mutation must still bump account_cages.credential_version (e.g. AWS Bedrock).
+var additionalAuthCredentialKeys = []string{
+	"aws_access_key_id",
+}
+
+func isOAuthRefreshQuarantineError(lastError string) bool {
+	return strings.HasPrefix(lastError, oauthRefreshQuarantineErrorPrefix)
+}
+
+func credentialTrimmedString(m map[string]any, key string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func credentialValuesEqual(a, b any) bool {
+	if as, ok := a.(string); ok {
+		a = strings.TrimSpace(as)
+	}
+	if bs, ok := b.(string); ok {
+		b = strings.TrimSpace(bs)
+	}
+	if a == "" {
+		a = nil
+	}
+	if b == "" {
+		b = nil
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// explicitSensitiveCredentialKeys returns the set of SensitiveCredentialKeys
+// explicitly supplied in incoming so locked DB updates preserve omitted keys.
+func explicitSensitiveCredentialKeys(incoming map[string]any) map[string]struct{} {
+	if len(incoming) == 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE account_cages
-		   SET credential_version = credential_version + 1,
-		       updated_at = NOW()
-		 WHERE account_id = $1 AND deleted_at IS NULL`, accountID)
+	out := make(map[string]struct{})
+	for _, key := range SensitiveCredentialKeys {
+		if _, ok := incoming[key]; ok {
+			out[key] = struct{}{}
+		}
+	}
+	return out
+}
+
+func computeCredentialValueFingerprint(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
+func qualifyingOAuthCredentialFingerprint(creds map[string]any, key string) string {
+	val := credentialTrimmedString(creds, key)
+	if val == "" {
+		return ""
+	}
+	switch key {
+	case "refresh_token", "grok_refresh_token":
+		return ComputeRefreshTokenFingerprint(credentialTrimmedString(creds, "client_id"), val)
+	case "access_token":
+		return computeCredentialValueFingerprint(val)
+	default:
+		return ""
+	}
+}
+
+func qualifyingOAuthCredentialStillPresent(prev *PendingCageCredentialSync, nextCreds map[string]any) bool {
+	if prev == nil || !prev.Pending || !prev.OAuthReauth {
+		return false
+	}
+	key := strings.TrimSpace(prev.AuthCredKey)
+	fp := strings.TrimSpace(prev.AuthCredFP)
+	if key == "" || fp == "" {
+		// Fail closed: markers without exact credential key + fingerprint
+		// binding cannot prove which credential authorized OAuth recovery.
+		return false
+	}
+	return qualifyingOAuthCredentialFingerprint(nextCreds, key) == fp
+}
+
+// AccountCredentialChangeDelta describes the authentication credential delta
+// computed between two credential maps, including the exact qualifying OAuth
+// credential key and fingerprint when OAuthReauthUpdated is true.
+type AccountCredentialChangeDelta struct {
+	AuthChanged           bool
+	OAuthReauthUpdated    bool
+	ChangedRefreshTokenFP string
+	AuthCredKey           string
+	AuthCredFP            string
+}
+
+// DetectAccountCredentialChangesDelta compares previous and updated
+// credentials maps and reports:
+//   - AuthChanged: whether any authentication credential key changed
+//   - OAuthReauthUpdated: whether refresh_token, grok_refresh_token, or
+//     access_token changed to a new non-empty value
+//   - ChangedRefreshTokenFP: when refresh_token or grok_refresh_token changed
+//     to a new non-empty value, its WAL token fingerprint (empty when only
+//     access_token changed or refresh_token was cleared)
+//   - AuthCredKey / AuthCredFP: exact newly changed qualifying OAuth key and
+//     its fingerprint (never reconstructed heuristically by scanning unchanged
+//     sibling keys).
+func DetectAccountCredentialChangesDelta(prev, next map[string]any) AccountCredentialChangeDelta {
+	var delta AccountCredentialChangeDelta
+	for _, key := range oauthReauthCredentialKeys {
+		prevVal := credentialTrimmedString(prev, key)
+		nextVal := credentialTrimmedString(next, key)
+		if prevVal != nextVal {
+			delta.AuthChanged = true
+			if nextVal != "" {
+				fp := qualifyingOAuthCredentialFingerprint(next, key)
+				if !delta.OAuthReauthUpdated {
+					delta.OAuthReauthUpdated = true
+					delta.AuthCredKey = key
+					delta.AuthCredFP = fp
+				}
+				if (key == "refresh_token" || key == "grok_refresh_token") && delta.ChangedRefreshTokenFP == "" {
+					delta.ChangedRefreshTokenFP = fp
+					delta.AuthCredKey = key
+					delta.AuthCredFP = fp
+				}
+			}
+		}
+	}
+	for _, key := range SensitiveCredentialKeys {
+		if !credentialValuesEqual(prev[key], next[key]) {
+			delta.AuthChanged = true
+		}
+	}
+	for _, key := range additionalAuthCredentialKeys {
+		if !credentialValuesEqual(prev[key], next[key]) {
+			delta.AuthChanged = true
+		}
+	}
+	return delta
+}
+
+// DetectAccountCredentialChanges compares previous and updated credentials maps and
+// reports:
+//   - authChanged: whether any authentication credential key changed
+//     (used to bump account_cages.credential_version for WAL CAS safety).
+//   - oauthReauthUpdated: whether an OAuth token key (refresh_token,
+//     grok_refresh_token, or access_token) changed to a new non-empty value
+//     (eligible to reopen an oauth_refresh_% quarantined cage).
+//
+// Metadata-only edits (name, priority, model_mapping, base_url, header_overrides,
+// intercept_warmup_requests, tier_id, or unchanged sensitive keys) return
+// (false, false).
+func DetectAccountCredentialChanges(prev, next map[string]any) (authChanged bool, oauthReauthUpdated bool) {
+	delta := DetectAccountCredentialChangesDelta(prev, next)
+	return delta.AuthChanged, delta.OAuthReauthUpdated
+}
+
+// DetectBulkAccountCredentialChangesDelta evaluates credential changes for a
+// JSONB top-level patch without mutating either prev or patch.
+func DetectBulkAccountCredentialChangesDelta(prev, patch map[string]any) (AccountCredentialChangeDelta, map[string]any) {
+	if len(patch) == 0 {
+		return AccountCredentialChangeDelta{}, prev
+	}
+	merged := make(map[string]any, len(prev)+len(patch))
+	for k, v := range prev {
+		merged[k] = v
+	}
+	for k, v := range patch {
+		merged[k] = v
+	}
+	return DetectAccountCredentialChangesDelta(prev, merged), merged
+}
+
+// ParsePendingCageCredentialSync parses a JSONB payload from
+// accounts.extra->'_berth_cage_cred_sync'.
+func ParsePendingCageCredentialSync(raw []byte) *PendingCageCredentialSync {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var out PendingCageCredentialSync
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	out.RefreshTokenFP = strings.TrimSpace(out.RefreshTokenFP)
+	out.AuthCredKey = strings.TrimSpace(out.AuthCredKey)
+	out.AuthCredFP = strings.TrimSpace(out.AuthCredFP)
+	if out.Seq <= 0 {
+		return nil
+	}
+	return &out
+}
+
+func parseJSONInt64(raw any) int64 {
+	switch v := raw.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// ParsePendingCageCredentialSyncFromExtra extracts a PendingCageCredentialSync
+// from an in-memory accounts.Extra map.
+func ParsePendingCageCredentialSyncFromExtra(extra map[string]any) *PendingCageCredentialSync {
+	if len(extra) == 0 {
+		return nil
+	}
+	raw, ok := extra[BerthCageCredSyncExtraKey]
+	if !ok || raw == nil {
+		return nil
+	}
+	if existing, ok := raw.(*PendingCageCredentialSync); ok && existing != nil && existing.Seq > 0 {
+		cp := *existing
+		return &cp
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	seq := parseJSONInt64(m["seq"])
+	if seq <= 0 {
+		return nil
+	}
+	pending, _ := m["pending"].(bool)
+	oauthReauth, _ := m["oauth_reauth"].(bool)
+	oauthSeq := parseJSONInt64(m["oauth_seq"])
+	rtFP, _ := m["rt_fp"].(string)
+	authKey, _ := m["auth_key"].(string)
+	authFP, _ := m["auth_fp"].(string)
+	return &PendingCageCredentialSync{
+		Seq:            seq,
+		Pending:        pending,
+		OAuthReauth:    oauthReauth,
+		OAuthReauthSeq: oauthSeq,
+		RefreshTokenFP: strings.TrimSpace(rtFP),
+		AuthCredKey:    strings.TrimSpace(authKey),
+		AuthCredFP:     strings.TrimSpace(authFP),
+	}
+}
+
+// NextPendingCageCredentialSync computes the durable monotonic cage-sync marker
+// after evaluating a locked credential write.
+//   - If authChanged is false, any existing sync state preserves its monotonic
+//     Seq counter and Pending flag, while revoking carried pending OAuthReauth
+//     authorization if its qualifying credential is no longer present in
+//     nextCreds (for example, when client_id changes).
+//   - If authChanged is true, Seq is incremented strictly monotonically
+//     (prev.Seq + 1) with Pending=true. When oauthUpdated is true, OAuthReauth
+//     is enabled with OAuthReauthSeq = next.Seq and bound to the exact newly
+//     supplied credential key & fingerprint. When oauthUpdated is false, prior
+//     pending OAuthReauth intent is retained ONLY if the exact qualifying
+//     credential (AuthCredKey + AuthCredFP) remains present and unchanged in
+//     nextCreds, preserving its originating OAuthReauthSeq so already-applied
+//     authorizations can never be replayed after a failed marker clear.
+func NextPendingCageCredentialSync(
+	prev *PendingCageCredentialSync,
+	delta AccountCredentialChangeDelta,
+	nextCreds map[string]any,
+) *PendingCageCredentialSync {
+	if !delta.AuthChanged {
+		if prev == nil || prev.Seq <= 0 {
+			return nil
+		}
+		cp := *prev
+		if cp.Pending && cp.OAuthReauth && !qualifyingOAuthCredentialStillPresent(&cp, nextCreds) {
+			cp.OAuthReauth = false
+			cp.OAuthReauthSeq = 0
+			cp.RefreshTokenFP = ""
+			cp.AuthCredKey = ""
+			cp.AuthCredFP = ""
+		}
+		return &cp
+	}
+	prevSeq := int64(0)
+	if prev != nil && prev.Seq > 0 {
+		prevSeq = prev.Seq
+	}
+	next := &PendingCageCredentialSync{
+		Seq:     prevSeq + 1,
+		Pending: true,
+	}
+	if delta.OAuthReauthUpdated {
+		next.OAuthReauth = true
+		next.OAuthReauthSeq = next.Seq
+		next.RefreshTokenFP = strings.TrimSpace(delta.ChangedRefreshTokenFP)
+		next.AuthCredKey = strings.TrimSpace(delta.AuthCredKey)
+		next.AuthCredFP = strings.TrimSpace(delta.AuthCredFP)
+		return next
+	}
+	if qualifyingOAuthCredentialStillPresent(prev, nextCreds) {
+		originSeq := prev.OAuthReauthSeq
+		if originSeq <= 0 {
+			originSeq = prev.Seq
+		}
+		next.OAuthReauth = true
+		next.OAuthReauthSeq = originSeq
+		next.RefreshTokenFP = strings.TrimSpace(prev.RefreshTokenFP)
+		next.AuthCredKey = strings.TrimSpace(prev.AuthCredKey)
+		next.AuthCredFP = strings.TrimSpace(prev.AuthCredFP)
+	}
+	return next
+}
+
+func (s *BerthAccountCageService) reconcileObservedDurableRestriction(cageID int64, gateState, lastError string) {
+	if s == nil || cageID <= 0 {
+		return
+	}
+	switch gateState {
+	case CageGateStateQuarantined:
+		if isOAuthRefreshQuarantineError(lastError) {
+			_, _ = s.LiveGate(cageID).QuarantinePreservingStronger(oauthRefreshQuarantineErrorPrefix, lastError)
+		} else {
+			// Durable security/manual quarantine supersedes any local state.
+			s.LiveGate(cageID).Quarantine(lastError)
+		}
+	case CageGateStateClosed:
+		reason := strings.TrimSpace(lastError)
+		if reason == "" {
+			reason = "durable_gate_closed"
+		}
+		_, _ = s.LiveGate(cageID).CloseIfNotQuarantined(reason)
+	}
+}
+
+func (s *BerthAccountCageService) liveGateAllowsOAuthReopen(cageID int64) bool {
+	snap := s.LiveGate(cageID).Snapshot()
+	switch snap.State {
+	case cage.GateQuarantined:
+		return isOAuthRefreshQuarantineError(snap.LastReason)
+	case cage.GateClosed:
+		// Only a fresh post-restart gate (empty reason) or automatic lease
+		// expiry is eligible for OAuth recovery; explicit closures (e.g.
+		// "admin_proxy_rebind", "durable_gate_not_open") MUST be preserved.
+		return snap.LastReason == "" || snap.LastReason == "lease_expired"
+	default:
+		return true
+	}
+}
+
+// BumpCredentialVersionForAccount increments account_cages.credential_version on
+// legacy unsequenced callers so WAL CAS checks observe the version change.
+//
+// Strict fail-closed invariant: this unsequenced API is increment-only — it
+// NEVER reopens any quarantined/closed cage and NEVER marks an OAuth
+// reauthorization watermark. Automatic reopening of `oauth_refresh_%`
+// quarantines requires verified sequenced OAuth authorization evidence via
+// SyncCredentialVersionForAccount.
+func (s *BerthAccountCageService) BumpCredentialVersionForAccount(ctx context.Context, accountID int64) error {
+	_, _, err := s.syncCredentialVersionForAccount(ctx, accountID, "", nil, false)
 	return err
+}
+
+// SyncCredentialVersionForAccount durably and idempotently applies a pending
+// monotonic credential synchronization sequence to account_cages and LiveGate.
+//
+// Arrival-order independence (BOTH version AND gate state):
+//   - Inside the DB transaction (before locking account_cages, preserving the
+//     global `cageTransitionMu -> accounts -> account_cages` lock order),
+//     re-reads authoritative `accounts.extra->'_berth_cage_cred_sync'` FOR SHARE.
+//     If a newer committed account write superseded `pending.Seq` (e.g. seq=2
+//     cleared OAuth tokens after seq=1 committed), the authoritative state
+//     governs both sequence target and reopen eligibility so `(1->2)` and
+//     `(2->1)` converge to identical `credential_version`, `last_cred_sync_seq`,
+//     DB `gate_state`, and `LiveGate` state.
+//   - `account_cages.extra_identity->>'last_cred_sync_seq'` records the highest
+//     applied sequence; any call with `effectiveSeq <= lastSyncSeq` is a strict
+//     no-op, and inherited OAuth reopen intent is permitted ONLY when its
+//     originating `OAuthReauthSeq > lastSyncSeq`.
+func (s *BerthAccountCageService) SyncCredentialVersionForAccount(
+	ctx context.Context,
+	accountID int64,
+	platform string,
+	pending *PendingCageCredentialSync,
+) error {
+	_, _, err := s.syncCredentialVersionForAccountWithResult(ctx, accountID, platform, pending)
+	return err
+}
+
+func (s *BerthAccountCageService) syncCredentialVersionForAccountWithResult(
+	ctx context.Context,
+	accountID int64,
+	platform string,
+	pending *PendingCageCredentialSync,
+) (appliedSeq int64, acknowledged bool, err error) {
+	if !pending.IsPending() {
+		return 0, false, nil
+	}
+	return s.syncCredentialVersionForAccount(ctx, accountID, platform, pending, pending.OAuthReauth)
+}
+
+func (s *BerthAccountCageService) syncCredentialVersionForAccount(
+	ctx context.Context,
+	accountID int64,
+	platform string,
+	pending *PendingCageCredentialSync,
+	allowOAuthQuarantineReopen bool,
+) (appliedSeq int64, acknowledged bool, err error) {
+	if s == nil || s.db == nil || accountID <= 0 {
+		return 0, false, nil
+	}
+	var cageID int64
+	err = s.db.QueryRowContext(ctx, `
+		SELECT id
+		  FROM account_cages
+		 WHERE account_id = $1 AND deleted_at IS NULL`, accountID).Scan(&cageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No active cage exists for this account; do NOT acknowledge the pending
+		// marker as applied.
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+
+	var (
+		syncSeq        int64
+		oauthReauthSeq int64
+		refreshTokenFP string
+	)
+	if pending != nil {
+		syncSeq = pending.Seq
+		oauthReauthSeq = pending.OAuthReauthSeq
+		if oauthReauthSeq <= 0 && pending.OAuthReauth {
+			oauthReauthSeq = pending.Seq
+		}
+		refreshTokenFP = strings.TrimSpace(pending.RefreshTokenFP)
+	}
+
+	// Acquire per-cage transition mutex BEFORE opening the DB transaction so
+	// every DB+LiveGate transition (WAL quarantine, drift, rebind, re-auth)
+	// follows the single linearizable lock order:
+	// cageTransitionMu -> accounts -> account_cages -> LiveGate.
+	if s.onBeforeCageLockWait != nil {
+		s.onBeforeCageLockWait(cageID)
+	}
+	mu := s.cageTransitionMu(cageID)
+	mu.Lock()
+	defer mu.Unlock()
+	if s.onAfterCageLockAcquired != nil {
+		s.onAfterCageLockAcquired(cageID)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		authoritativeSync  *PendingCageCredentialSync
+		authoritativeCreds map[string]any
+	)
+	if syncSeq > 0 {
+		var (
+			rawCreds         []byte
+			rawAuthoritative []byte
+		)
+		authErr := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(credentials, '{}'::jsonb),
+			       COALESCE(extra -> '_berth_cage_cred_sync', 'null'::jsonb)
+			  FROM accounts
+			 WHERE id = $1 AND deleted_at IS NULL
+			 FOR SHARE`, accountID).Scan(&rawCreds, &rawAuthoritative)
+		if errors.Is(authErr, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		if authErr != nil {
+			return 0, false, fmt.Errorf("load authoritative account credential sync state: %w", authErr)
+		}
+		authoritativeCreds = make(map[string]any)
+		if len(rawCreds) > 0 {
+			if uErr := json.Unmarshal(rawCreds, &authoritativeCreds); uErr != nil {
+				return 0, false, fmt.Errorf("unmarshal authoritative account credentials: %w", uErr)
+			}
+		}
+		authSync := ParsePendingCageCredentialSync(rawAuthoritative)
+		switch {
+		case authSync == nil:
+			// No authoritative sync marker on accounts: refuse to advance durable
+			// last_cred_sync_seq from unsupported caller state; leave unacknowledged.
+			return 0, false, nil
+		case authSync.Seq > syncSeq:
+			// A newer committed write superseded this pending sync: adopt the
+			// authoritative sequence and reopen intent so gate state is
+			// strictly arrival-order independent.
+			syncSeq = authSync.Seq
+			authoritativeSync = authSync
+			if authSync.Pending {
+				allowOAuthQuarantineReopen = authSync.OAuthReauth
+				oauthReauthSeq = authSync.OAuthReauthSeq
+				if oauthReauthSeq <= 0 && authSync.OAuthReauth {
+					oauthReauthSeq = authSync.Seq
+				}
+				refreshTokenFP = strings.TrimSpace(authSync.RefreshTokenFP)
+			} else {
+				allowOAuthQuarantineReopen = false
+				oauthReauthSeq = 0
+				refreshTokenFP = ""
+			}
+		case authSync.Seq == syncSeq:
+			authoritativeSync = authSync
+			if authSync.Pending {
+				allowOAuthQuarantineReopen = authSync.OAuthReauth
+				oauthReauthSeq = authSync.OAuthReauthSeq
+				if oauthReauthSeq <= 0 && authSync.OAuthReauth {
+					oauthReauthSeq = authSync.Seq
+				}
+				refreshTokenFP = strings.TrimSpace(authSync.RefreshTokenFP)
+			} else {
+				allowOAuthQuarantineReopen = false
+				oauthReauthSeq = 0
+				refreshTokenFP = ""
+			}
+		default:
+			// Supplied sequence is ahead of authoritative accounts state; never
+			// advance durable watermark from unsupported caller state.
+			return 0, false, nil
+		}
+	}
+
+	var (
+		lockedCageID int64
+		gateState    string
+		lastError    string
+		lastSyncSeq  int64
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT id,
+		       COALESCE(gate_state, ''),
+		       COALESCE(last_error, ''),
+		       COALESCE(NULLIF(extra_identity ->> 'last_cred_sync_seq', '')::bigint, 0)
+		  FROM account_cages
+		 WHERE id = $1 AND deleted_at IS NULL
+		 FOR UPDATE`, cageID).Scan(&lockedCageID, &gateState, &lastError, &lastSyncSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+
+	// Guarantee that any observed durable restriction (quarantine or closure) is
+	// immediately enforced into LiveGate under cageTransitionMu on EVERY exit
+	// path — including already-applied returns, journal check failures, UPDATE
+	// errors, RowsAffected mismatches, tx.Commit failures, and non-reopening
+	// commits — unless a committed authorized reopen supersedes it below.
+	reconcileBeforeReturn := true
+	defer func() {
+		if reconcileBeforeReturn {
+			s.reconcileObservedDurableRestriction(lockedCageID, gateState, lastError)
+		}
+	}()
+
+	if syncSeq > 0 && syncSeq <= lastSyncSeq {
+		// Already applied OR superseded by a newer committed credential sync.
+		return syncSeq, true, nil
+	}
+
+	// Only sequenced, unconsumed OAuth authorizations whose qualifying
+	// credential fingerprint STILL matches the FOR SHARE locked accounts
+	// credentials (including client_id) qualify as a verified OAuth
+	// reauthorization capable of reopening an oauth_refresh_% quarantine or
+	// superseding an in-flight WAL refresh (via last_oauth_reauth_cred_ver).
+	oauthAuthorizationEligible := syncSeq > 0 &&
+		allowOAuthQuarantineReopen &&
+		oauthReauthSeq > lastSyncSeq &&
+		qualifyingOAuthCredentialStillPresent(authoritativeSync, authoritativeCreds)
+	if oauthAuthorizationEligible && platform != "" && refreshTokenFP != "" {
+		var tokenBlocked bool
+		checkErr := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				  FROM oauth_refresh_journal
+				 WHERE platform = $1
+				   AND token_fingerprint = $2
+				   AND stage IN ('pending', 'unknown_quarantined')
+			)`, platform, refreshTokenFP).Scan(&tokenBlocked)
+		if checkErr != nil {
+			return 0, false, fmt.Errorf("check oauth_refresh_journal for credential sync: %w", checkErr)
+		}
+		if tokenBlocked {
+			// Refuse to treat a quarantined refresh_token as a valid OAuth
+			// reauthorization (neither reopen nor supersede WAL quarantine),
+			// while still bumping credential_version and recording syncSeq.
+			oauthAuthorizationEligible = false
+		}
+	}
+
+	shouldReopen := oauthAuthorizationEligible &&
+		gateState == CageGateStateQuarantined &&
+		isOAuthRefreshQuarantineError(lastError) &&
+		s.liveGateAllowsOAuthReopen(lockedCageID)
+
+	var leaseUntil time.Time
+	credDelta := int64(1)
+	if syncSeq > 0 {
+		credDelta = syncSeq - lastSyncSeq
+	}
+	if shouldReopen {
+		leaseUntil = time.Now().UTC().Truncate(time.Microsecond).Add(cage.DefaultGateLease)
+		res, execErr := tx.ExecContext(ctx, `
+			UPDATE account_cages
+			   SET credential_version = credential_version + $4,
+			       gate_state = 'open',
+			       gate_epoch = gate_epoch + 1,
+			       lease_expires_at = $2,
+			       last_error = NULL,
+			       extra_identity = COALESCE(extra_identity, '{}'::jsonb) || jsonb_build_object(
+			           'last_cred_sync_seq', $3::bigint,
+			           'last_oauth_reauth_cred_ver', (credential_version + $4)::bigint
+			       ),
+			       updated_at = NOW()
+			 WHERE id = $1
+			   AND deleted_at IS NULL
+			   AND gate_state = 'quarantined'
+			   AND LEFT(COALESCE(last_error, ''), 14) = 'oauth_refresh_'`,
+			lockedCageID, leaseUntil, syncSeq, credDelta)
+		if execErr != nil {
+			return 0, false, execErr
+		}
+		n, rowsErr := res.RowsAffected()
+		if rowsErr != nil {
+			return 0, false, fmt.Errorf("reopen oauth quarantined cage rows affected: %w", rowsErr)
+		}
+		if n != 1 {
+			return 0, false, fmt.Errorf("account_cage %d oauth quarantine reopen expected 1 row, got %d", lockedCageID, n)
+		}
+	} else {
+		var (
+			res     sql.Result
+			execErr error
+		)
+		if syncSeq > 0 {
+			if oauthAuthorizationEligible {
+				res, execErr = tx.ExecContext(ctx, `
+					UPDATE account_cages
+					   SET credential_version = credential_version + $3,
+					       extra_identity = COALESCE(extra_identity, '{}'::jsonb) || jsonb_build_object(
+					           'last_cred_sync_seq', $2::bigint,
+					           'last_oauth_reauth_cred_ver', (credential_version + $3)::bigint
+					       ),
+					       updated_at = NOW()
+					 WHERE id = $1 AND deleted_at IS NULL`, lockedCageID, syncSeq, credDelta)
+			} else {
+				res, execErr = tx.ExecContext(ctx, `
+					UPDATE account_cages
+					   SET credential_version = credential_version + $3,
+					       extra_identity = COALESCE(extra_identity, '{}'::jsonb) || jsonb_build_object('last_cred_sync_seq', $2::bigint),
+					       updated_at = NOW()
+					 WHERE id = $1 AND deleted_at IS NULL`, lockedCageID, syncSeq, credDelta)
+			}
+		} else {
+			res, execErr = tx.ExecContext(ctx, `
+				UPDATE account_cages
+				   SET credential_version = credential_version + 1,
+				       updated_at = NOW()
+				 WHERE id = $1 AND deleted_at IS NULL`, lockedCageID)
+		}
+		if execErr != nil {
+			return 0, false, execErr
+		}
+		n, rowsErr := res.RowsAffected()
+		if rowsErr != nil {
+			return 0, false, fmt.Errorf("update account_cage credential version rows affected: %w", rowsErr)
+		}
+		if n != 1 {
+			return 0, false, fmt.Errorf("account_cage %d credential version update expected 1 row, got %d", lockedCageID, n)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+
+	if shouldReopen {
+		reconcileBeforeReturn = false
+		if _, gateErr := s.LiveGate(lockedCageID).ReopenQuarantinedWithReasonPrefixUntil(oauthRefreshQuarantineErrorPrefix, leaseUntil); gateErr != nil {
+			log.Printf("Warning: berth-v2 live gate reopen skipped for cage=%d account=%d: %v", lockedCageID, accountID, gateErr)
+		}
+	}
+	return syncSeq, true, nil
 }
 
 // BackfillMissingCages idempotently provisions AccountCages for active accounts
@@ -1607,11 +2368,34 @@ func (s *adminServiceImpl) rebindAccountCage(ctx context.Context, accountID int6
 	return s.accountCage.RebindAccountProxy(ctx, accountID, platform, newProxyID, reason)
 }
 
-func (s *adminServiceImpl) bumpAccountCageCredentialVersion(ctx context.Context, accountID int64) {
-	if s == nil || s.accountCage == nil || accountID <= 0 {
-		return
+func (s *adminServiceImpl) syncAccountCageCredentialVersion(
+	ctx context.Context,
+	accountID int64,
+	platform string,
+	pending *PendingCageCredentialSync,
+) error {
+	if s == nil || s.accountCage == nil || accountID <= 0 || !pending.IsPending() {
+		return nil
 	}
-	_ = s.accountCage.BumpCredentialVersionForAccount(ctx, accountID)
+	appliedSeq, acknowledged, err := s.accountCage.syncCredentialVersionForAccountWithResult(ctx, accountID, platform, pending)
+	if err != nil {
+		return err
+	}
+	if !acknowledged || appliedSeq <= 0 {
+		// Cage was absent (not yet provisioned or disappeared before locked
+		// lookup); retain the durable pending marker rather than falsely
+		// acknowledging an unapplied sequence.
+		return nil
+	}
+	if clearer, ok := s.accountRepo.(AccountCageCredSyncRepository); ok {
+		if clearErr := clearer.ClearPendingCageCredentialSync(ctx, accountID, appliedSeq); clearErr != nil {
+			// Safe to ignore: monotonic last_cred_sync_seq prevents double
+			// increments on retry, and OAuthReauthSeq <= lastSyncSeq ensures
+			// consumed OAuth reopen intent cannot be replayed by later edits.
+			log.Printf("Warning: berth-v2 clear pending cage cred sync failed for account=%d seq=%d: %v", accountID, appliedSeq, clearErr)
+		}
+	}
+	return nil
 }
 
 // waitForRefreshedTokenWithJitter polls tokenCache with exponential jitter

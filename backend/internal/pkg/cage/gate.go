@@ -281,21 +281,171 @@ func (g *CageGate) Open(lease time.Duration) (int64, error) {
 	return g.epoch, nil
 }
 
+// ReopenQuarantinedWithReasonPrefix atomically transitions the gate to GateOpen
+// with lease when the gate is non-quarantined OR quarantined with a lastReason
+// starting with exact reasonPrefix (e.g. "oauth_refresh_").
+//
+// Strict fail-closed invariant: if the gate is GateQuarantined with a non-matching
+// or empty lastReason (such as IP drift or an explicit security/admin lock), this
+// method refuses to reopen and returns ErrCageQuarantined without altering state.
+func (g *CageGate) ReopenQuarantinedWithReasonPrefix(reasonPrefix string, lease time.Duration) (int64, error) {
+	if lease <= 0 {
+		lease = DefaultGateLease
+	}
+	return g.ReopenQuarantinedWithReasonPrefixUntil(reasonPrefix, g.now().Add(lease))
+}
+
+// ReopenQuarantinedWithReasonPrefixUntil behaves like ReopenQuarantinedWithReasonPrefix
+// while aligning the gate's lease deadline to the exact caller-supplied timestamp (for
+// example, matching the database lease_expires_at value committed in the same operation).
+//
+// Fail-closed deadline contract:
+//   - A GateQuarantined gate whose lastReason does not start with reasonPrefix
+//     ALWAYS remains GateQuarantined and returns ErrCageQuarantined (even if
+//     leaseUntil has elapsed).
+//   - If leaseUntil is zero or not strictly after now, no new lease is fabricated:
+//     matching quarantine or open/checking states transition to GateClosed (bumping
+//     epoch and evicting active connections) and return ErrCageClosed.
+//   - Because this method represents a committed durable quarantine-to-open
+//     transition (ordinary lease renewals use RenewLeaseUntil), even an already
+//     GateOpen local gate with an unexpired lease advances its epoch and revokes
+//     pre-existing connections before adopting leaseUntil so pre-quarantine
+//     connections on a worker that never observed the quarantine cannot survive.
+func (g *CageGate) ReopenQuarantinedWithReasonPrefixUntil(reasonPrefix string, leaseUntil time.Time) (int64, error) {
+	g.mu.Lock()
+	now := g.now()
+	expired := leaseUntil.IsZero() || !leaseUntil.After(now)
+
+	switch g.state {
+	case GateQuarantined:
+		if reasonPrefix == "" || !strings.HasPrefix(g.lastReason, reasonPrefix) {
+			ep := g.epoch
+			g.mu.Unlock()
+			return ep, ErrCageQuarantined
+		}
+		g.stopLeaseTimerLocked()
+		if expired {
+			g.state = GateClosed
+			g.leaseExpiresAt = time.Time{}
+			conns, newEpoch, evict := g.bumpEpochLocked("lease_expired")
+			g.mu.Unlock()
+			g.revokeDetached(conns, newEpoch, "lease_expired", evict)
+			return newEpoch, ErrCageClosed
+		}
+		lease := leaseUntil.Sub(now)
+		g.state = GateOpen
+		g.leaseExpiresAt = leaseUntil
+		conns, newEpoch, evict := g.bumpEpochLocked("")
+		g.armLeaseTimerLocked(lease)
+		g.mu.Unlock()
+		g.revokeDetached(conns, newEpoch, reasonPrefix+"quarantine_reopened", evict)
+		return newEpoch, nil
+
+	case GateClosed:
+		if g.lastReason != "" && g.lastReason != "lease_expired" {
+			ep := g.epoch
+			g.mu.Unlock()
+			return ep, ErrCageClosed
+		}
+		g.stopLeaseTimerLocked()
+		if expired {
+			ep := g.epoch
+			g.mu.Unlock()
+			return ep, ErrCageClosed
+		}
+		lease := leaseUntil.Sub(now)
+		g.state = GateOpen
+		g.leaseExpiresAt = leaseUntil
+		conns, newEpoch, evict := g.bumpEpochLocked("")
+		g.armLeaseTimerLocked(lease)
+		g.mu.Unlock()
+		g.revokeDetached(conns, newEpoch, reasonPrefix+"gate_reopened", evict)
+		return newEpoch, nil
+
+	case GateChecking:
+		g.stopLeaseTimerLocked()
+		if expired {
+			g.state = GateClosed
+			g.leaseExpiresAt = time.Time{}
+			conns, newEpoch, evict := g.bumpEpochLocked("lease_expired")
+			g.mu.Unlock()
+			g.revokeDetached(conns, newEpoch, "lease_expired", evict)
+			return newEpoch, ErrCageClosed
+		}
+		lease := leaseUntil.Sub(now)
+		g.state = GateOpen
+		g.leaseExpiresAt = leaseUntil
+		conns, newEpoch, evict := g.bumpEpochLocked("")
+		g.armLeaseTimerLocked(lease)
+		g.mu.Unlock()
+		g.revokeDetached(conns, newEpoch, reasonPrefix+"gate_reopened", evict)
+		return newEpoch, nil
+
+	case GateOpen:
+		g.stopLeaseTimerLocked()
+		if expired {
+			g.state = GateClosed
+			g.leaseExpiresAt = time.Time{}
+			conns, newEpoch, evict := g.bumpEpochLocked("lease_expired")
+			g.mu.Unlock()
+			g.revokeDetached(conns, newEpoch, "lease_expired", evict)
+			return newEpoch, ErrCageClosed
+		}
+		evictReason := reasonPrefix + "quarantine_reopened"
+		if !g.leaseExpiresAt.After(now) {
+			evictReason = reasonPrefix + "expired_lease_reopened"
+		}
+		lease := leaseUntil.Sub(now)
+		g.leaseExpiresAt = leaseUntil
+		conns, newEpoch, evict := g.bumpEpochLocked("")
+		g.armLeaseTimerLocked(lease)
+		g.mu.Unlock()
+		g.revokeDetached(conns, newEpoch, evictReason, evict)
+		return newEpoch, nil
+
+	default:
+		ep := g.epoch
+		g.mu.Unlock()
+		return ep, ErrCageClosed
+	}
+}
+
 // RenewLease extends the active lease when the gate is currently open and unexpired.
 func (g *CageGate) RenewLease(lease time.Duration) error {
 	if lease <= 0 {
 		lease = DefaultGateLease
 	}
+	return g.RenewLeaseUntil(g.now().Add(lease))
+}
+
+// RenewLeaseUntil aligns an open, unexpired gate's lease deadline to the exact
+// caller-supplied timestamp (e.g. matching the committed DB lease_expires_at).
+// If the existing open lease has reached or passed its deadline, OR leaseUntil
+// is zero or not strictly after now, the gate synchronously transitions to
+// GateClosed (bumping epoch and revoking active connections) and returns ErrCageClosed.
+func (g *CageGate) RenewLeaseUntil(leaseUntil time.Time) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	now := g.now()
 	if g.state == GateQuarantined {
+		g.mu.Unlock()
 		return ErrCageQuarantined
 	}
-	if g.state != GateOpen || g.now().After(g.leaseExpiresAt) {
+	if g.state != GateOpen {
+		g.mu.Unlock()
 		return ErrCageClosed
 	}
-	g.leaseExpiresAt = g.now().Add(lease)
-	g.armLeaseTimerLocked(lease)
+	if !g.leaseExpiresAt.After(now) || leaseUntil.IsZero() || !leaseUntil.After(now) {
+		g.stopLeaseTimerLocked()
+		g.state = GateClosed
+		g.leaseExpiresAt = time.Time{}
+		conns, newEpoch, evict := g.bumpEpochLocked("lease_expired")
+		g.mu.Unlock()
+		g.revokeDetached(conns, newEpoch, "lease_expired", evict)
+		return ErrCageClosed
+	}
+	g.leaseExpiresAt = leaseUntil
+	g.armLeaseTimerLocked(leaseUntil.Sub(now))
+	g.mu.Unlock()
 	return nil
 }
 
@@ -313,6 +463,25 @@ func (g *CageGate) CloseGate(reason string) int64 {
 	return newEpoch
 }
 
+// CloseIfNotQuarantined fails closed into GateClosed without downgrading an
+// existing GateQuarantined state.
+func (g *CageGate) CloseIfNotQuarantined(reason string) (int64, bool) {
+	g.mu.Lock()
+	if g.state == GateQuarantined {
+		ep := g.epoch
+		g.mu.Unlock()
+		return ep, false
+	}
+	g.stopLeaseTimerLocked()
+	g.state = GateClosed
+	g.leaseExpiresAt = time.Time{}
+	conns, newEpoch, evict := g.bumpEpochLocked(reason)
+	g.mu.Unlock()
+
+	g.revokeDetached(conns, newEpoch, reason, evict)
+	return newEpoch, true
+}
+
 // Quarantine transitions the gate to GateQuarantined, bumps epoch, kills all live
 // sockets, and invokes the eviction callback.
 func (g *CageGate) Quarantine(reason string) int64 {
@@ -325,6 +494,42 @@ func (g *CageGate) Quarantine(reason string) int64 {
 
 	g.revokeDetached(conns, newEpoch, reason, evict)
 	return newEpoch
+}
+
+// QuarantinePreservingStronger transitions the gate to GateQuarantined with
+// reason ONLY when the gate does not already hold a stronger restriction:
+//   - NEVER overwrites a stronger security/manual quarantine (GateQuarantined
+//     whose lastReason does not start with reasonPrefix, e.g. exit_ip_drifted
+//     or manual_admin_lock).
+//   - NEVER converts an explicitly closed gate (GateClosed with non-empty
+//     lastReason) into an OAuth-reopenable quarantine.
+//
+// Fresh post-restart gates (GateClosed with empty lastReason), GateOpen,
+// GateChecking, and existing matching-prefix quarantines transition normally.
+func (g *CageGate) QuarantinePreservingStronger(reasonPrefix, reason string) (int64, bool) {
+	g.mu.Lock()
+	switch g.state {
+	case GateQuarantined:
+		if reasonPrefix == "" || !strings.HasPrefix(g.lastReason, reasonPrefix) {
+			ep := g.epoch
+			g.mu.Unlock()
+			return ep, false
+		}
+	case GateClosed:
+		if g.lastReason != "" {
+			ep := g.epoch
+			g.mu.Unlock()
+			return ep, false
+		}
+	}
+	g.stopLeaseTimerLocked()
+	g.state = GateQuarantined
+	g.leaseExpiresAt = time.Time{}
+	conns, newEpoch, evict := g.bumpEpochLocked(reason)
+	g.mu.Unlock()
+
+	g.revokeDetached(conns, newEpoch, reason, evict)
+	return newEpoch, true
 }
 
 // BumpEpoch atomically increments gate_epoch, revokes and closes all active

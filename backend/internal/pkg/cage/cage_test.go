@@ -581,3 +581,282 @@ func TestDoHResolver_IPv4OnlyRejectsLocalAndRedirects(t *testing.T) {
 	_, err = redirResolver.LookupIPv4(ctx, "example.com")
 	require.True(t, errors.Is(err, ErrDoHRedirectBlocked))
 }
+
+func TestCageGate_ReopenQuarantinedWithReasonPrefix(t *testing.T) {
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	var evicted []string
+	gate := NewCageGate(55,
+		WithClock(func() time.Time { return now }),
+		WithEvictionCallback(func(_ int64, _ int64, reason string) {
+			evicted = append(evicted, reason)
+		}),
+	)
+
+	// 1. OAuth refresh quarantine can be reopened only with exact matching prefix; Open() still fails closed.
+	gate.Quarantine("oauth_refresh_unknown_quarantined")
+	require.Equal(t, GateQuarantined, gate.Snapshot().State)
+	_, err := gate.Open(DefaultGateLease)
+	require.ErrorIs(t, err, ErrCageQuarantined)
+
+	prevEpoch := gate.Snapshot().Epoch
+	exactDeadline := now.Add(DefaultGateLease)
+	newEpoch, err := gate.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", exactDeadline)
+	require.NoError(t, err)
+	require.Equal(t, prevEpoch+1, newEpoch)
+	snap := gate.Snapshot()
+	require.Equal(t, GateOpen, snap.State)
+	require.Empty(t, snap.LastReason)
+	require.Equal(t, exactDeadline, snap.LeaseExpiresAt)
+	require.Contains(t, evicted, "oauth_refresh_quarantine_reopened")
+
+	// 2. Lease expiry after exact deadline transitions gate back to GateClosed and evicts active connections.
+	ep, isProbe, err := gate.CheckDialAllowed("api.anthropic.com:443")
+	require.NoError(t, err)
+	require.False(t, isProbe)
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	fenced, err := gate.RegisterConn(ep, c1, false)
+	require.NoError(t, err)
+	now = exactDeadline.Add(time.Second)
+	_, _, err = gate.CheckDialAllowed("api.anthropic.com:443")
+	require.ErrorIs(t, err, ErrCageClosed)
+	require.Equal(t, GateClosed, gate.Snapshot().State)
+	_, wErr := fenced.Write([]byte("after-expiry"))
+	require.Error(t, wErr, "active connection must be revoked when reopened lease expires")
+
+	// 3. Stale-pending OAuth refresh quarantine also reopens cleanly.
+	gate.Quarantine("oauth_refresh_stale_pending")
+	_, err = gate.ReopenQuarantinedWithReasonPrefix("oauth_refresh_", DefaultGateLease)
+	require.NoError(t, err)
+	require.Equal(t, GateOpen, gate.Snapshot().State)
+
+	// 4. IP drift, manual lock, leading whitespace, or empty quarantine reason MUST stay fail-closed.
+	for _, nonOAuthReason := range []string{
+		"exit_ip_drifted:198.51.100.1->203.0.113.9",
+		"manual_admin_lock",
+		" oauth_refresh_unknown_quarantined",
+		"",
+	} {
+		gate.Quarantine(nonOAuthReason)
+		_, err = gate.ReopenQuarantinedWithReasonPrefix("oauth_refresh_", DefaultGateLease)
+		require.ErrorIs(t, err, ErrCageQuarantined, "reason=%q must stay quarantined", nonOAuthReason)
+		require.Equal(t, GateQuarantined, gate.Snapshot().State)
+	}
+
+	// 5. Empty prefix always refuses quarantine reopen.
+	gate.Quarantine("oauth_refresh_unknown_quarantined")
+	_, err = gate.ReopenQuarantinedWithReasonPrefix("", DefaultGateLease)
+	require.ErrorIs(t, err, ErrCageQuarantined)
+	require.Equal(t, GateQuarantined, gate.Snapshot().State)
+
+	// 6. Fresh closed gate (e.g. post-restart) transitions cleanly to GateOpen and bumps epoch/evicts stale state.
+	var freshEvicted []string
+	fresh := NewCageGate(56,
+		WithClock(func() time.Time { return now }),
+		WithEvictionCallback(func(_ int64, _ int64, reason string) {
+			freshEvicted = append(freshEvicted, reason)
+		}),
+	)
+	require.Equal(t, GateClosed, fresh.Snapshot().State)
+	freshPrevEpoch := fresh.Snapshot().Epoch
+	freshNewEpoch, err := fresh.ReopenQuarantinedWithReasonPrefix("oauth_refresh_", DefaultGateLease)
+	require.NoError(t, err)
+	require.Equal(t, freshPrevEpoch+1, freshNewEpoch)
+	require.Equal(t, GateOpen, fresh.Snapshot().State)
+	require.Contains(t, freshEvicted, "oauth_refresh_gate_reopened")
+
+	// 7. Already-open gate with a later lease deadline MUST shorten to the exact supplied deadline.
+	laterGate := NewCageGate(57, WithClock(func() time.Time { return now }))
+	_, err = laterGate.Open(5 * time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(5*time.Minute), laterGate.Snapshot().LeaseExpiresAt)
+	shorterDeadline := now.Add(30 * time.Second)
+	_, err = laterGate.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", shorterDeadline)
+	require.NoError(t, err)
+	require.Equal(t, GateOpen, laterGate.Snapshot().State)
+	require.Equal(t, shorterDeadline, laterGate.Snapshot().LeaseExpiresAt,
+		"already-open gate must adopt the exact supplied deadline even when earlier than existing lease")
+
+	// 8. Already-elapsed or zero supplied deadline MUST fail closed without fabricating a new lease.
+	for _, elapsed := range []time.Time{time.Time{}, now, now.Add(-time.Second)} {
+		// 8a. Matching OAuth quarantine clears quarantine into GateClosed (never GateOpen).
+		oauthQ := NewCageGate(58, WithClock(func() time.Time { return now }))
+		oauthQ.Quarantine("oauth_refresh_unknown_quarantined")
+		prevEp := oauthQ.Snapshot().Epoch
+		newEp, err := oauthQ.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", elapsed)
+		require.ErrorIs(t, err, ErrCageClosed)
+		require.Equal(t, prevEp+1, newEp)
+		require.Equal(t, GateClosed, oauthQ.Snapshot().State)
+		require.True(t, oauthQ.Snapshot().LeaseExpiresAt.IsZero())
+
+		// 8b. Non-OAuth (IP-drift) quarantine stays strictly GateQuarantined even with elapsed deadline.
+		driftQ := NewCageGate(59, WithClock(func() time.Time { return now }))
+		driftQ.Quarantine("exit_ip_drifted:1.1.1.1->2.2.2.2")
+		_, err = driftQ.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", elapsed)
+		require.ErrorIs(t, err, ErrCageQuarantined)
+		require.Equal(t, GateQuarantined, driftQ.Snapshot().State)
+
+		// 8c. Already-open gate with active connection closes and revokes the connection.
+		openG := NewCageGate(60, WithClock(func() time.Time { return now }))
+		_, err = openG.Open(DefaultGateLease)
+		require.NoError(t, err)
+		ep2, _, err := openG.CheckDialAllowed("api.openai.com:443")
+		require.NoError(t, err)
+		p1, p2 := net.Pipe()
+		fenced2, err := openG.RegisterConn(ep2, p1, false)
+		require.NoError(t, err)
+		_, err = openG.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", elapsed)
+		require.ErrorIs(t, err, ErrCageClosed)
+		require.Equal(t, GateClosed, openG.Snapshot().State)
+		_, writeErr := fenced2.Write([]byte("after-elapsed-deadline"))
+		require.Error(t, writeErr)
+		_ = p2.Close()
+	}
+
+	// 9. QuarantinePreservingStronger protects stronger security quarantines and explicitly closed gates.
+	driftGate := NewCageGate(61, WithClock(func() time.Time { return now }))
+	driftGate.Quarantine("exit_ip_drifted:1.1.1.1->2.2.2.2")
+	_, applied := driftGate.QuarantinePreservingStronger("oauth_refresh_", "oauth_refresh_unknown_quarantined")
+	require.False(t, applied)
+	require.Equal(t, GateQuarantined, driftGate.Snapshot().State)
+	require.Equal(t, "exit_ip_drifted:1.1.1.1->2.2.2.2", driftGate.Snapshot().LastReason)
+
+	closedExplicit := NewCageGate(62, WithClock(func() time.Time { return now }))
+	closedExplicit.CloseGate("admin_proxy_rebind")
+	_, applied = closedExplicit.QuarantinePreservingStronger("oauth_refresh_", "oauth_refresh_unknown_quarantined")
+	require.False(t, applied)
+	require.Equal(t, GateClosed, closedExplicit.Snapshot().State)
+	require.Equal(t, "admin_proxy_rebind", closedExplicit.Snapshot().LastReason)
+
+	// Fresh post-restart closed gate (empty LastReason) and open gate CAN enter OAuth quarantine.
+	freshRestart := NewCageGate(63, WithClock(func() time.Time { return now }))
+	_, applied = freshRestart.QuarantinePreservingStronger("oauth_refresh_", "oauth_refresh_unknown_quarantined")
+	require.True(t, applied)
+	require.Equal(t, GateQuarantined, freshRestart.Snapshot().State)
+	require.Equal(t, "oauth_refresh_unknown_quarantined", freshRestart.Snapshot().LastReason)
+
+	// 10. CloseIfNotQuarantined closes open gate without downgrading an existing quarantine.
+	qKeep := NewCageGate(64, WithClock(func() time.Time { return now }))
+	qKeep.Quarantine("manual_admin_lock")
+	_, closed := qKeep.CloseIfNotQuarantined("durable_gate_not_open")
+	require.False(t, closed)
+	require.Equal(t, GateQuarantined, qKeep.Snapshot().State)
+
+	openClose := NewCageGate(65, WithClock(func() time.Time { return now }))
+	_, err = openClose.Open(DefaultGateLease)
+	require.NoError(t, err)
+	_, closed = openClose.CloseIfNotQuarantined("durable_gate_not_open")
+	require.True(t, closed)
+	require.Equal(t, GateClosed, openClose.Snapshot().State)
+
+	// 11. RenewLeaseUntil enforces exact deadline and synchronously enforces existing-lease expiry on == and > boundaries.
+	renewG := NewCageGate(66, WithClock(func() time.Time { return now }))
+	_, err = renewG.Open(5 * time.Minute)
+	require.NoError(t, err)
+	exact := now.Add(45 * time.Second)
+	require.NoError(t, renewG.RenewLeaseUntil(exact))
+	require.Equal(t, exact, renewG.Snapshot().LeaseExpiresAt)
+	require.ErrorIs(t, renewG.RenewLeaseUntil(now), ErrCageClosed)
+	require.Equal(t, GateClosed, renewG.Snapshot().State)
+
+	// 11a. Existing lease at exact equality (now == leaseExpiresAt) and past expiry (now > leaseExpiresAt)
+	// synchronously closes the gate and revokes active connections.
+	for _, offset := range []time.Duration{0, time.Second} {
+		curNow := now
+		expGate := NewCageGate(67, WithClock(func() time.Time { return curNow }))
+		_, err = expGate.Open(30 * time.Second)
+		require.NoError(t, err)
+		ep3, _, err := expGate.CheckDialAllowed("api.openai.com:443")
+		require.NoError(t, err)
+		cA, cB := net.Pipe()
+		fenced3, err := expGate.RegisterConn(ep3, cA, false)
+		require.NoError(t, err)
+
+		curNow = now.Add(30*time.Second + offset)
+		prevEp := expGate.Snapshot().Epoch
+		require.ErrorIs(t, expGate.RenewLeaseUntil(curNow.Add(DefaultGateLease)), ErrCageClosed)
+		require.Equal(t, GateClosed, expGate.Snapshot().State)
+		require.Equal(t, prevEp+1, expGate.Snapshot().Epoch)
+		_, wErr := fenced3.Write([]byte("after-existing-lease-expiry"))
+		require.Error(t, wErr, "active connection must be revoked synchronously when existing lease expires")
+		_ = cB.Close()
+	}
+
+	// 12. ReopenQuarantinedWithReasonPrefixUntil preserves explicit CloseGate closures while allowing lease_expired recovery.
+	explicitClose := NewCageGate(68, WithClock(func() time.Time { return now }))
+	explicitClose.CloseGate("admin_proxy_rebind")
+	_, err = explicitClose.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", now.Add(DefaultGateLease))
+	require.ErrorIs(t, err, ErrCageClosed)
+	require.Equal(t, GateClosed, explicitClose.Snapshot().State)
+	require.Equal(t, "admin_proxy_rebind", explicitClose.Snapshot().LastReason)
+
+	expiredClose := NewCageGate(69, WithClock(func() time.Time { return now }))
+	expiredClose.CloseGate("lease_expired")
+	_, err = expiredClose.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", now.Add(DefaultGateLease))
+	require.NoError(t, err)
+	require.Equal(t, GateOpen, expiredClose.Snapshot().State)
+
+	// 13. ReopenQuarantinedWithReasonPrefixUntil on an already-open gate whose existing lease has
+	// reached equality (now == leaseExpiresAt) or passed expiry (now > leaseExpiresAt) MUST bump
+	// epoch and synchronously revoke existing connections before adopting a future incoming deadline.
+	for _, offset := range []time.Duration{0, time.Second} {
+		curNow := now
+		var evictedExpired []string
+		openExpired := NewCageGate(70,
+			WithClock(func() time.Time { return curNow }),
+			WithEvictionCallback(func(_ int64, _ int64, reason string) {
+				evictedExpired = append(evictedExpired, reason)
+			}),
+		)
+		_, err = openExpired.Open(30 * time.Second)
+		require.NoError(t, err)
+		ep4, _, err := openExpired.CheckDialAllowed("api.openai.com:443")
+		require.NoError(t, err)
+		cX, cY := net.Pipe()
+		fenced4, err := openExpired.RegisterConn(ep4, cX, false)
+		require.NoError(t, err)
+
+		curNow = now.Add(30*time.Second + offset)
+		prevEp := openExpired.Snapshot().Epoch
+		nextDeadline := curNow.Add(DefaultGateLease)
+		newEp, err := openExpired.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", nextDeadline)
+		require.NoError(t, err)
+		require.Equal(t, prevEp+1, newEp, "expired open lease must bump epoch when reopened")
+		require.Equal(t, GateOpen, openExpired.Snapshot().State)
+		require.Equal(t, nextDeadline, openExpired.Snapshot().LeaseExpiresAt)
+		require.Contains(t, evictedExpired, "oauth_refresh_expired_lease_reopened")
+		_, wErr := fenced4.Write([]byte("stale-expired-lease-conn"))
+		require.Error(t, wErr, "connection from expired open lease must be fenced on reopen")
+		_ = cY.Close()
+	}
+
+	// 14. ReopenQuarantinedWithReasonPrefixUntil on an UNEXPIRED GateOpen (e.g. Worker A never
+	// observed Worker B's durable quarantine before processing OAuth reauth) MUST still advance
+	// local epoch, fire eviction, and synchronously revoke pre-quarantine connections.
+	var evictedUnexpired []string
+	unexpiredOpen := NewCageGate(71,
+		WithClock(func() time.Time { return now }),
+		WithEvictionCallback(func(_ int64, _ int64, reason string) {
+			evictedUnexpired = append(evictedUnexpired, reason)
+		}),
+	)
+	_, err = unexpiredOpen.Open(5 * time.Minute)
+	require.NoError(t, err)
+	ep5, _, err := unexpiredOpen.CheckDialAllowed("api.openai.com:443")
+	require.NoError(t, err)
+	cU1, cU2 := net.Pipe()
+	fenced5, err := unexpiredOpen.RegisterConn(ep5, cU1, false)
+	require.NoError(t, err)
+
+	prevEp5 := unexpiredOpen.Snapshot().Epoch
+	reopenedDeadline := now.Add(DefaultGateLease)
+	newEp5, err := unexpiredOpen.ReopenQuarantinedWithReasonPrefixUntil("oauth_refresh_", reopenedDeadline)
+	require.NoError(t, err)
+	require.Equal(t, prevEp5+1, newEp5, "committed durable reopen must advance epoch even when local gate was unexpired open")
+	require.Equal(t, GateOpen, unexpiredOpen.Snapshot().State)
+	require.Equal(t, reopenedDeadline, unexpiredOpen.Snapshot().LeaseExpiresAt)
+	require.Contains(t, evictedUnexpired, "oauth_refresh_quarantine_reopened")
+	_, wErr5 := fenced5.Write([]byte("pre-quarantine-connection"))
+	require.Error(t, wErr5, "pre-quarantine connection on unexpired open gate MUST be revoked on reopen")
+	_ = cU2.Close()
+}

@@ -639,6 +639,7 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, OllamaCloudUsageSnapshotExtraKey)
 	delete(accountExtra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(accountExtra, OpenCodeGoUsageSnapshotExtraKey)
+	delete(accountExtra, BerthCageCredSyncExtraKey)
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
 		Name:               input.Name,
@@ -971,9 +972,13 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Notes != nil {
 		account.Notes = normalizeAccountNotes(input.Notes)
 	}
+	var credChangeDelta AccountCredentialChangeDelta
+	var explicitSensitiveKeys map[string]struct{}
 	if account.IsCredentialShadow() && input.Credentials != nil {
 		account.Credentials = sanitizeSparkShadowCredentials(input.Credentials)
 	} else if len(input.Credentials) > 0 {
+		prevCredentials := shallowCopyMap(account.Credentials)
+		explicitSensitiveKeys = explicitSensitiveCredentialKeys(input.Credentials)
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
 		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
@@ -986,6 +991,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		// Strip SSO/password residue that must never sit next to OAuth tokens.
 		account.Credentials = SanitizeStoredCredentials(account.Platform, account.Credentials)
+		credChangeDelta = DetectAccountCredentialChangesDelta(prevCredentials, account.Credentials)
 	}
 	// 放在 credentials 分支之外：只改账号类型（不带 credentials）的更新同样要拦，
 	// 否则 api_key 账号改成 OAuth 后会把带变量的覆写值留在 OAuth 账号上。
@@ -1018,6 +1024,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		delete(normalizedExtra, OllamaCloudUsageSnapshotExtraKey)
 		delete(normalizedExtra, OpenCodeGoUsageAutoRefreshExtraKey)
 		delete(normalizedExtra, OpenCodeGoUsageSnapshotExtraKey)
+		delete(normalizedExtra, BerthCageCredSyncExtraKey)
 		// 目录观察和能力 metadata 只由同步写入。表单里的旧值或注入值不能进入本次更新。
 		delete(normalizedExtra, grokObservedModelsExtraKey)
 		delete(normalizedExtra, UpstreamModelMetadataExtraKey)
@@ -1041,6 +1048,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			OpenAIAutoResetCreditStateExtraKey,
 			OpenCodeGoUsageAutoRefreshExtraKey,
 			OpenCodeGoUsageSnapshotExtraKey,
+			BerthCageCredSyncExtraKey,
 		} {
 			if v, ok := account.Extra[key]; ok {
 				normalizedExtra[key] = v
@@ -1272,6 +1280,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			lockProxyID = input.ProxyID
 		}
 	}
+	var pendingCageSync *PendingCageCredentialSync
 	if err := s.withProxyCapacityLockTx(ctx, lockProxyID, func(txCtx context.Context) error {
 		if lockProxyID != nil {
 			additional, err := s.proxyBindingAdditionalAccounts(txCtx, []*Account{{ID: account.ID, ProxyID: prevProxyID}}, lockProxyID)
@@ -1291,19 +1300,52 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			// AdminAccountRepository.
 			updater, _ = s.accountRepo.(AccountBillingSettingsRepository)
 		}
+		var lockedCredDelta AccountCredentialChangeReport
+		trackCageSync := s.accountCage != nil && !account.IsCredentialShadow()
+		preserveCredentials := len(input.Credentials) == 0
+		if account.IsCredentialShadow() {
+			preserveCredentials = input.Credentials == nil
+		}
 		if updater != nil {
 			if err := updater.UpdateWithAccountBillingSettings(
 				txCtx, account, AccountBillingSettingsUpdate{
-					ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
-					GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
-					SetName: input.Name != "", SetNotes: input.Notes != nil,
+					ProbeEnabled:                 requestedProbeEnabledUpdate,
+					RateSyncEnabled:              requestedRateSyncEnabledUpdate,
+					GroupSyncEnabled:             groupSyncUpdate,
+					RateMultiplier:               input.RateMultiplier,
+					SetName:                      input.Name != "",
+					SetNotes:                     input.Notes != nil,
+					PreserveCredentials:          preserveCredentials,
+					PreserveLockedSensitiveCreds: len(input.Credentials) > 0 && !account.IsCredentialShadow(),
+					TrackCageCredentialSync:      trackCageSync,
+					ExplicitSensitiveKeys:        explicitSensitiveKeys,
+					LockedCredentialDelta:        &lockedCredDelta,
 				},
 			); err != nil {
 				return err
 			}
+			if lockedCredDelta.Applied {
+				credChangeDelta.AuthChanged = lockedCredDelta.AuthChanged
+				credChangeDelta.OAuthReauthUpdated = lockedCredDelta.OAuthReauthUpdated
+				pendingCageSync = lockedCredDelta.PendingSync
+			} else if trackCageSync {
+				prevPending := ParsePendingCageCredentialSyncFromExtra(account.Extra)
+				pendingCageSync = NextPendingCageCredentialSync(prevPending, credChangeDelta, account.Credentials)
+			}
 			billingSettingsAppliedAtomically = true
 		}
 		if !billingSettingsAppliedAtomically {
+			if trackCageSync {
+				prevPending := ParsePendingCageCredentialSyncFromExtra(account.Extra)
+				nextPending := NextPendingCageCredentialSync(prevPending, credChangeDelta, account.Credentials)
+				if nextPending != nil {
+					if account.Extra == nil {
+						account.Extra = make(map[string]any, 1)
+					}
+					account.Extra[BerthCageCredSyncExtraKey] = nextPending.ToMap()
+				}
+				pendingCageSync = nextPending
+			}
 			if err := s.accountRepo.Update(txCtx, account); err != nil {
 				return err
 			}
@@ -1352,8 +1394,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 	}
-	if len(input.Credentials) > 0 && !account.IsCredentialShadow() {
-		s.bumpAccountCageCredentialVersion(ctx, id)
+	if !account.IsCredentialShadow() && s.accountCage != nil && pendingCageSync.IsPending() && (credChangeDelta.AuthChanged || len(input.Credentials) > 0) {
+		if err := s.syncAccountCageCredentialVersion(ctx, id, account.Platform, pendingCageSync); err != nil {
+			return nil, err
+		}
 	}
 
 	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象）
@@ -1381,6 +1425,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
 	delete(updates, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(updates, OpenCodeGoUsageSnapshotExtraKey)
+	delete(updates, BerthCageCredSyncExtraKey)
 	var loadedAccount *Account
 	loadAccount := func() (*Account, error) {
 		if loadedAccount != nil {
@@ -1459,6 +1504,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(input.Extra, OpenCodeGoUsageSnapshotExtraKey)
+	delete(input.Extra, BerthCageCredSyncExtraKey)
 
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
 		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)
@@ -1705,6 +1751,24 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 
+	var (
+		bulkPrevCredsByID map[int64]map[string]any
+		bulkPrevExtraByID map[int64]map[string]any
+		bulkCredDeltas    AccountBulkCredentialDeltaReport
+	)
+	if len(repoUpdates.Credentials) > 0 && s.accountCage != nil {
+		repoUpdates.TrackCageCredentialSync = true
+		repoUpdates.LockedCredentialDeltas = &bulkCredDeltas
+		bulkPrevCredsByID = make(map[int64]map[string]any, len(targetsByID))
+		bulkPrevExtraByID = make(map[int64]map[string]any, len(targetsByID))
+		for aid, acc := range targetsByID {
+			if acc != nil {
+				bulkPrevCredsByID[aid] = shallowCopyMap(acc.Credentials)
+				bulkPrevExtraByID[aid] = shallowCopyMap(acc.Extra)
+			}
+		}
+	}
+
 	var bulkLockProxyID *int64
 	if input.ProxyID != nil && *input.ProxyID > 0 {
 		bulkLockProxyID = input.ProxyID
@@ -1759,9 +1823,47 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			}
 		}
 	}
-	if len(repoUpdates.Credentials) > 0 {
+	if len(repoUpdates.Credentials) > 0 && s.accountCage != nil {
+		seenCredIDs := make(map[int64]struct{}, len(input.AccountIDs))
+		var cageSyncErrs []error
 		for _, accountID := range input.AccountIDs {
-			s.bumpAccountCageCredentialVersion(ctx, accountID)
+			if _, dup := seenCredIDs[accountID]; dup {
+				continue
+			}
+			seenCredIDs[accountID] = struct{}{}
+			var (
+				platform    string
+				pendingSync *PendingCageCredentialSync
+			)
+			if bulkCredDeltas.Applied {
+				target, ok := bulkCredDeltas.Targets[accountID]
+				if !ok || !target.PendingSync.IsPending() {
+					continue
+				}
+				platform = target.Platform
+				pendingSync = target.PendingSync
+			} else {
+				prevAcc := targetsByID[accountID]
+				if prevAcc == nil || prevAcc.IsCredentialShadow() {
+					continue
+				}
+				platform = prevAcc.Platform
+				prevPending := ParsePendingCageCredentialSyncFromExtra(bulkPrevExtraByID[accountID])
+				delta, mergedCreds := DetectBulkAccountCredentialChangesDelta(bulkPrevCredsByID[accountID], repoUpdates.Credentials)
+				pendingSync = NextPendingCageCredentialSync(prevPending, delta, mergedCreds)
+			}
+			if !pendingSync.IsPending() {
+				continue
+			}
+			// Continue syncing every remaining account in the already-committed
+			// batch even if one account fails; failed accounts retain their
+			// durable _berth_cage_cred_sync marker for safe idempotent retry.
+			if err := s.syncAccountCageCredentialVersion(ctx, accountID, platform, pendingSync); err != nil {
+				cageSyncErrs = append(cageSyncErrs, fmt.Errorf("account %d: %w", accountID, err))
+			}
+		}
+		if len(cageSyncErrs) > 0 {
+			return nil, errors.Join(cageSyncErrs...)
 		}
 	}
 

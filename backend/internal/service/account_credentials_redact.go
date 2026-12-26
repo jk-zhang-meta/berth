@@ -4,7 +4,7 @@ package service
 // dto 层做响应脱敏、service 层做更新合并都引用此清单——新增凭证类型时务必同步。
 var SensitiveCredentialKeys = []string{
 	// OAuth
-	"access_token", "refresh_token", "id_token", "agent_private_key",
+	"access_token", "refresh_token", "grok_refresh_token", "id_token", "agent_private_key",
 	// API Key 类
 	"api_key", "session_key", "cookie",
 	// Grok Web SSO / password (must never persist or echo after Build OAuth)
@@ -26,6 +26,19 @@ var sensitiveCredentialKeySet = func() map[string]struct{} {
 func IsSensitiveCredentialKey(key string) bool {
 	_, ok := sensitiveCredentialKeySet[key]
 	return ok
+}
+
+// StripSensitiveCreds returns a shallow copy of creds omitting all SensitiveCredentialKeys.
+// Used by metadata-only update callers so stale pre-lock tokens are never echoed back.
+func StripSensitiveCreds(creds map[string]any) map[string]any {
+	out := make(map[string]any, len(creds))
+	for k, v := range creds {
+		if IsSensitiveCredentialKey(k) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // MergePreservingSensitiveCreds 把 incoming 写入 existing 之上，但敏感子键采用"incoming 没提供就保留 existing"

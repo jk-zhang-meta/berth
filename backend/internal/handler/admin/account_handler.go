@@ -2007,11 +2007,11 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
-	// Re-auth only returns authentication fields. Preserve account configuration
-	// stored alongside them (for example model_mapping), while allowing the new
-	// OAuth values to replace their existing counterparts.
+	// Re-auth only returns authentication fields. Preserve non-sensitive account
+	// configuration stored alongside them (for example model_mapping) while never
+	// echoing stale pre-lock tokens from existing.Credentials.
 	incomingCreds := req.Credentials
-	req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
+	req.Credentials = service.MergeCredentials(service.StripSensitiveCreds(existing.Credentials), req.Credentials)
 	// Clean obsolete OpenAI auth-mode keys so reauthorizing an SIWC or PAT account
 	// with standard OAuth / Device Code (or migrating PAT -> SIWC) never inherits
 	// stale mode-specific credentials.
@@ -2796,11 +2796,9 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 			response.Error(c, 404, fmt.Sprintf("Account %d not found", accountID))
 			return
 		}
-		if account.Credentials == nil {
-			account.Credentials = make(map[string]any)
-		}
-		account.Credentials[req.Field] = req.Value
-		updates = append(updates, accountUpdate{ID: accountID, Credentials: account.Credentials})
+		creds := service.StripSensitiveCreds(account.Credentials)
+		creds[req.Field] = req.Value
+		updates = append(updates, accountUpdate{ID: accountID, Credentials: creds})
 	}
 
 	// 阶段二：依次更新，返回每个账号的成功/失败明细，便于调用方重试
