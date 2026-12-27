@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
@@ -156,10 +157,12 @@ type MintLeaseInput struct {
 	DNSHintDomain      string         `json:"dns_hint_domain"`
 	DefaultRouteVPN    bool           `json:"default_route_vpn"`
 	LastCleanZoneSlug  string         `json:"last_clean_zone_slug"`
-	CohortTimezone     string         `json:"cohort_timezone"`
-	CohortCountryCode  string         `json:"cohort_country_code"`
-	CohortLocale       string         `json:"cohort_locale"`
-	LiveReverseTunnels map[int64]bool `json:"-"`
+	CohortTimezone            string         `json:"cohort_timezone"`
+	CohortCountryCode         string         `json:"cohort_country_code"`
+	CohortLocale              string         `json:"cohort_locale"`
+	RequiredCohortTimezone    string         `json:"-"`
+	RequiredCohortCountryCode string         `json:"-"`
+	LiveReverseTunnels        map[int64]bool `json:"-"`
 }
 
 // MintedLeaseCage describes the authoritative Cage metadata returned to AGS v2.
@@ -227,11 +230,13 @@ type FailoverCandidate struct {
 	CohortLocale      string `json:"cohort_locale"`
 }
 
-// EdgeFailoverRequest is sent by Ingress Relay on upstream 429/529.
+// EdgeFailoverRequest is sent by Ingress Relay on upstream 429/529 or eligible account-level 403.
 type EdgeFailoverRequest struct {
 	LeaseID         string              `json:"lease_id"`
 	FailedAccountID int64               `json:"failed_account_id"`
 	StatusCode      int                 `json:"status_code"`
+	ErrorBody       string              `json:"error_body,omitempty"`
+	ErrorReason     string              `json:"error_reason,omitempty"`
 	Candidates      []FailoverCandidate `json:"candidates"`
 	CallerNodeID    int64               `json:"-"` // Populated from authenticated Ed25519 node header
 }
@@ -245,9 +250,10 @@ type CageRebindOffer struct {
 	CohortLocale      string `json:"cohort_locale"`
 }
 
-// EdgeFailoverResponse either returns a fresh same-cohort signed lease or requires cage rebind.
+// EdgeFailoverResponse either returns a fresh same-cohort signed lease, requires cage rebind,
+// or reports why pre-commit failover did not switch ("no_candidate" | "not_eligible" | "blast_radius_capped").
 type EdgeFailoverResponse struct {
-	Action            string               `json:"action"` // "switched" | "cage_rebind_required"
+	Action            string               `json:"action"` // "switched" | "cage_rebind_required" | "no_candidate" | "not_eligible" | "blast_radius_capped"
 	Code              string               `json:"code,omitempty"`
 	Message           string               `json:"message,omitempty"`
 	Lease             *MintedLeaseResponse `json:"lease,omitempty"`
@@ -317,6 +323,18 @@ type BerthEdgeLeaseStore interface {
 	ListActiveRevokedLeaseIDs(ctx context.Context, now time.Time) ([]string, error)
 }
 
+type failover403Window struct {
+	switchedCount           int
+	inFlight                bool
+	pendingRebindFromAcctID int64
+	windowExpires           time.Time
+}
+
+type failover403LineageEntry struct {
+	lineageKey string
+	expiresAt  time.Time
+}
+
 // BerthEdgeLeaseService manages Ed25519 Session Leases, signed RevocationSnapshots,
 // failover coordination, Edge outbox ingestion, and Landing-dispatched OAuth tasks.
 type BerthEdgeLeaseService struct {
@@ -329,6 +347,10 @@ type BerthEdgeLeaseService struct {
 	leaseTTL            time.Duration
 	snapshotTTL         time.Duration
 	edgeDataPlaneStrict bool
+
+	failover403Mu      sync.Mutex
+	failover403Windows map[string]*failover403Window
+	failover403Lineage map[string]failover403LineageEntry
 
 	mu                sync.RWMutex
 	telemetryDB       *sql.DB
@@ -381,6 +403,8 @@ func NewBerthEdgeLeaseServiceWithStore(
 		leaseTTL:            DefaultEdgeLeaseTTL,
 		snapshotTTL:         DefaultSnapshotTTL,
 		edgeDataPlaneStrict: strict,
+		failover403Windows:  make(map[string]*failover403Window),
+		failover403Lineage:  make(map[string]failover403LineageEntry),
 		revokedAPIKeys:      make(map[int64]struct{}),
 		cageMinEpochs:       make(map[int64]int64),
 		liveRevTunnels:      make(map[int64]bool),
@@ -828,14 +852,15 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		return nil, err
 	}
 
-	cohortTZ := strings.TrimSpace(in.CohortTimezone)
-	cohortCC := strings.TrimSpace(in.CohortCountryCode)
-	cohortLocale := strings.TrimSpace(in.CohortLocale)
+	cohortTZ := strings.TrimSpace(landingNode.ExitTimezone)
+	cohortCC := strings.TrimSpace(landingNode.ExitCountryCode)
+	cohortLocale := strings.TrimSpace(landingNode.ExitLocale)
 	cageID := in.CageID
 	cageEpoch := in.CageEpoch
 
 	// Derive authoritative cage_id, cage_epoch, gate_state, and cohort from DB
-	// account_cages whenever backed by SQL (never trust caller-supplied cage claims).
+	// account_cages whenever backed by SQL (never trust caller-supplied cage claims
+	// ahead of authoritative account_cages or fresh landing node metadata).
 	if cageResolver, ok := s.store.(edgeLeaseAccountCageResolver); ok && in.AccountID > 0 {
 		dbCageID, dbEpoch, gateState, dbTZ, dbCC, dbLocale, found, cErr := cageResolver.ResolveAccountCageState(ctx, in.AccountID)
 		if cErr != nil {
@@ -859,15 +884,21 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		}
 	}
 	if cohortTZ == "" {
-		cohortTZ = landingNode.ExitTimezone
+		cohortTZ = strings.TrimSpace(in.CohortTimezone)
 	}
 	if cohortCC == "" {
-		cohortCC = landingNode.ExitCountryCode
+		cohortCC = strings.TrimSpace(in.CohortCountryCode)
 	}
 	if cohortLocale == "" {
-		cohortLocale = landingNode.ExitLocale
+		cohortLocale = strings.TrimSpace(in.CohortLocale)
 	}
 	cohortLocale = normalizePOSIXLocale(cohortLocale)
+	if reqTZ := strings.TrimSpace(in.RequiredCohortTimezone); reqTZ != "" && !strings.EqualFold(strings.TrimSpace(cohortTZ), reqTZ) {
+		return nil, fmt.Errorf("%w: resolved cohort timezone %q differs from required %q", ErrEdgeCageRebindRequired, cohortTZ, reqTZ)
+	}
+	if reqCC := strings.TrimSpace(in.RequiredCohortCountryCode); reqCC != "" && !strings.EqualFold(strings.TrimSpace(cohortCC), reqCC) {
+		return nil, fmt.Errorf("%w: resolved cohort country %q differs from required %q", ErrEdgeCageRebindRequired, cohortCC, reqCC)
+	}
 	if cageEpoch <= 0 {
 		cageEpoch = 1
 	}
@@ -934,6 +965,7 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 	if err := s.store.InsertLease(ctx, rec); err != nil {
 		return nil, err
 	}
+	s.recordPending403RebindCompletion(in.WorkSessionID, in.UserID, in.Platform, in.AccountID, now)
 
 	tok, err := s.signRecord(rec, now)
 	if err != nil {
@@ -1365,11 +1397,129 @@ func (s *BerthEdgeLeaseService) BuildRevocationSnapshot(ctx context.Context, now
 	return snap, nil
 }
 
-// CoordinateFailover evaluates failover candidates after an upstream 429/529.
+const edgeAccount403CooldownDuration = 30 * time.Minute
+
+type edgeLeaseAccountCooldownWriter interface {
+	SetAccountTempUnschedulable(ctx context.Context, accountID int64, until time.Time, reason string) error
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+func (s *BerthEdgeLeaseService) tryReserve403Switch(cur *WorkSessionLeaseRecord, platform string, now time.Time) (string, bool) {
+	s.failover403Mu.Lock()
+	defer s.failover403Mu.Unlock()
+
+	// Bounded periodic GC of expired windows and lineage entries.
+	if len(s.failover403Windows) > 4096 {
+		for k, w := range s.failover403Windows {
+			if !w.inFlight && !now.Before(w.windowExpires) {
+				delete(s.failover403Windows, k)
+			}
+		}
+	}
+	if len(s.failover403Lineage) > 4096 {
+		for k, e := range s.failover403Lineage {
+			if !now.Before(e.expiresAt) {
+				delete(s.failover403Lineage, k)
+			}
+		}
+	}
+
+	var lineageKey string
+	if cur.WorkSessionID > 0 {
+		lineageKey = fmt.Sprintf("ws:%d:u:%d:p:%s", cur.WorkSessionID, cur.UserID, strings.ToLower(platform))
+	} else if entry, ok := s.failover403Lineage[cur.LeaseID]; ok && now.Before(entry.expiresAt) {
+		lineageKey = entry.lineageKey
+	} else {
+		lineageKey = fmt.Sprintf("lease:%s", cur.LeaseID)
+	}
+
+	w := s.failover403Windows[lineageKey]
+	if w == nil || (!w.inFlight && !now.Before(w.windowExpires)) {
+		w = &failover403Window{windowExpires: now.Add(blastRadiusSessionWindow)}
+		s.failover403Windows[lineageKey] = w
+	}
+	if w.inFlight || w.switchedCount >= MaxSwitchesForStatus(http.StatusForbidden) {
+		return lineageKey, false
+	}
+	w.inFlight = true
+	w.windowExpires = now.Add(blastRadiusSessionWindow)
+	return lineageKey, true
+}
+
+func (s *BerthEdgeLeaseService) finish403Switch(
+	lineageKey string,
+	committedSwitch bool,
+	pendingRebindFromAcctID int64,
+	nextLeaseID string,
+	now time.Time,
+) {
+	s.failover403Mu.Lock()
+	defer s.failover403Mu.Unlock()
+
+	if w := s.failover403Windows[lineageKey]; w != nil {
+		w.inFlight = false
+		if committedSwitch {
+			w.switchedCount++
+			w.pendingRebindFromAcctID = 0
+			w.windowExpires = now.Add(blastRadiusSessionWindow)
+		} else if pendingRebindFromAcctID > 0 {
+			// Record pending rebind without consuming the switch budget until a replacement
+			// lease on a different account is actually minted!
+			w.pendingRebindFromAcctID = pendingRebindFromAcctID
+			w.windowExpires = now.Add(blastRadiusSessionWindow)
+		} else if w.switchedCount == 0 && w.pendingRebindFromAcctID == 0 {
+			delete(s.failover403Windows, lineageKey)
+		}
+	}
+	if committedSwitch && nextLeaseID != "" && strings.HasPrefix(lineageKey, "lease:") {
+		s.failover403Lineage[nextLeaseID] = failover403LineageEntry{
+			lineageKey: lineageKey,
+			expiresAt:  now.Add(blastRadiusSessionWindow),
+		}
+	}
+}
+
+func (s *BerthEdgeLeaseService) recordPending403RebindCompletion(
+	workSessionID, userID int64,
+	platform string,
+	newAccountID int64,
+	now time.Time,
+) {
+	if workSessionID <= 0 || userID <= 0 || newAccountID <= 0 {
+		return
+	}
+	key := fmt.Sprintf("ws:%d:u:%d:p:%s", workSessionID, userID, strings.ToLower(strings.TrimSpace(platform)))
+	s.failover403Mu.Lock()
+	defer s.failover403Mu.Unlock()
+	w := s.failover403Windows[key]
+	if w != nil && !w.inFlight && now.Before(w.windowExpires) && w.pendingRebindFromAcctID > 0 && w.pendingRebindFromAcctID != newAccountID {
+		w.switchedCount++
+		w.pendingRebindFromAcctID = 0
+		w.windowExpires = now.Add(blastRadiusSessionWindow)
+	}
+}
+
+// CoordinateFailover evaluates failover candidates after an upstream 429/529 or eligible
+// account/subscription-level 403.
 // Strictly matches exact (cohort_timezone, cohort_country_code) per Codex Blocker #7:
-//   - If a healthy same-cohort candidate exists -> mints a new same-cohort signed lease.
-//   - Otherwise -> NEVER switches across cohorts; returns Action="cage_rebind_required"
-//     with recommended target cohort offer (HTTP 409).
+//   - If a healthy same-cohort candidate exists -> mints a new same-cohort signed lease
+//     (re-verifying authoritative resolved cage cohort inside MintLease).
+//   - Otherwise, if a healthy cross-cohort candidate exists -> NEVER switches across cohorts;
+//     returns Action="cage_rebind_required" with recommended target cohort offer (HTTP 409).
+//   - For account-level 403: verifies structured JSON payload, atomically reserves and counts
+//     actual switches (max 1 per session/lease lineage within 5m), persists cooldown atomically
+//     via accounts.temp_unschedulable_until (+30m) + scheduler_outbox, and returns
+//     Action="no_candidate" (HTTP 200) if no fallback exists so Edge returns the exact 403 verbatim.
 func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req EdgeFailoverRequest) (*EdgeFailoverResponse, error) {
 	cur, err := s.store.GetLease(ctx, req.LeaseID)
 	if err != nil {
@@ -1411,6 +1561,63 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 		}
 	}
 
+	now := time.Now()
+	isAccount403 := req.StatusCode == http.StatusForbidden
+	var (
+		lineageKey              string
+		reserved403             bool
+		committed403            bool
+		pendingRebindFromAcctID int64
+		switchedLeaseID         string
+	)
+	if isAccount403 {
+		if !IsAccountLevel403ForFailover([]byte(req.ErrorBody)) {
+			return &EdgeFailoverResponse{
+				Action:  "not_eligible",
+				Code:    "not_eligible",
+				Message: "Upstream 403 is not an eligible account/subscription-level failover error",
+			}, nil
+		}
+		var allowed bool
+		lineageKey, allowed = s.tryReserve403Switch(cur, platform, now)
+		if !allowed {
+			return &EdgeFailoverResponse{
+				Action:  "blast_radius_capped",
+				Code:    "blast_radius_403_cap",
+				Message: "403 cross-account failover blast-radius cap reached for this session",
+			}, nil
+		}
+		reserved403 = true
+		defer func() {
+			if reserved403 {
+				s.finish403Switch(lineageKey, committed403, pendingRebindFromAcctID, switchedLeaseID, time.Now())
+			}
+		}()
+		if failedAccountID > 0 {
+			if cooldownWriter, ok := s.store.(edgeLeaseAccountCooldownWriter); ok {
+				reasonSummary := strings.TrimSpace(req.ErrorReason)
+				if reasonSummary == "" {
+					if extracted, ok := extractStructured403ErrorText([]byte(req.ErrorBody)); ok {
+						reasonSummary = extracted
+					}
+				}
+				reasonSummary = truncateUTF8Bytes(reasonSummary, 220)
+				if reasonSummary == "" {
+					reasonSummary = "account_level_403"
+				}
+				cooldownReason := fmt.Sprintf("berth_edge_403_account_cooldown: %s", reasonSummary)
+				if cdErr := cooldownWriter.SetAccountTempUnschedulable(
+					ctx,
+					failedAccountID,
+					now.Add(edgeAccount403CooldownDuration),
+					cooldownReason,
+				); cdErr != nil {
+					return nil, fmt.Errorf("persist account %d 403 cooldown: %w", failedAccountID, cdErr)
+				}
+			}
+		}
+	}
+
 	var candidates []FailoverCandidate
 	if foResolver, ok := s.store.(edgeLeaseFailoverCandidateResolver); ok {
 		if platform == "" {
@@ -1435,7 +1642,54 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 		}
 	}
 
+	cageResolver, hasCageResolver := s.store.(edgeLeaseAccountCageResolver)
 	var crossCohortOffer *CageRebindOffer
+	recordCrossCohort := func(cand FailoverCandidate) {
+		if crossCohortOffer != nil {
+			return
+		}
+		var offerTZ, offerCC, offerLocale string
+		if s.zones != nil && cand.LandingNodeID > 0 {
+			if node, nErr := s.zones.GetNode(ctx, cand.LandingNodeID); nErr == nil && node != nil {
+				offerTZ = strings.TrimSpace(node.ExitTimezone)
+				offerCC = strings.TrimSpace(node.ExitCountryCode)
+				offerLocale = strings.TrimSpace(node.ExitLocale)
+			}
+		}
+		if hasCageResolver {
+			if _, _, gateState, dbTZ, dbCC, dbLocale, found, cErr := cageResolver.ResolveAccountCageState(ctx, cand.AccountID); cErr == nil && found {
+				if gateState == CageGateStateQuarantined || gateState == CageGateStateClosed {
+					return
+				}
+				if strings.TrimSpace(dbTZ) != "" {
+					offerTZ = strings.TrimSpace(dbTZ)
+				}
+				if strings.TrimSpace(dbCC) != "" {
+					offerCC = strings.TrimSpace(dbCC)
+				}
+				if strings.TrimSpace(dbLocale) != "" {
+					offerLocale = strings.TrimSpace(dbLocale)
+				}
+			}
+		}
+		if offerTZ == "" {
+			offerTZ = strings.TrimSpace(cand.CohortTimezone)
+		}
+		if offerCC == "" {
+			offerCC = strings.TrimSpace(cand.CohortCountryCode)
+		}
+		if offerLocale == "" {
+			offerLocale = strings.TrimSpace(cand.CohortLocale)
+		}
+		crossCohortOffer = &CageRebindOffer{
+			AccountID:         cand.AccountID,
+			LandingNodeID:     cand.LandingNodeID,
+			CohortTimezone:    offerTZ,
+			CohortCountryCode: offerCC,
+			CohortLocale:      offerLocale,
+		}
+	}
+
 	for _, cand := range candidates {
 		if cand.AccountID <= 0 || cand.AccountID == failedAccountID || cand.LandingNodeID <= 0 {
 			continue
@@ -1444,37 +1698,45 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 			strings.EqualFold(strings.TrimSpace(cand.CohortCountryCode), strings.TrimSpace(cur.CohortCountryCode))
 		if sameCohort {
 			minted, mintErr := s.MintLease(ctx, MintLeaseInput{
-				UserID:            cur.UserID,
-				APIKeyID:          cur.APIKeyID,
-				IsAdmin:           callerIsAdmin,
-				WorkSessionID:     cur.WorkSessionID,
-				Platform:          platform,
-				AccountID:         cand.AccountID,
-				CageID:            cand.CageID,
-				CageEpoch:         cand.CageEpoch,
-				GrantID:           cand.GrantID,
-				LandingNodeID:     cand.LandingNodeID,
-				CohortTimezone:    cand.CohortTimezone,
-				CohortCountryCode: cand.CohortCountryCode,
-				CohortLocale:      cand.CohortLocale,
+				UserID:                    cur.UserID,
+				APIKeyID:                  cur.APIKeyID,
+				IsAdmin:                   callerIsAdmin,
+				WorkSessionID:             cur.WorkSessionID,
+				Platform:                  platform,
+				AccountID:                 cand.AccountID,
+				CageID:                    cand.CageID,
+				CageEpoch:                 cand.CageEpoch,
+				GrantID:                   cand.GrantID,
+				LandingNodeID:             cand.LandingNodeID,
+				RequiredCohortTimezone:    cur.CohortTimezone,
+				RequiredCohortCountryCode: cur.CohortCountryCode,
 			})
 			if mintErr == nil {
+				committed403 = true
+				switchedLeaseID = minted.LeaseID
 				return &EdgeFailoverResponse{
 					Action: "switched",
 					Lease:  minted,
 				}, nil
 			}
+			if errors.Is(mintErr, ErrEdgeCageRebindRequired) {
+				recordCrossCohort(cand)
+			}
 			continue
 		}
-		if crossCohortOffer == nil {
-			crossCohortOffer = &CageRebindOffer{
-				AccountID:         cand.AccountID,
-				LandingNodeID:     cand.LandingNodeID,
-				CohortTimezone:    cand.CohortTimezone,
-				CohortCountryCode: cand.CohortCountryCode,
-				CohortLocale:      cand.CohortLocale,
-			}
-		}
+		recordCrossCohort(cand)
+	}
+
+	if isAccount403 && crossCohortOffer == nil {
+		return &EdgeFailoverResponse{
+			Action:  "no_candidate",
+			Code:    "no_candidate",
+			Message: "No healthy fallback accounts remain after account-level 403",
+		}, nil
+	}
+
+	if isAccount403 && crossCohortOffer != nil {
+		pendingRebindFromAcctID = failedAccountID
 	}
 
 	return &EdgeFailoverResponse{
@@ -2096,7 +2358,9 @@ func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context
 		SELECT a.id
 		FROM accounts a
 		JOIN users u ON u.id = $1 AND u.deleted_at IS NULL AND u.status = 'active'
+		LEFT JOIN account_cages c ON c.account_id = a.id AND c.deleted_at IS NULL
 		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
+		  AND (c.id IS NULL OR c.gate_state = 'open')
 		  AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
 		  AND (
 		    $2 = ''
@@ -2142,23 +2406,53 @@ func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context
 		    ))
 		  )`
 
+	healthyPred := `
+		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
+		  AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
+		  AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())`
+	baseOrder := `
+		ORDER BY EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC`
+
+	// Pass 1: Preferred accounts that are NOT in temporary cooldown / rate-limit / overload.
 	for _, pref := range preferred {
 		pref = strings.TrimSpace(pref)
 		if pref == "" {
 			continue
 		}
 		var id int64
-		if err := s.db.QueryRowContext(ctx, queryBase+`
-			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))
-			ORDER BY EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC
+		if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+`
+			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))`+baseOrder+`
 			LIMIT 1`, userID, platform, keyGroupID, pref).Scan(&id); err == nil && id > 0 {
 			return id, nil
 		}
 	}
 
+	// Pass 2: Any authorized healthy account (ensures a cooling preferred account yields to a
+	// healthy partner account in the group).
 	var id int64
-	err := s.db.QueryRowContext(ctx, queryBase+`
-		ORDER BY EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC
+	if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+baseOrder+`
+		LIMIT 1`, userID, platform, keyGroupID).Scan(&id); err == nil && id > 0 {
+		return id, nil
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+
+	// Pass 3: Only when ZERO healthy accounts exist anywhere for this user/group (e.g. a
+	// single-account user who just renewed billing within 30m), allow falling back to cooling accounts.
+	for _, pref := range preferred {
+		pref = strings.TrimSpace(pref)
+		if pref == "" {
+			continue
+		}
+		var fallbackID int64
+		if err := s.db.QueryRowContext(ctx, queryBase+`
+			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))`+baseOrder+`
+			LIMIT 1`, userID, platform, keyGroupID, pref).Scan(&fallbackID); err == nil && fallbackID > 0 {
+			return fallbackID, nil
+		}
+	}
+
+	err := s.db.QueryRowContext(ctx, queryBase+baseOrder+`
 		LIMIT 1`, userID, platform, keyGroupID).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -2385,9 +2679,9 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		         LIMIT 1
 		       ), 0),
 		       n.id,
-		       COALESCE(NULLIF(n.exit_timezone, ''), NULLIF(p.exit_timezone, ''), NULLIF(c.timezone, ''), 'UTC'),
-		       COALESCE(NULLIF(n.exit_country_code, ''), NULLIF(p.exit_country_code, ''), 'US'),
-		       COALESCE(NULLIF(n.exit_locale, ''), NULLIF(c.locale, ''), '')
+		       COALESCE(NULLIF(c.timezone, ''), NULLIF(p.exit_timezone, ''), NULLIF(n.exit_timezone, ''), 'UTC'),
+		       COALESCE(NULLIF(p.exit_country_code, ''), NULLIF(n.exit_country_code, ''), 'US'),
+		       COALESCE(NULLIF(c.locale, ''), NULLIF(n.exit_locale, ''), '')
 		FROM accounts a
 		JOIN users u ON u.id = $1 AND u.deleted_at IS NULL AND u.status = 'active'
 		JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL AND p.status = 'active'
@@ -2395,6 +2689,9 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		LEFT JOIN account_cages c ON c.account_id = a.id AND c.deleted_at IS NULL
 		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
 		  AND (c.id IS NULL OR c.gate_state = 'open')
+		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
+		  AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
+		  AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())
 		  AND (
 		    COALESCE(p.source_type, '') <> 'edge_landing_grant'
 		    OR EXISTS(
@@ -2471,6 +2768,28 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+func (s *sqlEdgeLeaseStore) SetAccountTempUnschedulable(ctx context.Context, accountID int64, until time.Time, reason string) error {
+	if s == nil || s.db == nil || accountID <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		WITH updated AS (
+			UPDATE accounts
+			SET temp_unschedulable_until = $1,
+			    temp_unschedulable_reason = $2,
+			    updated_at = NOW()
+			WHERE id = $3
+			  AND deleted_at IS NULL
+			  AND (temp_unschedulable_until IS NULL OR temp_unschedulable_until < $1)
+			RETURNING id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $4, updated.id, NULL, NULL FROM updated`,
+		until, reason, accountID, SchedulerOutboxEventAccountChanged,
+	)
+	return err
 }
 
 func (s *sqlEdgeLeaseStore) BumpRevSeq(ctx context.Context) (int64, error) {

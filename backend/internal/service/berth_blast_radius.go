@@ -41,78 +41,251 @@ const (
 	Forbidden403AccountBan
 )
 
+func isCloudflare403Marker(text string) bool {
+	return strings.Contains(text, "cloudflare") ||
+		strings.Contains(text, "cf-ray") ||
+		strings.Contains(text, "attention required") ||
+		strings.Contains(text, "just a moment") ||
+		strings.Contains(text, "error 1020")
+}
+
+func extractStructured403ErrorFields(body []byte) (codes []string, combined string, ok bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, "", false
+	}
+	if isCloudflareBotBlockResponse(trimmed) || isHTMLResponse(trimmed) {
+		return nil, "", false
+	}
+	// Inspect ONLY structured error fields (error.code, error.type, error.message,
+	// or flat top-level code/type/message) so unrelated JSON payloads never trigger
+	// false classifications.
+	var payload map[string]any
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, "", false
+	}
+	var fields []string
+	appendField := func(v any, isCode bool) {
+		if s, ok := v.(string); ok {
+			t := strings.ToLower(strings.TrimSpace(s))
+			if t != "" {
+				fields = append(fields, t)
+				if isCode {
+					codes = append(codes, t)
+				}
+			}
+		}
+	}
+	if errObj, ok := payload["error"].(map[string]any); ok {
+		appendField(errObj["code"], true)
+		appendField(errObj["type"], false)
+		appendField(errObj["message"], false)
+	} else {
+		appendField(payload["error"], false)
+	}
+	if respObj, ok := payload["response"].(map[string]any); ok {
+		if errObj, ok := respObj["error"].(map[string]any); ok {
+			appendField(errObj["code"], true)
+			appendField(errObj["type"], false)
+			appendField(errObj["message"], false)
+		}
+	}
+	appendField(payload["code"], true)
+	appendField(payload["type"], false)
+	appendField(payload["message"], false)
+	if len(fields) == 0 {
+		return nil, "", false
+	}
+	combined = strings.Join(fields, " | ")
+	if isCloudflare403Marker(combined) {
+		return nil, "", false
+	}
+	return codes, combined, true
+}
+
+func extractStructured403ErrorText(body []byte) (string, bool) {
+	_, combined, ok := extractStructured403ErrorFields(body)
+	return combined, ok
+}
+
+var permanent403BanMarkers = []string{
+	"account_suspended",
+	"account suspended",
+	"account has been suspended",
+	"account_disabled",
+	"account has been disabled",
+	"account is disabled",
+	"organization has been disabled",
+	"organization_disabled",
+	"api_key_revoked",
+	"invalid_api_key",
+	"invalid api key",
+	"invalid x-api-key",
+	"account_banned",
+	"your account has been banned",
+	"has been denied access",
+}
+
+var accountLevel403ExactCodes = map[string]struct{}{
+	"oauth_org_not_allowed":        {},
+	"organization_disabled":        {},
+	"account_suspended":            {},
+	"account_disabled":             {},
+	"account_banned":               {},
+	"api_key_revoked":              {},
+	"invalid_api_key":              {},
+	"subscription_inactive":        {},
+	"subscription_expired":         {},
+	"subscription_canceled":        {},
+	"subscription_cancelled":       {},
+	"grok_oauth_entitlement_denied": {},
+	"insufficient_quota":           {},
+	"billing_hard_limit":           {},
+	"billing_hard_limit_reached":   {},
+}
+
+var nonAccount403ExclusionMarkers = []string{
+	"usage policy",
+	"safety policy",
+	"content policy",
+	"content filter",
+	"moderation",
+	"access to model",
+	"access to this model",
+	"model is not allowed",
+	"model is not available",
+	"does not have access to model",
+	"not have access to the model",
+	"unsupported model",
+	"model_not_found",
+	"claude-opus",
+	"claude-sonnet",
+	"claude-haiku",
+	"gpt-4",
+	"gpt-5",
+	"o1-",
+	"o3-",
+	"insufficient scope",
+	"missing scope",
+	"read-only",
+	"ip address",
+	"region not supported",
+	"country, region, or territory not supported",
+}
+
+var accountLevel403MessageMarkers = []string{
+	"oauth_org_not_allowed",
+	"oauth authentication is currently not allowed",
+	"oauth is not allowed for this organization",
+	"does not have access to claude code",
+	"does not have an active subscription",
+	"can't use your claude subscription",
+	"plan has ended",
+	"payment is past due",
+	"subscription_inactive",
+	"subscription_expired",
+	"subscription_canceled",
+	"subscription_cancelled",
+	"subscription has ended",
+	"subscription has expired",
+	"subscription is inactive",
+	"subscription is past due",
+	"active subscription required",
+	"grok_oauth_entitlement_denied",
+	"credit balance is too low",
+	"insufficient_quota",
+	"billing_hard_limit",
+	"account_suspended",
+	"account suspended",
+	"account has been suspended",
+	"account_disabled",
+	"account has been disabled",
+	"account is disabled",
+	"organization has been disabled",
+	"organization_disabled",
+	"api_key_revoked",
+	"invalid_api_key",
+	"invalid api key",
+	"invalid x-api-key",
+	"account_banned",
+	"your account has been banned",
+}
+
 // Classify403Action inspects an upstream 403 response body and classifies whether
 // it represents an explicit permanent account/key ban vs a WAF/HTML/ambiguous 403
 // that must use 3-strike temporary cooldown instead of 1-hit permanent SetError.
 func Classify403Action(body []byte) Forbidden403Class {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
+	combined, ok := extractStructured403ErrorText(body)
+	if !ok {
 		return Forbidden403WAFOrAmbiguous
 	}
-	if isCloudflareBotBlockResponse(trimmed) || isHTMLResponse(trimmed) {
-		return Forbidden403WAFOrAmbiguous
-	}
-	// Inspect ONLY structured error fields (error.code, error.type, error.message,
-	// or flat top-level code/type/message) so unrelated JSON payloads never trigger
-	// false permanent bans. Recoverable billing/low-credit responses stay in
-	// temporary cooldown instead of permanent account disable.
-	var payload map[string]any
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
-		return Forbidden403WAFOrAmbiguous
-	}
-	var fields []string
-	appendStr := func(v any) {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			fields = append(fields, strings.ToLower(strings.TrimSpace(s)))
-		}
-	}
-	if errObj, ok := payload["error"].(map[string]any); ok {
-		appendStr(errObj["code"])
-		appendStr(errObj["type"])
-		appendStr(errObj["message"])
-	} else {
-		appendStr(payload["error"])
-	}
-	if respObj, ok := payload["response"].(map[string]any); ok {
-		if errObj, ok := respObj["error"].(map[string]any); ok {
-			appendStr(errObj["code"])
-			appendStr(errObj["type"])
-			appendStr(errObj["message"])
-		}
-	}
-	appendStr(payload["code"])
-	appendStr(payload["type"])
-	appendStr(payload["message"])
-	if len(fields) == 0 {
-		return Forbidden403WAFOrAmbiguous
-	}
-	combined := strings.Join(fields, " | ")
 	if strings.Contains(combined, "credit balance is too low") ||
 		strings.Contains(combined, "insufficient_quota") ||
 		strings.Contains(combined, "billing_hard_limit") {
 		return Forbidden403WAFOrAmbiguous
 	}
-	permanentMarkers := []string{
-		"account_suspended",
-		"account suspended",
-		"account has been disabled",
-		"account is disabled",
-		"organization has been disabled",
-		"organization_disabled",
-		"api_key_revoked",
-		"invalid_api_key",
-		"invalid api key",
-		"invalid x-api-key",
-		"account_banned",
-		"your account has been banned",
-		"has been denied access",
-	}
-	for _, marker := range permanentMarkers {
+	for _, marker := range permanent403BanMarkers {
 		if strings.Contains(combined, marker) {
 			return Forbidden403AccountBan
 		}
 	}
 	return Forbidden403WAFOrAmbiguous
+}
+
+func isASCIIIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// containsIdentifierOrPhrase checks that needle occurs in haystack bounded by
+// non-identifier characters on both ends (preventing e.g. "not_account_disabled"
+// from matching "account_disabled").
+func containsIdentifierOrPhrase(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	for offset := 0; offset <= len(haystack)-len(needle); {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !isASCIIIdentByte(haystack[start-1])
+		rightOK := end == len(haystack) || !isASCIIIdentByte(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+// IsAccountLevel403ForFailover reports whether an upstream 403 JSON error payload
+// explicitly indicates an account-, org-, subscription-, entitlement-, or billing-level
+// denial eligible for pre-commit failover and temporary account cooldown.
+// Must remain isomorphic with berth/edge `is_account_level_403` and strictly reject
+// HTML/Cloudflare WAF blocks and content/prompt/model-level 403 responses.
+func IsAccountLevel403ForFailover(body []byte) bool {
+	codes, combined, ok := extractStructured403ErrorFields(body)
+	if !ok {
+		return false
+	}
+	for _, excl := range nonAccount403ExclusionMarkers {
+		if strings.Contains(combined, excl) {
+			return false
+		}
+	}
+	for _, code := range codes {
+		if _, matched := accountLevel403ExactCodes[code]; matched {
+			return true
+		}
+	}
+	for _, marker := range accountLevel403MessageMarkers {
+		if containsIdentifierOrPhrase(combined, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxSwitchesForStatus returns the error-class differentiated cross-account switch cap (Report 02 §4.4C).

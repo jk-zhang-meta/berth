@@ -65,7 +65,9 @@ use crate::reverse_tunnel::{
     EdgeBody, ReverseTunnelClient, ReverseTunnelHub, derive_allowed_hub_node_ids,
 };
 use crate::ssrf::CompatSsrfGuard;
-use crate::usage_extract::{ExtractedUsage, UsageStreamSniffer, extract_request_meta};
+use crate::usage_extract::{
+    ExtractedUsage, UsageStreamSniffer, decompress_bounded, extract_request_meta,
+};
 use crate::wal::OutboxWal;
 
 struct MpscFrameStream {
@@ -1495,7 +1497,7 @@ impl EdgeServer {
                     && self.central.is_some()
                 {
                     if let Some(alt) = self
-                        .try_precommit_failover(&cur_claims, resp.status().as_u16())
+                        .try_precommit_failover(&cur_claims, resp.status().as_u16(), None)
                         .await
                     {
                         match alt {
@@ -1518,6 +1520,48 @@ impl EdgeServer {
                             }
                             FailoverAction::RebindRequired(rebind_resp) => return rebind_resp,
                         }
+                    }
+                }
+                if attempt == 0
+                    && resp.status() == StatusCode::FORBIDDEN
+                    && !resp.headers().contains_key(HEADER_LOCAL_LIMIT)
+                    && resp_account_matches_claim(resp.headers(), cur_claims.account_id)
+                    && self.central.is_some()
+                {
+                    match inspect_403_for_failover(resp, Some(cur_admitted)).await {
+                        Inspected403::Eligible {
+                            snippet,
+                            passthrough,
+                        } => {
+                            if let Some(alt) = self
+                                .try_precommit_failover(&cur_claims, 403, Some(&snippet))
+                                .await
+                            {
+                                match alt {
+                                    FailoverAction::Switched { token, route, claims } => {
+                                        drop(passthrough);
+                                        let next_admitted = match self.gate.admit(&token, 0).await {
+                                            Ok(a) => a,
+                                            Err(e) => return admission_error_response(&e),
+                                        };
+                                        cur_admitted = next_admitted;
+                                        cur_lease_token = token;
+                                        cur_route = route;
+                                        if let Some(c) = claims {
+                                            cur_claims = c;
+                                        }
+                                        cur_headers.remove("x-codex-turn-state");
+                                        continue;
+                                    }
+                                    FailoverAction::RebindRequired(rebind_resp) => {
+                                        drop(passthrough);
+                                        return rebind_resp;
+                                    }
+                                }
+                            }
+                            return passthrough;
+                        }
+                        Inspected403::NotEligible(passthrough) => return passthrough,
                     }
                 }
                 return resp;
@@ -1557,7 +1601,7 @@ impl EdgeServer {
                 && self.central.is_some()
             {
                 if let Some(alt) = self
-                    .try_precommit_failover(&cur_claims, status.as_u16())
+                    .try_precommit_failover(&cur_claims, status.as_u16(), None)
                     .await
                 {
                     match alt {
@@ -1587,6 +1631,49 @@ impl EdgeServer {
                 return stream_incoming_with_revocation(resp, cur_admitted);
             }
 
+            if attempt == 0
+                && status == StatusCode::FORBIDDEN
+                && !resp.headers().contains_key(HEADER_LOCAL_LIMIT)
+                && resp_account_matches_claim(resp.headers(), cur_claims.account_id)
+                && self.central.is_some()
+            {
+                match inspect_403_for_failover(resp, Some(cur_admitted)).await {
+                    Inspected403::Eligible {
+                        snippet,
+                        passthrough,
+                    } => {
+                        if let Some(alt) = self
+                            .try_precommit_failover(&cur_claims, 403, Some(&snippet))
+                            .await
+                        {
+                            match alt {
+                                FailoverAction::Switched { token, route, claims } => {
+                                    drop(passthrough);
+                                    let next_admitted = match self.gate.admit(&token, 0).await {
+                                        Ok(a) => a,
+                                        Err(e) => return admission_error_response(&e),
+                                    };
+                                    cur_admitted = next_admitted;
+                                    cur_lease_token = token;
+                                    cur_route = route;
+                                    if let Some(c) = claims {
+                                        cur_claims = c;
+                                    }
+                                    cur_headers.remove("x-codex-turn-state");
+                                    continue;
+                                }
+                                FailoverAction::RebindRequired(rebind_resp) => {
+                                    drop(passthrough);
+                                    return rebind_resp;
+                                }
+                            }
+                        }
+                        return passthrough;
+                    }
+                    Inspected403::NotEligible(passthrough) => return passthrough,
+                }
+            }
+
             return stream_incoming_with_revocation(resp, cur_admitted);
         }
         text_response(502, "tunnel dispatch exhausted retries")
@@ -1596,10 +1683,17 @@ impl EdgeServer {
         &self,
         claims: &SessionLeaseClaims,
         status_code: u16,
+        error_body: Option<&str>,
     ) -> Option<FailoverAction> {
         let central = self.central.as_ref()?;
         let (fo_code, fo_res) = central
-            .request_failover(&claims.lease_id, claims.account_id, status_code, &[])
+            .request_failover(
+                &claims.lease_id,
+                claims.account_id,
+                status_code,
+                &[],
+                error_body,
+            )
             .await
             .ok()?;
         let res = fo_res?;
@@ -3119,6 +3213,7 @@ impl EdgeServer {
             let mut sniffer =
                 UsageStreamSniffer::new_http(req_meta, is_sse, content_encoding.as_deref());
             let mut agy_unwrapper = unwrap_agy_sse.then(AntigravitySseUnwrapper::default);
+            let mut deferred_trailers: Vec<Frame<Bytes>> = Vec::new();
 
             loop {
                 let frame_opt = {
@@ -3256,9 +3351,31 @@ impl EdgeServer {
                                     break;
                                 }
                             }
+                        } else if frame.is_trailers() {
+                            if agy_unwrapper.is_some() {
+                                // Defer trailers until after buffered Antigravity SSE tail data
+                                // is flushed at EOF so frame ordering (DATA before TRAILERS) holds.
+                                deferred_trailers.push(frame);
+                            } else {
+                                let send_ok = tokio::select! {
+                                    _ = tx.closed() => false,
+                                    _ = wait_revoked(&mut cancel_rx) => false,
+                                    res = tx.send(Ok(frame)) => res.is_ok(),
+                                };
+                                if !send_ok {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    Some(Err(_)) | None => {
+                    Some(Err(err)) => {
+                        drop(body_opt.take());
+                        drop(permit_guard.take());
+                        admitted.release_grant_slot();
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                    None => {
                         // Upstream finished: drop upstream body, release account permit, AND
                         // release grant concurrency slot BEFORE flushing final Agy EOF tail!
                         drop(body_opt.take());
@@ -3289,6 +3406,16 @@ impl EdgeServer {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        for trailer_frame in deferred_trailers.drain(..) {
+                            let sent = tokio::select! {
+                                _ = tx.closed() => false,
+                                _ = wait_revoked(&mut cancel_rx) => false,
+                                res = tx.send(Ok(trailer_frame)) => res.is_ok(),
+                            };
+                            if !sent {
+                                break;
                             }
                         }
                         break;
@@ -5112,6 +5239,547 @@ pub fn apply_heartbeat_config_snapshot(
     }
 }
 
+const MAX_FAILOVER_403_INSPECT_BYTES: usize = 64 * 1024;
+const MAX_FAILOVER_403_CENTRAL_SNIPPET_BYTES: usize = 4096;
+const FAILOVER_403_COLLECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const ACCOUNT_LEVEL_403_EXACT_CODES: &[&str] = &[
+    "oauth_org_not_allowed",
+    "organization_disabled",
+    "account_suspended",
+    "account_disabled",
+    "account_banned",
+    "api_key_revoked",
+    "invalid_api_key",
+    "subscription_inactive",
+    "subscription_expired",
+    "subscription_canceled",
+    "subscription_cancelled",
+    "grok_oauth_entitlement_denied",
+    "insufficient_quota",
+    "billing_hard_limit",
+    "billing_hard_limit_reached",
+];
+
+const NON_ACCOUNT_403_EXCLUSION_MARKERS: &[&str] = &[
+    "usage policy",
+    "safety policy",
+    "content policy",
+    "content filter",
+    "moderation",
+    "access to model",
+    "access to this model",
+    "model is not allowed",
+    "model is not available",
+    "does not have access to model",
+    "not have access to the model",
+    "unsupported model",
+    "model_not_found",
+    "claude-opus",
+    "claude-sonnet",
+    "claude-haiku",
+    "gpt-4",
+    "gpt-5",
+    "o1-",
+    "o3-",
+    "insufficient scope",
+    "missing scope",
+    "read-only",
+    "ip address",
+    "region not supported",
+    "country, region, or territory not supported",
+];
+
+const ACCOUNT_LEVEL_403_MESSAGE_MARKERS: &[&str] = &[
+    "oauth_org_not_allowed",
+    "oauth authentication is currently not allowed",
+    "oauth is not allowed for this organization",
+    "does not have access to claude code",
+    "does not have an active subscription",
+    "can't use your claude subscription",
+    "plan has ended",
+    "payment is past due",
+    "subscription_inactive",
+    "subscription_expired",
+    "subscription_canceled",
+    "subscription_cancelled",
+    "subscription has ended",
+    "subscription has expired",
+    "subscription is inactive",
+    "subscription is past due",
+    "active subscription required",
+    "grok_oauth_entitlement_denied",
+    "credit balance is too low",
+    "insufficient_quota",
+    "billing_hard_limit",
+    "account_suspended",
+    "account suspended",
+    "account has been suspended",
+    "account_disabled",
+    "account has been disabled",
+    "account is disabled",
+    "organization has been disabled",
+    "organization_disabled",
+    "api_key_revoked",
+    "invalid_api_key",
+    "invalid api key",
+    "invalid x-api-key",
+    "account_banned",
+    "your account has been banned",
+];
+
+fn is_cloudflare_403_marker(text: &str) -> bool {
+    text.contains("cloudflare")
+        || text.contains("cf-ray")
+        || text.contains("attention required")
+        || text.contains("just a moment")
+        || text.contains("error 1020")
+}
+
+/// Recursive Cloudflare bot-block JSON parity with Central `containsCloudflareBotBlockCode`.
+fn contains_cloudflare_bot_block_code(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let cloudflare_error = map
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cloudflare_error") && v.as_bool() == Some(true));
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("error_name")
+                    && v.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("browser_signature_banned"))
+                {
+                    return true;
+                }
+                if cloudflare_error
+                    && (k.eq_ignore_ascii_case("code") || k.eq_ignore_ascii_case("error_code"))
+                {
+                    let is_1010 = v.as_i64() == Some(1010)
+                        || v.as_u64() == Some(1010)
+                        || v.as_f64() == Some(1010.0)
+                        || v.as_str().is_some_and(|s| s.trim() == "1010");
+                    if is_1010 {
+                        return true;
+                    }
+                }
+                if contains_cloudflare_bot_block_code(v) {
+                    return true;
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(contains_cloudflare_bot_block_code),
+        _ => false,
+    }
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_identifier_or_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[offset..].find(needle) else {
+            return false;
+        };
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_ascii_ident_byte(hb[start - 1]);
+        let right_ok = end == haystack.len() || !is_ascii_ident_byte(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn resp_account_matches_claim(headers: &HeaderMap, expected_account_id: i64) -> bool {
+    if expected_account_id <= 0 {
+        return false;
+    }
+    headers
+        .get(HEADER_ACCOUNT_ID)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|id| id == expected_account_id)
+}
+
+struct Extracted403Fields {
+    codes: Vec<String>,
+    types: Vec<String>,
+    messages: Vec<String>,
+    combined: String,
+}
+
+fn extract_structured_403_fields(body: &[u8]) -> Option<Extracted403Fields> {
+    let trimmed = body.trim_ascii();
+    if trimmed.is_empty() || trimmed[0] != b'{' {
+        return None;
+    }
+    let val = serde_json::from_slice::<serde_json::Value>(trimmed).ok()?;
+    if contains_cloudflare_bot_block_code(&val) {
+        return None;
+    }
+    let obj = val.as_object()?;
+    let mut codes = Vec::new();
+    let mut types = Vec::new();
+    let mut messages = Vec::new();
+    let mut all_fields = Vec::new();
+    let mut push_field = |v: Option<&serde_json::Value>, target: &mut Vec<String>| {
+        if let Some(s) = v.and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                let lower = t.to_ascii_lowercase();
+                all_fields.push(lower.clone());
+                target.push(lower);
+            }
+        }
+    };
+    if let Some(err_obj) = obj.get("error").and_then(|v| v.as_object()) {
+        push_field(err_obj.get("code"), &mut codes);
+        push_field(err_obj.get("type"), &mut types);
+        push_field(err_obj.get("message"), &mut messages);
+    } else {
+        push_field(obj.get("error"), &mut messages);
+    }
+    if let Some(err_obj) = obj
+        .get("response")
+        .and_then(|v| v.as_object())
+        .and_then(|r| r.get("error"))
+        .and_then(|v| v.as_object())
+    {
+        push_field(err_obj.get("code"), &mut codes);
+        push_field(err_obj.get("type"), &mut types);
+        push_field(err_obj.get("message"), &mut messages);
+    }
+    push_field(obj.get("code"), &mut codes);
+    push_field(obj.get("type"), &mut types);
+    push_field(obj.get("message"), &mut messages);
+    if all_fields.is_empty() {
+        return None;
+    }
+    let combined = all_fields.join(" | ");
+    if is_cloudflare_403_marker(&combined) {
+        return None;
+    }
+    Some(Extracted403Fields {
+        codes,
+        types,
+        messages,
+        combined,
+    })
+}
+
+/// Classifies whether an upstream 403 body is an explicit account-, org-, subscription-,
+/// entitlement-, or billing-level denial eligible for pre-commit failover.
+/// Must remain isomorphic with Central `IsAccountLevel403ForFailover`.
+fn is_account_level_403(body: &[u8]) -> bool {
+    let Some(fields) = extract_structured_403_fields(body) else {
+        return false;
+    };
+    if NON_ACCOUNT_403_EXCLUSION_MARKERS
+        .iter()
+        .any(|excl| fields.combined.contains(excl))
+    {
+        return false;
+    }
+    if fields
+        .codes
+        .iter()
+        .any(|c| ACCOUNT_LEVEL_403_EXACT_CODES.contains(&c.as_str()))
+    {
+        return true;
+    }
+    ACCOUNT_LEVEL_403_MESSAGE_MARKERS
+        .iter()
+        .any(|marker| contains_identifier_or_phrase(&fields.combined, marker))
+}
+
+fn sanitize_compact_text(s: &str) -> String {
+    s.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn slice_utf8_window(s: &str, center_start: usize, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let half = max_bytes / 2;
+    let mut start = center_start.saturating_sub(half);
+    while start > 0 && !s.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + max_bytes).min(s.len());
+    while end > start && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+/// Builds a bounded (`<= 4096` serialized bytes), guaranteed-valid JSON payload for Central's
+/// `IsAccountLevel403ForFailover` re-verification, even when the upstream 403 JSON
+/// body is between 4 KiB and 64 KiB or contains heavy JSON-escaped control characters.
+fn build_central_403_error_body(decoded: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(decoded).ok()?.trim();
+    if text.len() <= MAX_FAILOVER_403_CENTRAL_SNIPPET_BYTES {
+        return Some(text.to_owned());
+    }
+    let fields = extract_structured_403_fields(decoded)?;
+    let chosen_code = fields
+        .codes
+        .iter()
+        .find(|c| ACCOUNT_LEVEL_403_EXACT_CODES.contains(&c.as_str()))
+        .or_else(|| fields.codes.first())
+        .map(|s| sanitize_compact_text(s));
+    let chosen_type = fields
+        .types
+        .iter()
+        .find(|t| {
+            ACCOUNT_LEVEL_403_MESSAGE_MARKERS
+                .iter()
+                .any(|m| contains_identifier_or_phrase(t, m))
+        })
+        .or_else(|| fields.types.first())
+        .map(|s| sanitize_compact_text(s));
+    let raw_joined = sanitize_compact_text(&fields.messages.join(" | "));
+    let marker_offset = ACCOUNT_LEVEL_403_MESSAGE_MARKERS
+        .iter()
+        .find_map(|m| {
+            let mut off = 0usize;
+            while off + m.len() <= raw_joined.len() {
+                let rel = raw_joined[off..].find(m)?;
+                let st = off + rel;
+                let en = st + m.len();
+                let hb = raw_joined.as_bytes();
+                if (st == 0 || !is_ascii_ident_byte(hb[st - 1]))
+                    && (en == raw_joined.len() || !is_ascii_ident_byte(hb[en]))
+                {
+                    return Some(st);
+                }
+                off = st + 1;
+            }
+            None
+        })
+        .unwrap_or(0);
+
+    let mut msg_budget = 1024usize;
+    loop {
+        let mut err_map = serde_json::Map::new();
+        if let Some(ref code) = chosen_code {
+            err_map.insert(
+                "code".into(),
+                serde_json::Value::String(slice_utf8_window(code, 0, 128).to_owned()),
+            );
+        }
+        if let Some(ref typ) = chosen_type {
+            err_map.insert(
+                "type".into(),
+                serde_json::Value::String(slice_utf8_window(typ, 0, 128).to_owned()),
+            );
+        }
+        if !raw_joined.is_empty() && msg_budget > 0 {
+            err_map.insert(
+                "message".into(),
+                serde_json::Value::String(
+                    slice_utf8_window(&raw_joined, marker_offset, msg_budget).to_owned(),
+                ),
+            );
+        }
+        let serialized = serde_json::to_string(&serde_json::json!({ "error": err_map })).ok()?;
+        if serialized.len() <= MAX_FAILOVER_403_CENTRAL_SNIPPET_BYTES {
+            return is_account_level_403(serialized.as_bytes()).then_some(serialized);
+        }
+        if msg_budget == 0 {
+            return None;
+        }
+        msg_budget /= 2;
+    }
+}
+
+enum Inspected403 {
+    Eligible {
+        snippet: String,
+        passthrough: Response<EdgeBody>,
+    },
+    NotEligible(Response<EdgeBody>),
+}
+
+fn rebuild_streamed_passthrough<B>(
+    parts: http::response::Parts,
+    prefix: Vec<u8>,
+    buffered_frames: Vec<Frame<Bytes>>,
+    terminal_err: Option<hyper::Error>,
+    body: Option<B>,
+    admitted: Option<AdmittedStream>,
+) -> Response<EdgeBody>
+where
+    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+{
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+    tokio::spawn(async move {
+        let mut body_opt = body;
+        let mut cancel_rx = admitted.as_ref().map(|a| a.cancel_receiver());
+        if !prefix.is_empty() && tx.send(Ok(Frame::data(Bytes::from(prefix)))).await.is_err() {
+            drop(body_opt.take());
+            drop(admitted);
+            return;
+        }
+        for frame in buffered_frames {
+            if tx.send(Ok(frame)).await.is_err() {
+                drop(body_opt.take());
+                drop(admitted);
+                return;
+            }
+        }
+        if let Some(err) = terminal_err {
+            let _ = tx.send(Err(err)).await;
+            drop(body_opt.take());
+            drop(admitted);
+            return;
+        }
+        loop {
+            let frame_opt = {
+                let Some(ref mut b) = body_opt else {
+                    break;
+                };
+                if let Some(ref mut crx) = cancel_rx {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        _ = wait_revoked(crx) => {
+                            drop(body_opt.take());
+                            break;
+                        }
+                        f = b.frame() => f,
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        f = b.frame() => f,
+                    }
+                }
+            };
+            match frame_opt {
+                Some(Ok(frame)) => {
+                    if tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(err)) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+                None => break,
+            }
+        }
+        drop(body_opt.take());
+        drop(admitted);
+    });
+    Response::from_parts(parts, channel_body(rx))
+}
+
+async fn inspect_403_for_failover<B>(
+    resp: Response<B>,
+    admitted: Option<AdmittedStream>,
+) -> Inspected403
+where
+    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+{
+    let (parts, mut body) = resp.into_parts();
+    let mut buf = Vec::new();
+    let mut trailers = Vec::new();
+    let deadline = tokio::time::Instant::now() + FAILOVER_403_COLLECT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Inspected403::NotEligible(rebuild_streamed_passthrough(
+                parts,
+                buf,
+                trailers,
+                None,
+                Some(body),
+                admitted,
+            ));
+        }
+        match tokio::time::timeout(remaining, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if buf.len().saturating_add(data.len()) > MAX_FAILOVER_403_INSPECT_BYTES {
+                        let mut extra = trailers;
+                        extra.push(frame);
+                        return Inspected403::NotEligible(rebuild_streamed_passthrough(
+                            parts,
+                            buf,
+                            extra,
+                            None,
+                            Some(body),
+                            admitted,
+                        ));
+                    }
+                    buf.extend_from_slice(data);
+                } else if frame.is_trailers() {
+                    trailers.push(frame);
+                }
+            }
+            Ok(None) => break,
+            Ok(Some(Err(err))) => {
+                return Inspected403::NotEligible(rebuild_streamed_passthrough::<B>(
+                    parts,
+                    buf,
+                    trailers,
+                    Some(err),
+                    None,
+                    admitted,
+                ));
+            }
+            Err(_) => {
+                return Inspected403::NotEligible(rebuild_streamed_passthrough(
+                    parts,
+                    buf,
+                    trailers,
+                    None,
+                    Some(body),
+                    admitted,
+                ));
+            }
+        }
+    }
+
+    let raw_bytes = Bytes::from(buf);
+    let content_encoding = parts
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let decoded_opt = decompress_bounded(
+        &raw_bytes,
+        content_encoding.as_deref(),
+        MAX_FAILOVER_403_INSPECT_BYTES,
+    );
+    let passthrough = if trailers.is_empty() {
+        Response::from_parts(parts, full_body(raw_bytes))
+    } else {
+        rebuild_streamed_passthrough::<B>(parts, raw_bytes.to_vec(), trailers, None, None, None)
+    };
+
+    if let Some(decoded) = decoded_opt
+        && is_account_level_403(&decoded)
+        && let Some(snippet) = build_central_403_error_body(&decoded)
+    {
+        return Inspected403::Eligible {
+            snippet,
+            passthrough,
+        };
+    }
+
+    Inspected403::NotEligible(passthrough)
+}
+
 /// Converts a Central `409 cage_rebind_required` failover reply into a client-facing
 /// `FailoverAction::RebindRequired` ONLY when Central actually offers an alternative
 /// cross-cohort target (`recommended_cohort.is_some()`). When no healthy alternative
@@ -5153,6 +5821,165 @@ mod failover_tests {
             recommended_cohort: None,
         };
         assert!(build_rebind_failover_action(&res).is_none());
+    }
+
+    #[test]
+    fn is_account_level_403_matches_subscription_org_errors_and_rejects_waf_and_content() {
+        let positives = [
+            br#"{"type":"error","error":{"type":"permission_error","code":"oauth_org_not_allowed","message":"OAuth authentication is currently not allowed for this organization."}}"#.as_slice(),
+            br#"{"error":{"type":"permission_error","message":"Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due"}}"#.as_slice(),
+            br#"{"error":{"message":"Your organization has been disabled"}}"#.as_slice(),
+            br#"{"error":{"code":"insufficient_quota","message":"Your credit balance is too low"}}"#.as_slice(),
+            br#"{"error":{"code":"grok_oauth_entitlement_denied","message":"denied"}}"#.as_slice(),
+            br#"{"error":{"code":"account_suspended","message":"account suspended"}}"#.as_slice(),
+            br#"{"error":{"message":"Your account has been suspended"}}"#.as_slice(),
+            br#"{"error":{"code":"account_disabled","message":"Account disabled"}}"#.as_slice(),
+        ];
+        for body in positives {
+            assert!(
+                is_account_level_403(body),
+                "expected positive match for {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let negatives = [
+            b"".as_slice(),
+            b"<html><head><title>Attention Required! | Cloudflare</title></head><body>cf-ray</body></html>".as_slice(),
+            br#"{"error":{"code":"account_suspended","message":"Attention Required! Cloudflare cf-ray"}}"#.as_slice(),
+            br#"{"error":{"code":"account_suspended","message":"This prompt violates our usage policy."}}"#.as_slice(),
+            br#"{"error":{"code":"permission_error","message":"not_account_disabled"}}"#.as_slice(),
+            br#"{"error":{"cloudflare_error":true,"code":1010,"message":"account_suspended"}}"#.as_slice(),
+            br#"{"type":"error","error":{"type":"permission_error","message":"This prompt violates our usage policy."}}"#.as_slice(),
+            br#"{"type":"error","error":{"type":"permission_error","message":"This model is not allowed for this organization"}}"#.as_slice(),
+            br#"{"type":"error","error":{"type":"permission_error","message":"Your organization does not have access to claude-opus-4-6"}}"#.as_slice(),
+            br#"{"type":"error","error":{"type":"permission_error","message":"Your account has been denied access to this model"}}"#.as_slice(),
+            br#"{"note":"oauth_org_not_allowed in non-error field"}"#.as_slice(),
+            b"not-valid-json oauth_org_not_allowed".as_slice(),
+        ];
+        for body in negatives {
+            assert!(
+                !is_account_level_403(body),
+                "expected negative match for {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        // Large valid JSON with control chars AND qualifying marker far past offset 2048 MUST
+        // yield valid JSON <= 4096 bytes that STILL passes is_account_level_403!
+        let large_json = serde_json::json!({
+            "error": {
+                "type": "permission_error",
+                "message": format!("{} subscription has expired {}", "\x01".repeat(2500), "y".repeat(2500))
+            }
+        })
+        .to_string();
+        assert!(large_json.len() > 4096);
+        let snippet = build_central_403_error_body(large_json.as_bytes()).unwrap();
+        assert!(snippet.len() <= MAX_FAILOVER_403_CENTRAL_SNIPPET_BYTES);
+        assert!(serde_json::from_str::<serde_json::Value>(&snippet).is_ok());
+        assert!(is_account_level_403(snippet.as_bytes()));
+
+        // Large JSON where qualifying marker appears ONLY in secondary top-level `type` field
+        // MUST preserve that qualifying type in the compact Central snippet!
+        let large_secondary_type = serde_json::json!({
+            "type": "account_suspended",
+            "error": {
+                "type": "permission_error",
+                "message": "z".repeat(5000)
+            }
+        })
+        .to_string();
+        assert!(large_secondary_type.len() > 4096);
+        let snippet2 = build_central_403_error_body(large_secondary_type.as_bytes()).unwrap();
+        assert!(snippet2.len() <= MAX_FAILOVER_403_CENTRAL_SNIPPET_BYTES);
+        assert!(is_account_level_403(snippet2.as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn inspect_403_handles_gzip_json_corrupt_compression_and_preserves_original_response_verbatim() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let json_body = br#"{"type":"error","error":{"type":"permission_error","code":"oauth_org_not_allowed","message":"OAuth authentication is currently not allowed for this organization."}}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(json_body).unwrap();
+        let gzipped = enc.finish().unwrap();
+
+        let resp = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .header(HEADER_ACCOUNT_ID, "26")
+            .body(full_body(gzipped.clone()))
+            .unwrap();
+
+        match inspect_403_for_failover(resp, None).await {
+            Inspected403::Eligible {
+                snippet,
+                passthrough,
+            } => {
+                assert!(snippet.contains("oauth_org_not_allowed"));
+                assert_eq!(passthrough.status(), StatusCode::FORBIDDEN);
+                assert_eq!(
+                    passthrough
+                        .headers()
+                        .get(http::header::CONTENT_ENCODING)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("gzip")
+                );
+                let out_bytes = passthrough.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(out_bytes.as_ref(), gzipped.as_slice());
+            }
+            Inspected403::NotEligible(_) => panic!("expected gzipped oauth_org_not_allowed 403 to be eligible"),
+        }
+
+        // Corrupt gzip CRC (last 4 bytes flipped) MUST be rejected as NotEligible (P1-10)
+        // while preserving raw bytes verbatim!
+        let mut corrupt_gz = gzipped.clone();
+        let len = corrupt_gz.len();
+        corrupt_gz[len - 5] ^= 0xFF;
+        let corrupt_resp = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .header(HEADER_ACCOUNT_ID, "26")
+            .body(full_body(corrupt_gz.clone()))
+            .unwrap();
+        match inspect_403_for_failover(corrupt_resp, None).await {
+            Inspected403::NotEligible(passthrough) => {
+                let out_bytes = passthrough.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(out_bytes.as_ref(), corrupt_gz.as_slice());
+            }
+            Inspected403::Eligible { .. } => {
+                panic!("corrupt gzip CRC must never trigger 403 failover")
+            }
+        }
+
+        // Account header mismatch check (P2-3).
+        let mut h_match = HeaderMap::new();
+        h_match.insert(HEADER_ACCOUNT_ID, HeaderValue::from_static("26"));
+        assert!(resp_account_matches_claim(&h_match, 26));
+        assert!(!resp_account_matches_claim(&h_match, 30));
+
+        // Non-account 403 (>64 KiB HTML WAF page) MUST NOT truncate and MUST be NotEligible.
+        let huge_html = format!("<html><body>{}</body></html>", "A".repeat(80 * 1024));
+        let waf_resp = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(http::header::CONTENT_TYPE, "text/html")
+            .header(HEADER_ACCOUNT_ID, "26")
+            .body(full_body(huge_html.clone()))
+            .unwrap();
+        match inspect_403_for_failover(waf_resp, None).await {
+            Inspected403::NotEligible(passthrough) => {
+                assert_eq!(passthrough.status(), StatusCode::FORBIDDEN);
+                let out_bytes = passthrough.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(out_bytes.len(), huge_html.len());
+                assert_eq!(out_bytes.as_ref(), huge_html.as_bytes());
+            }
+            Inspected403::Eligible { .. } => panic!("huge HTML WAF 403 must never be eligible"),
+        }
     }
 
     #[test]

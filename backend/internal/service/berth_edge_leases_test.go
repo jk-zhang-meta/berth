@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -357,4 +358,340 @@ func TestBerthEdgeLeaseService_RenewAllowsSignedBRT2HubHandoffAndRejectsLegacyDi
 	require.NoError(t, leaseStore.InsertLease(ctx, legacyRec))
 	_, err = leaseSvc.RenewLease(ctx, 42, legacyRec.LeaseID)
 	require.ErrorIs(t, err, ErrEdgeLeaseRevoked)
+}
+
+type failover403TrackingStore struct {
+	*MemoryEdgeLeaseStore
+	candidates     []FailoverCandidate
+	cooldownUntil  map[int64]time.Time
+	cooldownReason map[int64]string
+	cooldownErr    error
+	cageOverrides  map[int64]struct {
+		tz, cc, locale string
+	}
+	mu sync.Mutex
+}
+
+func (f *failover403TrackingStore) ListAuthorizedFailoverCandidates(_ context.Context, _, _ int64, _ string, excludeAccountID int64) ([]FailoverCandidate, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	var out []FailoverCandidate
+	for _, c := range f.candidates {
+		if c.AccountID == excludeAccountID {
+			continue
+		}
+		if until, ok := f.cooldownUntil[c.AccountID]; ok && now.Before(until) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func (f *failover403TrackingStore) SetAccountTempUnschedulable(_ context.Context, accountID int64, until time.Time, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cooldownErr != nil {
+		return f.cooldownErr
+	}
+	if f.cooldownUntil == nil {
+		f.cooldownUntil = make(map[int64]time.Time)
+	}
+	if f.cooldownReason == nil {
+		f.cooldownReason = make(map[int64]string)
+	}
+	if existing, ok := f.cooldownUntil[accountID]; !ok || existing.Before(until) {
+		f.cooldownUntil[accountID] = until
+		f.cooldownReason[accountID] = reason
+	}
+	return nil
+}
+
+func (f *failover403TrackingStore) ResolveAccountCageState(_ context.Context, accountID int64) (int64, int64, string, string, string, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ov, ok := f.cageOverrides[accountID]; ok {
+		return accountID, 1, CageGateStateOpen, ov.tz, ov.cc, ov.locale, true, nil
+	}
+	return 0, 0, "", "", "", "", false, nil
+}
+
+func TestIsAccountLevel403ForFailover(t *testing.T) {
+	positives := []string{
+		`{"type":"error","error":{"type":"permission_error","code":"oauth_org_not_allowed","message":"OAuth authentication is currently not allowed for this organization."}}`,
+		`{"error":{"type":"permission_error","message":"Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due"}}`,
+		`{"error":{"message":"Your organization has been disabled"}}`,
+		`{"error":{"code":"insufficient_quota","message":"Your credit balance is too low to access the Anthropic API."}}`,
+		`{"error":{"code":"grok_oauth_entitlement_denied","message":"entitlement denied"}}`,
+		`{"error":{"code":"account_suspended","message":"account suspended"}}`,
+		`{"error":{"message":"Your account has been suspended"}}`,
+		`{"error":{"code":"account_disabled","message":"Account disabled"}}`,
+	}
+	for _, body := range positives {
+		require.True(t, IsAccountLevel403ForFailover([]byte(body)), "expected positive match for %s", body)
+	}
+
+	negatives := []string{
+		``,
+		`<html><head><title>Attention Required! | Cloudflare</title></head><body>cf-ray</body></html>`,
+		`{"error":{"code":"account_suspended","message":"Attention Required! Cloudflare cf-ray"}}`,
+		`{"error":{"code":"account_suspended","message":"This prompt violates our usage policy."}}`,
+		`{"error":{"code":"permission_error","message":"not_account_disabled"}}`,
+		`{"error":{"cloudflare_error":true,"code":1010,"message":"account_suspended"}}`,
+		`{"type":"error","error":{"type":"permission_error","message":"This prompt violates our usage policy."}}`,
+		`{"type":"error","error":{"type":"permission_error","message":"This model is not allowed for this organization"}}`,
+		`{"type":"error","error":{"type":"permission_error","message":"Your organization does not have access to claude-opus-4-6"}}`,
+		`{"type":"error","error":{"type":"permission_error","message":"Your account has been denied access to this model"}}`,
+		`{"note":"oauth_org_not_allowed mentioned in non-error field"}`,
+		`not-valid-json oauth_org_not_allowed`,
+	}
+	for _, body := range negatives {
+		require.False(t, IsAccountLevel403ForFailover([]byte(body)), "expected negative match for %s", body)
+	}
+}
+
+func TestBerthEdgeLeaseService_CoordinateFailover403AccountLevelAndBlastRadius(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, kid, err := LoadOrGenerateEdgeSigningKey("", filepath.Join(t.TempDir(), "k403.pem"))
+	require.NoError(t, err)
+
+	revSeq := int64(1)
+	zoneStore := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	grantStore := NewMemoryLandingGrantStore(zoneStore, &revSeq)
+	grantSvc := NewBerthLandingGrantServiceWithStore(grantStore)
+	trackStore := &failover403TrackingStore{MemoryEdgeLeaseStore: NewMemoryEdgeLeaseStore(&revSeq)}
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(trackStore, zoneSvc, grantSvc, pub, priv, kid)
+
+	zones, err := zoneSvc.ListZones(ctx)
+	require.NoError(t, err)
+	zoneBySlug := map[string]int64{}
+	for _, z := range zones {
+		zoneBySlug[z.Slug] = z.ID
+	}
+	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "relay-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.2.0.1:9443", Status: EdgeNodeStatusActive})
+	require.NoError(t, err)
+	sg1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.1.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
+	require.NoError(t, err)
+	sg2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.1.2:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
+	require.NoError(t, err)
+	us1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "us-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.2.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8"})
+	require.NoError(t, err)
+	for _, dst := range []*EdgeNode{sg1, sg2, us1} {
+		_, err = zoneSvc.CreateLink(ctx, ServerLink{SrcNodeID: relay.ID, DstNodeID: dst.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 10, RTTMs: 20, Enabled: true})
+		require.NoError(t, err)
+	}
+
+	gSG1, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: sg1.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	gSG2, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: sg2.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	gUS1, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: us1.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+
+	oauth403 := `{"type":"error","error":{"type":"permission_error","code":"oauth_org_not_allowed","message":"OAuth authentication is currently not allowed for this organization."}}`
+
+	// 1. Non-account 403 (content/WAF) MUST return not_eligible with ZERO cooldown.
+	l1, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 301, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.candidates = []FailoverCandidate{
+		{AccountID: 30, CageID: 30, CageEpoch: 1, GrantID: gUS1.ID, LandingNodeID: us1.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US", CohortLocale: "en_US.UTF-8"},
+	}
+	notElig, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID:         l1.LeaseID,
+		FailedAccountID: 26,
+		StatusCode:      403,
+		ErrorBody:       `{"error":{"type":"permission_error","message":"This prompt violates usage policy"}}`,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "not_eligible", notElig.Action)
+	require.Empty(t, trackStore.cooldownUntil)
+
+	// 2. Account-level 403 with cross-cohort Account 30 cools down Account 26 and returns cage_rebind_required!
+	//    Rebind offer alone MUST NOT burn switch budget before the replacement lease is actually minted.
+	foRebind, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID:         l1.LeaseID,
+		FailedAccountID: 26,
+		StatusCode:      403,
+		ErrorBody:       oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "cage_rebind_required", foRebind.Action)
+	require.NotNil(t, foRebind.RecommendedCohort)
+	require.Equal(t, int64(30), foRebind.RecommendedCohort.AccountID)
+	require.Contains(t, trackStore.cooldownUntil, int64(26))
+	require.Contains(t, trackStore.cooldownReason[26], "oauth_org_not_allowed")
+
+	// Before MintLease completes rebind on Account 30, retrying failover on l1 still returns the offer (budget unspent!).
+	foRebindRetry, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID:         l1.LeaseID,
+		FailedAccountID: 26,
+		StatusCode:      403,
+		ErrorBody:       oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "cage_rebind_required", foRebindRetry.Action)
+
+	// 3. Once MintLease actually mints the rebound lease on Account 30 in session 301, the switch budget
+	//    is consumed, so a subsequent 403 on Account 30 hits blast-radius cap (max 1 switch)!
+	l2, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 301, Platform: "anthropic",
+		AccountID: 30, CageID: 30, CageEpoch: 1, GrantID: gUS1.ID, LandingNodeID: us1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.candidates = []FailoverCandidate{
+		{AccountID: 31, CageID: 31, CageEpoch: 1, GrantID: gSG2.ID, LandingNodeID: sg2.ID, CohortTimezone: "Asia/Singapore", CohortCountryCode: "SG", CohortLocale: "en_SG.UTF-8"},
+	}
+	capped, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID:         l2.LeaseID,
+		FailedAccountID: 30,
+		StatusCode:      403,
+		ErrorBody:       oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "blast_radius_capped", capped.Action)
+	require.NotContains(t, trackStore.cooldownUntil, int64(30))
+
+	// 4. Same-cohort account-level 403 switches transparently in a fresh session (302),
+	//    AND concurrent duplicate 403 reports on the SAME lease allow strictly ONE switch (P1-5)!
+	l3, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 302, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.candidates = []FailoverCandidate{
+		{AccountID: 29, CageID: 29, CageEpoch: 1, GrantID: gSG2.ID, LandingNodeID: sg2.ID, CohortTimezone: "Asia/Singapore", CohortCountryCode: "SG", CohortLocale: "en_SG.UTF-8"},
+	}
+	var wg sync.WaitGroup
+	results := make([]*EdgeFailoverResponse, 2)
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+				LeaseID:         l3.LeaseID,
+				FailedAccountID: 26,
+				StatusCode:      403,
+				ErrorBody:       oauth403,
+			})
+		}(i)
+	}
+	wg.Wait()
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	actions := []string{results[0].Action, results[1].Action}
+	require.ElementsMatch(t, []string{"switched", "blast_radius_capped"}, actions)
+
+	// 5. Standalone lease lineage WITHOUT WorkSessionID (WorkSessionID == 0, P1-5):
+	//    1st switch returns replacement lease -> 2nd 403 on replacement lease is blast_radius_capped!
+	lZeroWS, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 0, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.candidates = []FailoverCandidate{
+		{AccountID: 29, CageID: 29, CageEpoch: 1, GrantID: gSG2.ID, LandingNodeID: sg2.ID, CohortTimezone: "Asia/Singapore", CohortCountryCode: "SG", CohortLocale: "en_SG.UTF-8"},
+		{AccountID: 30, CageID: 30, CageEpoch: 1, GrantID: gUS1.ID, LandingNodeID: us1.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US", CohortLocale: "en_US.UTF-8"},
+	}
+	foZero1, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID: lZeroWS.LeaseID, FailedAccountID: 26, StatusCode: 403, ErrorBody: oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "switched", foZero1.Action)
+	require.NotNil(t, foZero1.Lease)
+	foZero2, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID: foZero1.Lease.LeaseID, FailedAccountID: 29, StatusCode: 403, ErrorBody: oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "blast_radius_capped", foZero2.Action)
+
+	// 6. Conflicting candidate vs authoritative cage cohort (P0-1) MUST NEVER silently switch!
+	lP0, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 304, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.cageOverrides = map[int64]struct{ tz, cc, locale string }{
+		29: {tz: "America/Chicago", cc: "US", locale: "en_US.UTF-8"},
+	}
+	trackStore.candidates = []FailoverCandidate{
+		// Candidate claims SG, but authoritative account_cages resolves to America/Chicago / US!
+		{AccountID: 29, CageID: 29, CageEpoch: 1, GrantID: gSG2.ID, LandingNodeID: sg2.ID, CohortTimezone: "Asia/Singapore", CohortCountryCode: "SG", CohortLocale: "en_SG.UTF-8"},
+	}
+	foConflict, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID: lP0.LeaseID, FailedAccountID: 26, StatusCode: 403, ErrorBody: oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "cage_rebind_required", foConflict.Action)
+	require.Nil(t, foConflict.Lease)
+	require.NotNil(t, foConflict.RecommendedCohort)
+	require.Equal(t, "America/Chicago", foConflict.RecommendedCohort.CohortTimezone)
+	require.Equal(t, "US", foConflict.RecommendedCohort.CohortCountryCode)
+	trackStore.cageOverrides = nil
+
+	// 6b. Conflicting candidate vs fresh landing node metadata when cage row is ABSENT (P0-1):
+	//     Candidate claims SG on us1 (whose fresh landingNode exit metadata is America/Chicago/US),
+	//     MintLease MUST use fresh landingNode cohort (NOT stale candidate fields) and reject silent switch!
+	lP0b, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 306, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.candidates = []FailoverCandidate{
+		{AccountID: 30, CageID: 30, CageEpoch: 1, GrantID: gUS1.ID, LandingNodeID: us1.ID, CohortTimezone: "Asia/Singapore", CohortCountryCode: "SG", CohortLocale: "en_SG.UTF-8"},
+	}
+	foLandingConflict, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID: lP0b.LeaseID, FailedAccountID: 26, StatusCode: 403, ErrorBody: oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "cage_rebind_required", foLandingConflict.Action)
+	require.Nil(t, foLandingConflict.Lease)
+	require.NotNil(t, foLandingConflict.RecommendedCohort)
+	require.Equal(t, "America/Chicago", foLandingConflict.RecommendedCohort.CohortTimezone)
+	require.Equal(t, "US", foLandingConflict.RecommendedCohort.CohortCountryCode)
+
+	// 7. Account-level 403 with NO remaining candidates returns no_candidate AND does NOT burn switch budget!
+	l4, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 303, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.candidates = nil
+	noCand, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID:         l4.LeaseID,
+		FailedAccountID: 26,
+		StatusCode:      403,
+		ErrorBody:       oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "no_candidate", noCand.Action)
+	require.Nil(t, noCand.RecommendedCohort)
+
+	// Once a candidate appears in session 303, switch still succeeds because no_candidate did not burn the cap!
+	trackStore.candidates = []FailoverCandidate{
+		{AccountID: 29, CageID: 29, CageEpoch: 1, GrantID: gSG2.ID, LandingNodeID: sg2.ID, CohortTimezone: "Asia/Singapore", CohortCountryCode: "SG", CohortLocale: "en_SG.UTF-8"},
+	}
+	foAfterNoCand, err := leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID: l4.LeaseID, FailedAccountID: 26, StatusCode: 403, ErrorBody: oauth403,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "switched", foAfterNoCand.Action)
+
+	// 8. Cooldown persistence failure (P1-9) fails closed and returns error without silently switching!
+	lErr, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, APIKeyID: 9, WorkSessionID: 305, Platform: "anthropic",
+		AccountID: 26, CageID: 26, CageEpoch: 1, GrantID: gSG1.ID, LandingNodeID: sg1.ID,
+	})
+	require.NoError(t, err)
+	trackStore.cooldownErr = ErrEdgeLeaseInvalid
+	_, err = leaseSvc.CoordinateFailover(ctx, EdgeFailoverRequest{
+		LeaseID: lErr.LeaseID, FailedAccountID: 26, StatusCode: 403, ErrorBody: oauth403,
+	})
+	require.Error(t, err)
+	trackStore.cooldownErr = nil
 }

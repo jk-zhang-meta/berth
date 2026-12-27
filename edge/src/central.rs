@@ -642,13 +642,23 @@ impl CentralClient {
         failed_account_id: i64,
         status_code: u16,
         candidates: &[FailoverCandidateDto],
+        error_body: Option<&str>,
     ) -> Result<(u16, Option<FailoverResult>)> {
-        let body = serde_json::to_vec(&serde_json::json!({
+        let mut payload = serde_json::json!({
             "lease_id": lease_id,
             "failed_account_id": failed_account_id,
             "status_code": status_code,
             "candidates": candidates,
-        }))?;
+        });
+        if let Some(err_body) = error_body.filter(|s| !s.trim().is_empty())
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "error_body".into(),
+                serde_json::Value::String(err_body.to_owned()),
+            );
+        }
+        let body = serde_json::to_vec(&payload)?;
         let (code, raw) = self
             .do_signed_json(
                 &self.http,

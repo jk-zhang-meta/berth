@@ -61,6 +61,32 @@ enum TapDecoder {
 }
 
 impl TapDecoder {
+    fn from_content_encoding(content_encoding: Option<&str>, max_bytes: usize) -> Result<Option<Self>, ()> {
+        let enc = content_encoding
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        match enc.as_deref() {
+            None | Some("identity") => Ok(None),
+            Some("gzip") | Some("x-gzip") => Ok(Some(TapDecoder::Gzip(
+                flate2::write::GzDecoder::new(BoundedTapSink::new(max_bytes)),
+            ))),
+            Some("deflate") => Ok(Some(TapDecoder::Deflate(
+                flate2::write::ZlibDecoder::new(BoundedTapSink::new(max_bytes)),
+            ))),
+            Some("br") => Ok(Some(TapDecoder::Brotli(Box::new(
+                brotli::DecompressorWriter::new(BoundedTapSink::new(max_bytes), 4096),
+            )))),
+            Some("zstd") => {
+                let mut dec = zstd::stream::write::Decoder::new(BoundedTapSink::new(max_bytes))
+                    .map_err(|_| ())?;
+                dec.window_log_max(24).map_err(|_| ())?;
+                Ok(Some(TapDecoder::Zstd(Box::new(dec))))
+            }
+            Some(_) => Err(()),
+        }
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, ()> {
         match self {
             TapDecoder::Gzip(d) => {
@@ -91,14 +117,44 @@ impl TapDecoder {
     }
 
     fn finish(self) -> Vec<u8> {
+        self.finish_checked().unwrap_or_default()
+    }
+
+    fn finish_checked(self) -> Result<Vec<u8>, ()> {
         match self {
-            TapDecoder::Gzip(d) => d.finish().map(|mut s| s.take_bytes()).unwrap_or_default(),
-            TapDecoder::Deflate(d) => d.finish().map(|mut s| s.take_bytes()).unwrap_or_default(),
-            TapDecoder::Brotli(d) => match d.into_inner() {
-                Ok(mut s) | Err(mut s) => s.take_bytes(),
-            },
-            TapDecoder::Zstd(d) => (*d).finish().map(|mut s| s.take_bytes()).unwrap_or_default(),
+            TapDecoder::Gzip(d) => d.finish().map(|mut s| s.take_bytes()).map_err(|_| ()),
+            TapDecoder::Deflate(d) => d.finish().map(|mut s| s.take_bytes()).map_err(|_| ()),
+            TapDecoder::Brotli(mut d) => {
+                d.close().map_err(|_| ())?;
+                d.into_inner()
+                    .map(|mut s| s.take_bytes())
+                    .map_err(|_| ())
+            }
+            TapDecoder::Zstd(d) => (*d).finish().map(|mut s| s.take_bytes()).map_err(|_| ()),
         }
+    }
+}
+
+/// Bounded one-shot response body decompression for read-only error inspection.
+/// Returns `None` on unsupported Content-Encoding, corrupt/truncated payload,
+/// checksum mismatch, or if the decompressed output exceeds `max_bytes`.
+pub fn decompress_bounded(
+    raw: &[u8],
+    content_encoding: Option<&str>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    match TapDecoder::from_content_encoding(content_encoding, max_bytes) {
+        Ok(None) => (raw.len() <= max_bytes).then(|| raw.to_vec()),
+        Ok(Some(mut dec)) => {
+            let mut out = dec.feed(raw).ok()?;
+            let tail = dec.finish_checked().ok()?;
+            if out.len().saturating_add(tail.len()) > max_bytes {
+                return None;
+            }
+            out.extend_from_slice(&tail);
+            Some(out)
+        }
+        Err(()) => None,
     }
 }
 
@@ -181,49 +237,13 @@ pub struct UsageStreamSniffer {
 
 impl UsageStreamSniffer {
     pub fn new_http(meta: RequestMeta, is_sse: bool, content_encoding: Option<&str>) -> Self {
-        let enc = content_encoding
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
-        let (disabled, decoder) = match enc.as_deref() {
-            None | Some("identity") => (false, None),
-            Some("gzip") | Some("x-gzip") => (
-                false,
-                Some(TapDecoder::Gzip(flate2::write::GzDecoder::new(
-                    BoundedTapSink::new(MAX_DECOMPRESSED_TAP_BYTES),
-                ))),
-            ),
-            Some("deflate") => (
-                false,
-                Some(TapDecoder::Deflate(flate2::write::ZlibDecoder::new(
-                    BoundedTapSink::new(MAX_DECOMPRESSED_TAP_BYTES),
-                ))),
-            ),
-            Some("br") => (
-                false,
-                Some(TapDecoder::Brotli(Box::new(
-                    brotli::DecompressorWriter::new(
-                        BoundedTapSink::new(MAX_DECOMPRESSED_TAP_BYTES),
-                        4096,
-                    ),
-                ))),
-            ),
-            Some("zstd") => match zstd::stream::write::Decoder::new(BoundedTapSink::new(
-                MAX_DECOMPRESSED_TAP_BYTES,
-            )) {
-                Ok(mut dec) => {
-                    if dec.window_log_max(24).is_ok() {
-                        (false, Some(TapDecoder::Zstd(Box::new(dec))))
-                    } else {
-                        (true, None)
-                    }
-                }
-                Err(_) => (true, None),
-            },
-            // Unknown or stacked Content-Encoding: gracefully skip sniffing without
-            // disturbing wire forwarding.
-            Some(_) => (true, None),
-        };
+        let (disabled, decoder) =
+            match TapDecoder::from_content_encoding(content_encoding, MAX_DECOMPRESSED_TAP_BYTES) {
+                Ok(dec) => (false, dec),
+                // Unknown or stacked Content-Encoding: gracefully skip sniffing without
+                // disturbing wire forwarding.
+                Err(()) => (true, None),
+            };
         Self {
             model: meta.model,
             stream: meta.stream || is_sse,
@@ -804,5 +824,61 @@ mod tests {
         assert_eq!(u_hi.model, "fallback-model");
         assert_eq!(u_hi.input_tokens, 0);
         assert_eq!(u_hi.output_tokens, 0);
+    }
+
+    #[test]
+    fn decompress_bounded_verifies_all_four_encodings_and_rejects_corrupt_or_truncated_streams() {
+        let payload = br#"{"error":{"code":"oauth_org_not_allowed","message":"OAuth authentication is currently not allowed for this organization."}}"#;
+
+        // 1. gzip: valid, corrupt CRC, truncated, over-limit
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(payload).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(
+            decompress_bounded(&gz_bytes, Some("gzip"), 4096).as_deref(),
+            Some(payload.as_slice())
+        );
+        let mut gz_bad_crc = gz_bytes.clone();
+        let n = gz_bad_crc.len();
+        gz_bad_crc[n - 5] ^= 0xFF;
+        assert!(decompress_bounded(&gz_bad_crc, Some("gzip"), 4096).is_none());
+        assert!(decompress_bounded(&gz_bytes[..gz_bytes.len() - 4], Some("gzip"), 4096).is_none());
+        assert!(decompress_bounded(&gz_bytes, Some("gzip"), 16).is_none());
+
+        // 2. deflate (zlib): valid, corrupt Adler-32, truncated
+        let mut zl = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zl.write_all(payload).unwrap();
+        let zl_bytes = zl.finish().unwrap();
+        assert_eq!(
+            decompress_bounded(&zl_bytes, Some("deflate"), 4096).as_deref(),
+            Some(payload.as_slice())
+        );
+        let mut zl_bad = zl_bytes.clone();
+        *zl_bad.last_mut().unwrap() ^= 0xFF;
+        assert!(decompress_bounded(&zl_bad, Some("deflate"), 4096).is_none());
+        assert!(decompress_bounded(&zl_bytes[..zl_bytes.len() - 3], Some("deflate"), 4096).is_none());
+
+        // 3. brotli: valid, truncated, over-limit
+        let mut br_bytes = Vec::new();
+        {
+            let mut br = brotli::CompressorWriter::new(&mut br_bytes, 4096, 5, 22);
+            br.write_all(payload).unwrap();
+            br.flush().unwrap();
+        }
+        assert_eq!(
+            decompress_bounded(&br_bytes, Some("br"), 4096).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(decompress_bounded(&br_bytes[..br_bytes.len() - 2], Some("br"), 4096).is_none());
+        assert!(decompress_bounded(&br_bytes, Some("br"), 16).is_none());
+
+        // 4. zstd: valid, truncated, over-limit
+        let zst_bytes = zstd::stream::encode_all(std::io::Cursor::new(payload), 3).unwrap();
+        assert_eq!(
+            decompress_bounded(&zst_bytes, Some("zstd"), 4096).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(decompress_bounded(&zst_bytes[..zst_bytes.len() - 3], Some("zstd"), 4096).is_none());
+        assert!(decompress_bounded(&zst_bytes, Some("zstd"), 16).is_none());
     }
 }
