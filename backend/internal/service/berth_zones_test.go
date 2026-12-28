@@ -106,13 +106,14 @@ func TestBerthZoneService_LogicalRouteIntentAndReverseTunnelLiveness(t *testing.
 		zoneID[z.Slug] = z.ID
 	}
 
-	sh, err := svc.CreateNode(ctx, EdgeNode{Name: "tencent-sh", ZoneID: zoneID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://43.143.86.156:19443", TunnelAddr: "10.0.0.1:9443", Status: EdgeNodeStatusActive})
+	hb := time.Now()
+	sh, err := svc.CreateNode(ctx, EdgeNode{Name: "tencent-sh", ZoneID: zoneID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://43.143.86.156:19443", TunnelAddr: "10.0.0.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	iplc, err := svc.CreateNode(ctx, EdgeNode{Name: "sh-jp-iplc", ZoneID: zoneID["cn_mainland"], Roles: []string{EdgeRoleTransit}, TunnelAddr: "10.0.0.2:9443", Status: EdgeNodeStatusActive})
+	iplc, err := svc.CreateNode(ctx, EdgeNode{Name: "sh-jp-iplc", ZoneID: zoneID["cn_mainland"], Roles: []string{EdgeRoleTransit}, TunnelAddr: "10.0.0.2:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	jpDirect, err := svc.CreateNode(ctx, EdgeNode{Name: "hyonix-tokyo", ZoneID: zoneID["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.0.4:9443", Status: EdgeNodeStatusActive})
+	jpDirect, err := svc.CreateNode(ctx, EdgeNode{Name: "hyonix-tokyo", ZoneID: zoneID["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.0.4:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	tokyoHome, err := svc.CreateNode(ctx, EdgeNode{Name: "tokyo-home", ZoneID: zoneID["home_direct"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive})
+	tokyoHome, err := svc.CreateNode(ctx, EdgeNode{Name: "tokyo-home", ZoneID: zoneID["home_direct"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
 
 	// Even when legacy static multi-hop transit links exist, Berth NEVER synthesizes intermediate
@@ -199,38 +200,43 @@ func TestBerthZoneService_PublicAddrEntryAndEndToEndRTTRouting(t *testing.T) {
 
 	// Two CN zone public nodes identified as client entries purely by public_addr (no separate
 	// ingress_relay role flag required — preserving berth_zones.go isZoneClientEntry contract!).
+	hb := time.Now()
 	gz, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "gz",
-		ZoneID:     cnZoneID,
-		Roles:      []string{},
-		PublicAddr: "http://1.1.1.1:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "gz",
+		ZoneID:          cnZoneID,
+		Roles:           []string{},
+		PublicAddr:      "http://1.1.1.1:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	sh, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "sh",
-		ZoneID:     cnZoneID,
-		Roles:      []string{},
-		PublicAddr: "http://2.2.2.2:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "sh",
+		ZoneID:          cnZoneID,
+		Roles:           []string{},
+		PublicAddr:      "http://2.2.2.2:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	// Internal-only node (empty public_addr -> NEVER picked as direct client entry).
 	internalOnly, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "internal-only",
-		ZoneID:     cnZoneID,
-		Roles:      []string{EdgeRoleTransit},
-		TunnelAddr: "10.0.0.1:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "internal-only",
+		ZoneID:          cnZoneID,
+		Roles:           []string{EdgeRoleTransit},
+		TunnelAddr:      "10.0.0.1:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	landing, err := svc.CreateNode(ctx, EdgeNode{
-		Name:        "la-land",
-		ZoneID:      overseasZoneID,
-		Roles:       []string{EdgeRoleLanding},
-		TunnelAddr:  "127.0.0.1:19443",
-		ConnectMode: ConnectModeDirect,
-		Status:      EdgeNodeStatusActive,
+		Name:            "la-land",
+		ZoneID:          overseasZoneID,
+		Roles:           []string{EdgeRoleLanding},
+		TunnelAddr:      "127.0.0.1:19443",
+		ConnectMode:     ConnectModeDirect,
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 
@@ -271,11 +277,12 @@ func TestBerthZoneService_FR125ReverseTunnelHubAttributionAndSnapshotSafety(t *t
 	cnZoneID := zones[1].ID
 	overseasZoneID := zones[2].ID
 
-	gz, err := svc.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: cnZoneID, Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", TunnelAddr: "172.31.8.41:19443", Status: EdgeNodeStatusActive})
+	hb := time.Now()
+	gz, err := svc.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: cnZoneID, Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", TunnelAddr: "172.31.8.41:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	hyLA, err := svc.CreateNode(ctx, EdgeNode{Name: "hyonix-la", ZoneID: overseasZoneID, Roles: []string{EdgeRoleIngressRelay, EdgeRoleLanding}, PublicAddr: "http://5.6.7.8:19443", TunnelAddr: "5.6.7.8:19443", Status: EdgeNodeStatusActive})
+	hyLA, err := svc.CreateNode(ctx, EdgeNode{Name: "hyonix-la", ZoneID: overseasZoneID, Roles: []string{EdgeRoleIngressRelay, EdgeRoleLanding}, PublicAddr: "http://5.6.7.8:19443", TunnelAddr: "5.6.7.8:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	houston, err := svc.CreateNode(ctx, EdgeNode{Name: "houston-vm100", ZoneID: overseasZoneID, Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive})
+	houston, err := svc.CreateNode(ctx, EdgeNode{Name: "houston-vm100", ZoneID: overseasZoneID, Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
 
 	now := time.Now()
@@ -392,31 +399,35 @@ func TestBerthZoneService_BackupOnlyIngressSelectionAndZeroTransitSynthesis(t *t
 	cnZoneID := zones[1].ID
 	overseasZoneID := zones[2].ID
 
+	hb := time.Now()
 	normalEntry, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "po0-gz",
-		ZoneID:     cnZoneID,
-		Roles:      []string{EdgeRoleIngressRelay},
-		PublicAddr: "http://81.71.126.162:19443",
-		TunnelAddr: "172.31.8.41:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "po0-gz",
+		ZoneID:          cnZoneID,
+		Roles:           []string{EdgeRoleIngressRelay},
+		PublicAddr:      "http://81.71.126.162:19443",
+		TunnelAddr:      "172.31.8.41:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	yuntuEntry, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "yuntu-entry",
-		ZoneID:     cnZoneID,
-		Roles:      []string{EdgeRoleIngressRelay},
-		PublicAddr: "http://149.104.6.128:19443",
-		TunnelAddr: "149.104.6.128:19443",
-		Status:     EdgeNodeStatusActive,
-		Meta:       []byte(`{"backup_only":true}`),
+		Name:            "yuntu-entry",
+		ZoneID:          cnZoneID,
+		Roles:           []string{EdgeRoleIngressRelay},
+		PublicAddr:      "http://149.104.6.128:19443",
+		TunnelAddr:      "149.104.6.128:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
+		Meta:            []byte(`{"backup_only":true}`),
 	})
 	require.NoError(t, err)
 	landing, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "hyonix-sg",
-		ZoneID:     overseasZoneID,
-		Roles:      []string{EdgeRoleLanding},
-		TunnelAddr: "178.173.239.234:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "hyonix-sg",
+		ZoneID:          overseasZoneID,
+		Roles:           []string{EdgeRoleLanding},
+		TunnelAddr:      "178.173.239.234:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 
@@ -452,48 +463,54 @@ func TestBerthZoneService_CNMainlandToOverseasReverseTunnelHubHandoff(t *testing
 	cnZoneID := zoneBySlug["cn_mainland"]
 	overseasZoneID := zoneBySlug["overseas"]
 
+	hb := time.Now()
 	po0GZ, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "po0-gz",
-		ZoneID:     cnZoneID,
-		Roles:      []string{EdgeRoleIngressRelay},
-		PublicAddr: "http://81.71.126.162:19443",
-		TunnelAddr: "81.71.126.162:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "po0-gz",
+		ZoneID:          cnZoneID,
+		Roles:           []string{EdgeRoleIngressRelay},
+		PublicAddr:      "http://81.71.126.162:19443",
+		TunnelAddr:      "81.71.126.162:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	tencentSH, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "tencent-sh",
-		ZoneID:     cnZoneID,
-		Roles:      []string{EdgeRoleIngressRelay},
-		PublicAddr: "http://43.143.86.156:19443",
-		TunnelAddr: "43.143.86.156:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "tencent-sh",
+		ZoneID:          cnZoneID,
+		Roles:           []string{EdgeRoleIngressRelay},
+		PublicAddr:      "http://43.143.86.156:19443",
+		TunnelAddr:      "43.143.86.156:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	hySG, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "hyonix-sg",
-		ZoneID:     overseasZoneID,
-		Roles:      []string{EdgeRoleIngressRelay, EdgeRoleLanding},
-		PublicAddr: "http://178.173.239.234:19443",
-		TunnelAddr: "178.173.239.234:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "hyonix-sg",
+		ZoneID:          overseasZoneID,
+		Roles:           []string{EdgeRoleIngressRelay, EdgeRoleLanding},
+		PublicAddr:      "http://178.173.239.234:19443",
+		TunnelAddr:      "178.173.239.234:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	hyLA, err := svc.CreateNode(ctx, EdgeNode{
-		Name:       "hyonix-la",
-		ZoneID:     overseasZoneID,
-		Roles:      []string{EdgeRoleIngressRelay, EdgeRoleLanding},
-		PublicAddr: "http://38.240.55.68:19443",
-		TunnelAddr: "38.240.55.68:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "hyonix-la",
+		ZoneID:          overseasZoneID,
+		Roles:           []string{EdgeRoleIngressRelay, EdgeRoleLanding},
+		PublicAddr:      "http://38.240.55.68:19443",
+		TunnelAddr:      "38.240.55.68:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	legendSG, err := svc.CreateNode(ctx, EdgeNode{
-		Name:        "legend-sg",
-		ZoneID:      overseasZoneID,
-		Roles:       []string{EdgeRoleLanding},
-		ConnectMode: ConnectModeReverseTunnel,
-		Status:      EdgeNodeStatusActive,
+		Name:            "legend-sg",
+		ZoneID:          overseasZoneID,
+		Roles:           []string{EdgeRoleLanding},
+		ConnectMode:     ConnectModeReverseTunnel,
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 
@@ -574,11 +591,11 @@ func TestBerthZoneService_CNMainlandToOverseasReverseTunnelHubHandoff(t *testing
 	for _, z := range zStatic {
 		zStaticSlug[z.Slug] = z.ID
 	}
-	_, err = svcStatic.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zStaticSlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive})
+	_, err = svcStatic.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zStaticSlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	sSG, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", Status: EdgeNodeStatusActive})
+	sSG, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	sLand, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "legend-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive})
+	sLand, err := svcStatic.CreateNode(ctx, EdgeNode{Name: "legend-sg", ZoneID: zStaticSlug["overseas"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
 	_, err = svcStatic.CreateLink(ctx, ServerLink{SrcNodeID: sSG.ID, DstNodeID: sLand.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassReverseTunnel, Weight: 5, RTTMs: 15, Enabled: true})
 	require.NoError(t, err)

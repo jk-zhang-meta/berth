@@ -1217,14 +1217,14 @@ impl EdgeServer {
                                 )
                                 .await
                                 .map_err(|(re, _)| {
-                                    anyhow::anyhow!("next hop probe retry failed: {re}")
+                                    anyhow::anyhow!("next hop probe retry failed: {re:#}")
                                 })
                             } else {
-                                Err(anyhow::anyhow!("next hop probe request failed: {e}"))
+                                Err(anyhow::anyhow!("next hop probe request failed: {e:#}"))
                             }
                         }
                         Err((e, None)) => {
-                            Err(anyhow::anyhow!("next hop probe request failed: {e}"))
+                            Err(anyhow::anyhow!("next hop probe request failed: {e:#}"))
                         }
                     }
                 }
@@ -1234,8 +1234,9 @@ impl EdgeServer {
             let resp = match fwd_res {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
+                    warn!("berth-edge[{}] probe tunnel hop failed: {e:#}", self.cfg.node_name);
                     return self.attach_probe_cors_headers(
-                        json_response(502, &serde_json::json!({ "ok": false, "error": format!("probe tunnel hop failed: {e}") })),
+                        json_response(502, &serde_json::json!({ "ok": false, "error": "probe tunnel hop failed" })),
                         origin.as_deref(),
                     );
                 }
@@ -1591,7 +1592,10 @@ impl EdgeServer {
                 .await
             {
                 Ok(r) => r,
-                Err(e) => return text_response(502, format!("tunnel dispatch failed: {e}")),
+                Err(e) => {
+                    warn!("berth-edge[{}] tunnel dispatch failed: {e:#}", self.cfg.node_name);
+                    return text_response(502, "tunnel dispatch failed");
+                }
             };
 
             let status = resp.status();
@@ -1686,7 +1690,7 @@ impl EdgeServer {
         error_body: Option<&str>,
     ) -> Option<FailoverAction> {
         let central = self.central.as_ref()?;
-        let (fo_code, fo_res) = central
+        let (fo_code, fo_res) = match central
             .request_failover(
                 &claims.lease_id,
                 claims.account_id,
@@ -1695,7 +1699,25 @@ impl EdgeServer {
                 error_body,
             )
             .await
-            .ok()?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "berth-edge[{}] pre-commit failover RPC failed account={}: {e:#}",
+                    self.cfg.node_name, claims.account_id
+                );
+                return None;
+            }
+        };
+        if fo_code == 503 {
+            // All failover alternatives are stale/unavailable on Central; log operationally and
+            // return None so the caller preserves the authentic upstream 429/529/403 response.
+            warn!(
+                "berth-edge[{}] pre-commit failover unavailable (HTTP 503) for account={} upstream_status={}",
+                self.cfg.node_name, claims.account_id, status_code
+            );
+            return None;
+        }
         let res = fo_res?;
         if res.action == "switched" {
             if let Some(ref lease) = res.lease {
@@ -1811,7 +1833,10 @@ impl EdgeServer {
             .await
         {
             Ok(r) => r,
-            Err(e) => return text_response(502, format!("connect tunnel failed: {e}")),
+            Err(e) => {
+                warn!("berth-edge[{}] connect tunnel failed: {e:#}", self.cfg.node_name);
+                return text_response(502, "connect tunnel failed");
+            }
         };
 
         if bridge_resp.status() != StatusCode::OK {
@@ -1940,12 +1965,16 @@ impl EdgeServer {
             let cred = match self.resolve_upstream_credential(&claims).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let sc = match e {
-                        CredentialError::Forbidden(_) => 403,
-                        CredentialError::Unavailable(_) => 502,
+                    let (sc, client_msg) = match e {
+                        CredentialError::Forbidden(_) => (403, "upstream credential forbidden"),
+                        CredentialError::Unavailable(_) => (502, "upstream credential unavailable"),
                     };
+                    warn!(
+                        "berth-edge[{}] upstream credential resolution failed account={}: {e}",
+                        self.cfg.node_name, claims.account_id
+                    );
                     self.record_receipt(&claims, 0, 0, sc, 0, start.elapsed());
-                    return text_response(sc, e.to_string());
+                    return text_response(sc, client_msg);
                 }
             };
             if let Some(ref c) = cred {
@@ -2360,7 +2389,10 @@ impl EdgeServer {
             .await
         {
             Ok(r) => r,
-            Err(e) => return text_response(502, format!("ws bridge failed: {e}")),
+            Err(e) => {
+                warn!("berth-edge[{}] ws bridge failed: {e:#}", self.cfg.node_name);
+                return text_response(502, "ws bridge failed");
+            }
         };
         if bridge_resp.status() != StatusCode::OK {
             let status = bridge_resp.status().as_u16();
@@ -2859,7 +2891,10 @@ impl EdgeServer {
                 .await
             {
                 Ok(resp) => stream_incoming_with_revocation(resp, admitted),
-                Err(e) => text_response(502, format!("brt2 hub handoff execute failed: {e}")),
+                Err(e) => {
+                    warn!("berth-edge[{}] brt2 hub handoff execute failed: {e:#}", self.cfg.node_name);
+                    text_response(502, "brt2 hub handoff execute failed")
+                }
             };
         }
         let up_method = match single_header_opt(&headers, HEADER_UPSTREAM_METHOD) {
@@ -2963,14 +2998,18 @@ impl EdgeServer {
         let cred = match self.resolve_upstream_credential(&claims).await {
             Ok(c) => c,
             Err(e) => {
-                let (sc, code) = match e {
-                    CredentialError::Forbidden(_) => (403, "upstream_credential_forbidden"),
-                    CredentialError::Unavailable(_) => (502, "upstream_credential_unavailable"),
+                let (sc, code, client_msg) = match e {
+                    CredentialError::Forbidden(_) => (403, "upstream_credential_forbidden", "upstream credential forbidden"),
+                    CredentialError::Unavailable(_) => (502, "upstream_credential_unavailable", "upstream credential unavailable"),
                 };
+                warn!(
+                    "berth-edge[{}] upstream credential resolution failed account={}: {e}",
+                    self.cfg.node_name, claims.account_id
+                );
                 self.record_receipt(&claims, ingress_bytes, 0, sc, 0, start.elapsed());
                 return json_response(
                     sc,
-                    &serde_json::json!({ "error": { "code": code, "message": e.to_string() } }),
+                    &serde_json::json!({ "error": { "code": code, "message": client_msg } }),
                 );
             }
         };
@@ -3475,7 +3514,10 @@ impl EdgeServer {
                 .await
             {
                 Ok(resp) => stream_incoming_with_revocation(resp, admitted),
-                Err(e) => text_response(502, format!("brt2 hub handoff connect failed: {e}")),
+                Err(e) => {
+                    warn!("berth-edge[{}] brt2 hub handoff connect failed: {e:#}", self.cfg.node_name);
+                    text_response(502, "brt2 hub handoff connect failed")
+                }
             };
         }
         let connect_target = match single_header_opt(&headers, HEADER_CONNECT_TARGET) {
@@ -3644,7 +3686,10 @@ impl EdgeServer {
                 .await
             {
                 Ok(resp) => stream_incoming_with_revocation_mode(resp, admitted, true),
-                Err(e) => text_response(502, format!("brt2 hub handoff ws-bridge failed: {e}")),
+                Err(e) => {
+                    warn!("berth-edge[{}] brt2 hub handoff ws-bridge failed: {e:#}", self.cfg.node_name);
+                    text_response(502, "brt2 hub handoff ws-bridge failed")
+                }
             };
         }
         let mut up_url = match single_header_opt(&headers, HEADER_UPSTREAM_URL) {
@@ -3663,12 +3708,16 @@ impl EdgeServer {
         let cred = match self.resolve_upstream_credential(&claims).await {
             Ok(c) => c,
             Err(e) => {
-                let sc = match e {
-                    CredentialError::Forbidden(_) => 403,
-                    CredentialError::Unavailable(_) => 502,
+                let (sc, client_msg) = match e {
+                    CredentialError::Forbidden(_) => (403, "upstream credential forbidden"),
+                    CredentialError::Unavailable(_) => (502, "upstream credential unavailable"),
                 };
+                warn!(
+                    "berth-edge[{}] upstream credential resolution failed account={}: {e}",
+                    self.cfg.node_name, claims.account_id
+                );
                 self.record_receipt(&claims, 0, 0, sc, 0, start.elapsed());
-                return text_response(sc, e.to_string());
+                return text_response(sc, client_msg);
             }
         };
         if let Some(ref c) = cred {
@@ -4124,7 +4173,7 @@ impl EdgeServer {
                     }
                 }
                 Err(e) => {
-                    warn!("berth-edge[{}] oauth long-poll error: {e}", self.cfg.node_name);
+                    warn!("berth-edge[{}] oauth long-poll error: {e:#}", self.cfg.node_name);
                     tokio::select! {
                         _ = shutdown.changed() => return,
                         _ = tokio::time::sleep(backoff) => {
@@ -4167,7 +4216,7 @@ impl EdgeServer {
                 Ok(()) => return,
                 Err(e) => {
                     warn!(
-                        "berth-edge[{}] complete_oauth_task {task_id} attempt {} failed: {e}",
+                        "berth-edge[{}] complete_oauth_task {task_id} attempt {} failed: {e:#}",
                         self.cfg.node_name,
                         attempt + 1
                     );
@@ -4201,9 +4250,10 @@ impl EdgeServer {
             return;
         }
         if let Err(e) = self.ssrf_guard.validate_http_url(&task.target_url) {
+            let sanitized_target = task.target_url.split('?').next().unwrap_or("");
             warn!(
                 "berth-edge[{}] blocked OAuth task {} target {}: {e}",
-                self.cfg.node_name, task.task_id, task.target_url
+                self.cfg.node_name, task.task_id, sanitized_target
             );
             self.report_oauth_completion(
                 central,
@@ -4364,26 +4414,34 @@ impl EdgeServer {
             }
             Ok(None) => return Ok(None),
             Err(PermitError::Forbidden(sc, msg)) => {
-                return Err(json_response(
+                warn!(
+                    "berth-edge[{}] account permit forbidden account={} status={}: {msg}",
+                    self.cfg.node_name, claims.account_id, sc
+                );
+                Err(json_response(
                     sc,
                     &serde_json::json!({
                         "error": {
                             "code": "account_permit_forbidden",
-                            "message": msg,
+                            "message": "account concurrency permit forbidden",
                         }
                     }),
-                ));
+                ))
             }
             Err(PermitError::Unavailable(msg)) => {
-                return Err(json_response(
+                warn!(
+                    "berth-edge[{}] account permit authority unavailable account={}: {msg}",
+                    self.cfg.node_name, claims.account_id
+                );
+                Err(json_response(
                     503,
                     &serde_json::json!({
                         "error": {
                             "code": "account_permit_unavailable",
-                            "message": msg,
+                            "message": "account concurrency permit authority unavailable",
                         }
                     }),
-                ));
+                ))
             }
             Err(PermitError::Saturated { max, current }) => {
                 // Bounded FIFO wait (at most ACCOUNT_WAIT_QUEUE_MAX waiters, max ACCOUNT_WAIT_MAX total wait).
@@ -4463,23 +4521,31 @@ impl EdgeServer {
                             last_cur = c;
                         }
                         Err(PermitError::Forbidden(sc, msg)) => {
+                            warn!(
+                                "berth-edge[{}] account permit forbidden after wait account={} status={}: {msg}",
+                                self.cfg.node_name, claims.account_id, sc
+                            );
                             return Err(json_response(
                                 sc,
                                 &serde_json::json!({
                                     "error": {
                                         "code": "account_permit_forbidden",
-                                        "message": msg,
+                                        "message": "account concurrency permit forbidden",
                                     }
                                 }),
                             ));
                         }
                         Err(PermitError::Unavailable(msg)) => {
+                            warn!(
+                                "berth-edge[{}] account permit authority unavailable after wait account={}: {msg}",
+                                self.cfg.node_name, claims.account_id
+                            );
                             return Err(json_response(
                                 503,
                                 &serde_json::json!({
                                     "error": {
                                         "code": "account_permit_unavailable",
-                                        "message": msg,
+                                        "message": "account concurrency permit authority unavailable",
                                     }
                                 }),
                             ));
@@ -7011,5 +7077,155 @@ mod failover_tests {
             rev_client.has_authoritative_allowed_hubs() && rev_client.allowed_hub_node_ids().is_empty(),
             "authoritative empty hub snapshot MUST clear retired hubs"
         );
+    }
+
+    #[tokio::test]
+    async fn sanitized_http_error_responses_never_leak_central_or_fabric_details() {
+        use crate::central::CentralClient;
+        use crate::proto::{sign_lease, sign_revocation_snapshot, RevocationSnapshot, RouteHop};
+        use ed25519_dalek::SigningKey;
+        use http_body_util::BodyExt;
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let central_sk = SigningKey::from_bytes(&[31u8; 32]);
+        let node_sk = SigningKey::from_bytes(&[32u8; 32]);
+        let now = now_unix();
+
+        // 1) Local mock Central returning 403 with internal diagnostic details.
+        let mock_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_ln.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = mock_ln.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = b"{\"error\":\"internal_sql_secret=leak-999\"}";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+
+        let gate = AdmissionGate::new(Some(central_sk.verifying_key()), None, None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+        gate.update_snapshot(snap).unwrap();
+
+        let claims = SessionLeaseClaims {
+            lease_id: "lease-sanitize-1".into(),
+            jti: "jti-sanitize-1".into(),
+            work_session_id: 1,
+            user_id: 7,
+            api_key_id: 0,
+            platform: "anthropic".into(),
+            account_id: 30,
+            cage_id: 30,
+            cage_epoch: 1,
+            grant_id: 1,
+            landing_node_id: 20,
+            ingress_node_id: 10,
+            service_tag: String::new(),
+            route_chain: vec![
+                RouteHop {
+                    node_id: 10,
+                    node_name: "ing-10".into(),
+                    role: ROLE_INGRESS_RELAY.into(),
+                    addr: "127.0.0.1:19443".into(),
+                    link_class: "direct".into(),
+                },
+                RouteHop {
+                    node_id: 20,
+                    node_name: "land-20".into(),
+                    role: ROLE_LANDING.into(),
+                    addr: "127.0.0.1:1".into(),
+                    link_class: "direct".into(),
+                },
+            ],
+            cohort_timezone: "America/Chicago".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let lease_token = sign_lease(&central_sk, "k1", &claims).unwrap();
+
+        // A) Central 403 permit denial must NOT forward Central's raw body to the client.
+        let central_403 = Arc::new(CentralClient::new(&format!("http://{mock_addr}"), 10, node_sk.clone()).unwrap());
+        let mut cfg = Config {
+            node_id: 10,
+            node_name: "ing-10".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv_403 = EdgeServer::new(cfg.clone(), Some(central_403), Arc::clone(&gate), None, None, exec, guard);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(None);
+        let Err(resp_403) = srv_403
+            .acquire_account_permit_with_wait(&claims, &mut cancel_rx)
+            .await
+        else {
+            panic!("expected 403 permit error response");
+        };
+        assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+        let body_403 = String::from_utf8_lossy(&resp_403.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert!(body_403.contains("account_permit_forbidden"), "body={body_403}");
+        assert!(!body_403.contains("leak-999") && !body_403.contains("internal_sql_secret"), "leaked raw central body: {body_403}");
+        mock_task.await.unwrap();
+
+        // B) Unreachable Central permit authority must return sanitized 503 without peer address/error chain.
+        let central_down = Arc::new(CentralClient::new("http://127.0.0.1:1", 10, node_sk).unwrap());
+        let guard2 = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec2 = LandingCageExecutor::new(Arc::clone(&guard2));
+        let srv_down = EdgeServer::new(cfg, Some(central_down), Arc::clone(&gate), None, None, exec2, guard2);
+        let Err(resp_503) = srv_down
+            .acquire_account_permit_with_wait(&claims, &mut cancel_rx)
+            .await
+        else {
+            panic!("expected 503 permit unavailable response");
+        };
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_503 = String::from_utf8_lossy(&resp_503.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert!(body_503.contains("account_permit_unavailable"), "body={body_503}");
+        assert!(!body_503.contains("127.0.0.1:1") && !body_503.contains("Connection refused"), "leaked internal transport error: {body_503}");
+
+        // C) Ingress tunnel dispatch failure to unreachable next hop must return sanitized 502 body.
+        let srv_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&srv_down);
+            async move { s.serve_listener(srv_ln, stop_rx).await }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http_resp = client
+            .get(format!("http://{srv_addr}/v1/messages"))
+            .header("X-Berth-Lease", &lease_token)
+            .header("X-Berth-Upstream-URL", "https://api.anthropic.com/v1/messages")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_resp.status().as_u16(), 502);
+        let http_body = http_resp.text().await.unwrap();
+        assert_eq!(http_body, "tunnel dispatch failed");
+        let _ = stop_tx.send(true);
+        let _ = srv_task.await;
     }
 }

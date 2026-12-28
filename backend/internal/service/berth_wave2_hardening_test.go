@@ -220,8 +220,9 @@ func TestWave2_MintAndRenewUseAuthoritativeCageAndRejectQuarantined(t *testing.T
 	leaseSvc := NewBerthEdgeLeaseServiceWithStore(store, zoneSvc, grantSvc, pub, priv, kid)
 
 	zones, _ := zoneSvc.ListZones(ctx)
-	relay, _ := zoneSvc.CreateNode(ctx, EdgeNode{Name: "r1", ZoneID: zones[2].ID, Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "https://r.example.com", TunnelAddr: "10.0.0.1:19443", Status: EdgeNodeStatusActive})
-	land, _ := zoneSvc.CreateNode(ctx, EdgeNode{Name: "l1", ZoneID: zones[2].ID, Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.0.2:19443", Status: EdgeNodeStatusActive, ExitCountryCode: "US", ExitTimezone: "America/Chicago"})
+	hb := time.Now()
+	relay, _ := zoneSvc.CreateNode(ctx, EdgeNode{Name: "r1", ZoneID: zones[2].ID, Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "https://r.example.com", TunnelAddr: "10.0.0.1:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
+	land, _ := zoneSvc.CreateNode(ctx, EdgeNode{Name: "l1", ZoneID: zones[2].ID, Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.0.2:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "US", ExitTimezone: "America/Chicago"})
 	_, _ = zoneSvc.CreateLink(ctx, ServerLink{SrcNodeID: relay.ID, DstNodeID: land.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 1, RTTMs: 10, Enabled: true})
 	grant, _ := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: land.ID, GranteeUserID: 42, MaxBytes: 1024 * 1024})
 

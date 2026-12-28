@@ -28,6 +28,7 @@ var (
 	ErrEdgeZoneConflict     = infraerrors.New(http.StatusConflict, "EDGE_ZONE_CONFLICT", "Network zone or link conflicts with existing state")
 	ErrEdgeZoneUnresolved   = infraerrors.New(http.StatusForbidden, "EDGE_ZONE_UNRESOLVED", "Client network zone could not be resolved under strict policy")
 	ErrNoRouteAvailable     = infraerrors.New(http.StatusServiceUnavailable, "EDGE_NO_ROUTE", "No healthy route available to target landing node")
+	ErrEdgeNodeStale        = infraerrors.New(http.StatusServiceUnavailable, "EDGE_NODE_STALE", "Edge node heartbeat is stale; refusing to issue lease")
 	ErrEdgeNodeUnauthorized = infraerrors.New(http.StatusUnauthorized, "EDGE_NODE_UNAUTHORIZED", "Edge node authentication failed")
 )
 
@@ -173,7 +174,94 @@ type LiveTopologyEdge struct {
 	Source         string `json:"source"` // measured | reverse_tunnel
 }
 
-const measuredTopologyFreshTTL = 90 * time.Second
+const (
+	measuredTopologyFreshTTL = 90 * time.Second
+
+	// DefaultEdgeHeartbeatInterval mirrors berth-edge's default 15s heartbeat period
+	// (edge/src/config.rs & backend/internal/edge/config.go).
+	DefaultEdgeHeartbeatInterval = 15 * time.Second
+	// DefaultEdgeNodeHeartbeatFreshTTL is the default maximum allowed age of
+	// berth_edge_nodes.last_heartbeat_at for lease allocation and route selection.
+	//
+	// Math:
+	//   - berth-edge sends heartbeats every 15s (CENTRAL_RPC_TIMEOUT = 15s).
+	//   - Central signs RevocationSnapshot with DefaultSnapshotTTL = 60s and
+	//     berth-edge fails closed (HTTP 503 revocation_snapshot_stale) at valid_until.
+	//   - 45s = 3/4 * 60s = 3 * 15s: tolerates 2 consecutive missed heartbeats
+	//     (including a full 15s RPC timeout plus retry) while stopping new lease
+	//     allocation 15s BEFORE the edge node's RevocationSnapshot expires.
+	DefaultEdgeNodeHeartbeatFreshTTL    = 45 * time.Second
+	MaxDefaultEdgeNodeHeartbeatFreshTTL = 90 * time.Second
+)
+
+// EdgeHeartbeatFreshTTLForSnapshotTTL derives the stale-heartbeat cutoff from
+// Central's RevocationSnapshot TTL so nodes are excluded before snapshot expiry.
+func EdgeHeartbeatFreshTTLForSnapshotTTL(snapshotTTL time.Duration) time.Duration {
+	if snapshotTTL <= 0 {
+		return DefaultEdgeNodeHeartbeatFreshTTL
+	}
+	d := snapshotTTL - snapshotTTL/4
+	if d > MaxDefaultEdgeNodeHeartbeatFreshTTL {
+		d = MaxDefaultEdgeNodeHeartbeatFreshTTL
+	}
+	if snapshotTTL >= time.Second && d < time.Second {
+		d = time.Second
+	}
+	if d <= 0 {
+		d = snapshotTTL
+	}
+	return d
+}
+
+// IsEdgeNodeHeartbeatFresh reports whether n has reported a heartbeat within maxAge of now
+// (and not excessively in the future beyond edgeproto.DefaultMaxClockSkew).
+// Nodes with a NULL last_heartbeat_at have never received a signed RevocationSnapshot and fail closed.
+func IsEdgeNodeHeartbeatFresh(n *EdgeNode, now time.Time, maxAge time.Duration) bool {
+	if n == nil || n.LastHeartbeatAt == nil {
+		return false
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultEdgeNodeHeartbeatFreshTTL
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	age := now.Sub(*n.LastHeartbeatAt)
+	if age < -edgeproto.DefaultMaxClockSkew {
+		return false
+	}
+	return age <= maxAge
+}
+
+func staleEdgeNodeError(node *EdgeNode, now time.Time, maxAge time.Duration) error {
+	if node == nil {
+		return ErrEdgeNodeStale
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultEdgeNodeHeartbeatFreshTTL
+	}
+	if node.LastHeartbeatAt == nil {
+		return infraerrors.Newf(
+			http.StatusServiceUnavailable,
+			"EDGE_NODE_STALE",
+			"Edge node %q has not reported a heartbeat yet; refusing to issue lease",
+			node.Name,
+		)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	age := now.Sub(*node.LastHeartbeatAt).Round(time.Second)
+	if age < 0 {
+		age = 0
+	}
+	return infraerrors.Newf(
+		http.StatusServiceUnavailable,
+		"EDGE_NODE_STALE",
+		"Edge node %q heartbeat is stale (%s ago; max %s); refusing to issue lease",
+		node.Name, age, maxAge.Round(time.Second),
+	)
+}
 
 type edgeNodeRoutingMeta struct {
 	NoTransit  bool `json:"no_transit"`
@@ -229,8 +317,10 @@ type nodeMeasuredReport struct {
 type BerthZoneService struct {
 	store BerthZoneStore
 
-	measuredMu     sync.RWMutex
-	measuredByNode map[int64]nodeMeasuredReport
+	measuredMu        sync.RWMutex
+	measuredByNode    map[int64]nodeMeasuredReport
+	heartbeatFreshTTL time.Duration
+	nowFn             func() time.Time
 }
 
 // NewBerthZoneService creates a PostgreSQL-backed BerthZoneService.
@@ -247,6 +337,64 @@ func NewBerthZoneServiceWithStore(store BerthZoneStore) *BerthZoneService {
 		store:          store,
 		measuredByNode: make(map[int64]nodeMeasuredReport),
 	}
+}
+
+// SetHeartbeatFreshTTL overrides the maximum allowed heartbeat age for edge node eligibility.
+func (s *BerthZoneService) SetHeartbeatFreshTTL(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.measuredMu.Lock()
+	if d > 0 {
+		s.heartbeatFreshTTL = d
+	} else {
+		s.heartbeatFreshTTL = 0
+	}
+	s.measuredMu.Unlock()
+}
+
+// HeartbeatFreshTTL returns the active stale-heartbeat threshold (defaults to DefaultEdgeNodeHeartbeatFreshTTL).
+func (s *BerthZoneService) HeartbeatFreshTTL() time.Duration {
+	if s == nil {
+		return DefaultEdgeNodeHeartbeatFreshTTL
+	}
+	s.measuredMu.RLock()
+	d := s.heartbeatFreshTTL
+	s.measuredMu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return DefaultEdgeNodeHeartbeatFreshTTL
+}
+
+// SetNowFunc overrides the wall clock used for freshness evaluation (intended for deterministic tests).
+func (s *BerthZoneService) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.measuredMu.Lock()
+	s.nowFn = fn
+	s.measuredMu.Unlock()
+}
+
+func (s *BerthZoneService) now() time.Time {
+	if s != nil {
+		s.measuredMu.RLock()
+		fn := s.nowFn
+		s.measuredMu.RUnlock()
+		if fn != nil {
+			return fn()
+		}
+	}
+	return time.Now()
+}
+
+// IsNodeHeartbeatFresh checks whether n's heartbeat is fresh relative to now under this service's threshold.
+func (s *BerthZoneService) IsNodeHeartbeatFresh(n *EdgeNode, now time.Time) bool {
+	if now.IsZero() {
+		now = s.now()
+	}
+	return IsEdgeNodeHeartbeatFresh(n, now, s.HeartbeatFreshTTL())
 }
 
 func normalizeCountryCode(cc string) string {
@@ -404,53 +552,12 @@ func (s *BerthZoneService) RecordHeartbeat(ctx context.Context, nodeID int64, up
 		return nil, fmt.Errorf("%w: invalid heartbeat status %q", ErrEdgeZoneInvalid, upd.Status)
 	}
 	if at.IsZero() {
-		at = time.Now()
+		at = s.now()
 	}
-	if upd.Status == EdgeNodeStatusOffline || upd.Status == EdgeNodeStatusSuspended {
-		s.measuredMu.Lock()
-		delete(s.measuredByNode, nodeID)
-		s.measuredMu.Unlock()
-	} else if !isSnapshotOnly && (upd.MeasuredLinks != nil || upd.LiveReverseTunnels != nil) {
-		s.measuredMu.Lock()
-		if s.measuredByNode == nil {
-			s.measuredByNode = make(map[int64]nodeMeasuredReport)
-		}
-		prev := s.measuredByNode[nodeID]
-		nextLinks := prev.links
-		if upd.MeasuredLinks != nil {
-			nextLinks = append([]MeasuredPeerLink(nil), upd.MeasuredLinks...)
-		}
-		nextRev := prev.liveReverseTunnels
-		if upd.LiveReverseTunnels != nil {
-			// Preserve non-nil empty slice semantics (make+copy instead of append(nil, ...)).
-			nextRev = make([]int64, len(upd.LiveReverseTunnels))
-			copy(nextRev, upd.LiveReverseTunnels)
-			if len(nextLinks) > 0 {
-				// Prune stale reverse-tunnel measurements whenever a hub supplies an
-				// authoritative liveReverseTunnels snapshot (even when MeasuredLinks also arrives).
-				liveSet := make(map[int64]struct{}, len(nextRev))
-				for _, id := range nextRev {
-					liveSet[id] = struct{}{}
-				}
-				filtered := make([]MeasuredPeerLink, 0, len(nextLinks))
-				for _, m := range nextLinks {
-					if m.LinkClass == LinkClassReverseTunnel {
-						if _, ok := liveSet[m.TargetNodeID]; !ok {
-							continue
-						}
-					}
-					filtered = append(filtered, m)
-				}
-				nextLinks = filtered
-			}
-		}
-		s.measuredByNode[nodeID] = nodeMeasuredReport{
-			reportedAt:         at,
-			links:              nextLinks,
-			liveReverseTunnels: nextRev,
-		}
-		s.measuredMu.Unlock()
-	}
+	// Normalize to PostgreSQL TIMESTAMPTZ microsecond precision before persistence and
+	// monotonic comparison so sub-microsecond rounding in lib/pq/Postgres never makes
+	// at.Before(*node.LastHeartbeatAt) true for a heartbeat's own successful write.
+	at = at.UTC().Truncate(time.Microsecond)
 	if upd.AgentVersion != "" || upd.AgentArch != "" || upd.AgentSHA256 != "" || hasEdgeHeartbeatMetaObject(upd.Meta) {
 		metaMap := map[string]any{}
 		if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" && trimmed != "null" {
@@ -470,7 +577,79 @@ func (s *BerthZoneService) RecordHeartbeat(ctx context.Context, nodeID int64, up
 			upd.Meta = b
 		}
 	}
-	return s.store.RecordHeartbeat(ctx, nodeID, upd, at)
+
+	// Persist heartbeat to backing store BEFORE publishing in-memory telemetry so DB failures
+	// never expose unpersisted tunnel state and monotonic timestamps prevent stale overwrites.
+	node, err := s.store.RecordHeartbeat(ctx, nodeID, upd, at)
+	if err != nil {
+		return nil, err
+	}
+
+	var persistedAt time.Time
+	if node != nil && node.LastHeartbeatAt != nil {
+		persistedAt = node.LastHeartbeatAt.UTC().Truncate(time.Microsecond)
+	}
+
+	if upd.Status == EdgeNodeStatusOffline || upd.Status == EdgeNodeStatusSuspended {
+		s.measuredMu.Lock()
+		if s.measuredByNode == nil {
+			s.measuredByNode = make(map[int64]nodeMeasuredReport)
+		}
+		prev := s.measuredByNode[nodeID]
+		staleConcurrent := (!persistedAt.IsZero() && at.Before(persistedAt)) ||
+			(!prev.reportedAt.IsZero() && at.Before(prev.reportedAt))
+		if !staleConcurrent {
+			// Retain a timestamped empty tombstone instead of deleting so a paused older
+			// active heartbeat cannot resurrect stale tunnel state after offline withdrawal.
+			s.measuredByNode[nodeID] = nodeMeasuredReport{reportedAt: at}
+		}
+		s.measuredMu.Unlock()
+	} else if !isSnapshotOnly && (upd.MeasuredLinks != nil || upd.LiveReverseTunnels != nil) {
+		s.measuredMu.Lock()
+		if s.measuredByNode == nil {
+			s.measuredByNode = make(map[int64]nodeMeasuredReport)
+		}
+		prev := s.measuredByNode[nodeID]
+		staleConcurrent := (!persistedAt.IsZero() && at.Before(persistedAt)) ||
+			(!prev.reportedAt.IsZero() && at.Before(prev.reportedAt))
+		if !staleConcurrent {
+			nextLinks := prev.links
+			if upd.MeasuredLinks != nil {
+				nextLinks = append([]MeasuredPeerLink(nil), upd.MeasuredLinks...)
+			}
+			nextRev := prev.liveReverseTunnels
+			if upd.LiveReverseTunnels != nil {
+				// Preserve non-nil empty slice semantics (make+copy instead of append(nil, ...)).
+				nextRev = make([]int64, len(upd.LiveReverseTunnels))
+				copy(nextRev, upd.LiveReverseTunnels)
+				if len(nextLinks) > 0 {
+					// Prune stale reverse-tunnel measurements whenever a hub supplies an
+					// authoritative liveReverseTunnels snapshot (even when MeasuredLinks also arrives).
+					liveSet := make(map[int64]struct{}, len(nextRev))
+					for _, id := range nextRev {
+						liveSet[id] = struct{}{}
+					}
+					filtered := make([]MeasuredPeerLink, 0, len(nextLinks))
+					for _, m := range nextLinks {
+						if m.LinkClass == LinkClassReverseTunnel {
+							if _, ok := liveSet[m.TargetNodeID]; !ok {
+								continue
+							}
+						}
+						filtered = append(filtered, m)
+					}
+					nextLinks = filtered
+				}
+			}
+			s.measuredByNode[nodeID] = nodeMeasuredReport{
+				reportedAt:         at,
+				links:              nextLinks,
+				liveReverseTunnels: nextRev,
+			}
+		}
+		s.measuredMu.Unlock()
+	}
+	return node, nil
 }
 
 var edgeHeartbeatCapabilityKeys = [...]string{
@@ -591,6 +770,10 @@ func (s *BerthZoneService) snapshotFreshMeasured(now time.Time) map[int64]nodeMe
 	}
 	cp := make(map[int64]nodeMeasuredReport, len(s.measuredByNode))
 	for nodeID, rep := range s.measuredByNode {
+		if len(rep.links) == 0 && rep.liveReverseTunnels == nil {
+			// Offline/suspended tombstone retaining only the monotonic timestamp watermark.
+			continue
+		}
 		if now.Sub(rep.reportedAt) <= measuredTopologyFreshTTL {
 			var revCopy []int64
 			if rep.liveReverseTunnels != nil {
@@ -872,7 +1055,8 @@ func (s *BerthZoneService) ResolveLogicalRoute(
 	if err != nil {
 		return nil, 0, err
 	}
-	return buildLogicalRouteHops(nodes, s.snapshotFreshMeasured(time.Now()), srcNodeID, dstNodeID, liveReverseTunnels, false)
+	now := s.now()
+	return buildLogicalRouteHops(nodes, s.snapshotFreshMeasured(now), srcNodeID, dstNodeID, liveReverseTunnels, false, now, s.HeartbeatFreshTTL())
 }
 
 // FindShortestPath is retained as a compatibility alias for ResolveLogicalRoute.
@@ -991,6 +1175,8 @@ func buildLogicalRouteHops(
 	srcNodeID, dstNodeID int64,
 	liveReverseTunnels map[int64]bool,
 	allowDrainingDst bool,
+	now time.Time,
+	heartbeatFreshTTL time.Duration,
 ) ([]edgeproto.RouteHop, int, error) {
 	var srcNode, dstNode *EdgeNode
 	for i := range nodes {
@@ -1004,8 +1190,14 @@ func buildLogicalRouteHops(
 	if srcNode == nil || srcNode.Status != EdgeNodeStatusActive {
 		return nil, 0, ErrNoRouteAvailable
 	}
+	if !IsEdgeNodeHeartbeatFresh(srcNode, now, heartbeatFreshTTL) {
+		return nil, 0, staleEdgeNodeError(srcNode, now, heartbeatFreshTTL)
+	}
 	if dstNode == nil || (dstNode.Status != EdgeNodeStatusActive && !(allowDrainingDst && dstNode.Status == EdgeNodeStatusDraining)) {
 		return nil, 0, ErrNoRouteAvailable
+	}
+	if !IsEdgeNodeHeartbeatFresh(dstNode, now, heartbeatFreshTTL) {
+		return nil, 0, staleEdgeNodeError(dstNode, now, heartbeatFreshTTL)
 	}
 
 	// Same-node self-landing (1 hop).
@@ -1035,6 +1227,7 @@ func buildLogicalRouteHops(
 			} else {
 				// 2. Signed 3-hop BRT2 hub handoff from live hub telemetry only (no static server_links).
 				var bestHub *EdgeNode
+				var staleHubSample *EdgeNode
 				bestCost := math.MaxInt
 				for i := range nodes {
 					hub := &nodes[i]
@@ -1045,6 +1238,12 @@ func buildLogicalRouteHops(
 					if !ok {
 						continue
 					}
+					if !IsEdgeNodeHeartbeatFresh(hub, now, heartbeatFreshTTL) {
+						if staleHubSample == nil {
+							staleHubSample = hub
+						}
+						continue
+					}
 					totalCost := defaultFabricLogicalCostMs + rtt
 					if bestHub == nil || totalCost < bestCost || (totalCost == bestCost && hub.ID < bestHub.ID) {
 						bestHub = hub
@@ -1052,6 +1251,9 @@ func buildLogicalRouteHops(
 					}
 				}
 				if bestHub == nil {
+					if staleHubSample != nil {
+						return nil, 0, staleEdgeNodeError(staleHubSample, now, heartbeatFreshTTL)
+					}
 					return nil, 0, ErrNoRouteAvailable
 				}
 				return []edgeproto.RouteHop{
@@ -1138,25 +1340,91 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 	liveReverseTunnels map[int64]bool,
 	clientEntryRTTMs map[int64]int,
 ) (*EdgeNode, []edgeproto.RouteHop, int, error) {
+	return s.selectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNodeID, liveReverseTunnels, clientEntryRTTMs, false)
+}
+
+// SelectBestNonCentreIngressAndRouteWithRTT selects the best fresh public ingress node
+// across non-centre zones only (used for unpinned cross-zone fallback so centre_isvoro
+// never serves tenant ingress traffic).
+func (s *BerthZoneService) SelectBestNonCentreIngressAndRouteWithRTT(
+	ctx context.Context,
+	landingNodeID int64,
+	liveReverseTunnels map[int64]bool,
+	clientEntryRTTMs map[int64]int,
+) (*EdgeNode, []edgeproto.RouteHop, int, error) {
+	return s.selectBestIngressAndRouteWithRTT(ctx, 0, landingNodeID, liveReverseTunnels, clientEntryRTTMs, true)
+}
+
+func (s *BerthZoneService) selectBestIngressAndRouteWithRTT(
+	ctx context.Context,
+	clientZoneID, landingNodeID int64,
+	liveReverseTunnels map[int64]bool,
+	clientEntryRTTMs map[int64]int,
+	excludeCentre bool,
+) (*EdgeNode, []edgeproto.RouteHop, int, error) {
 	nodes, err := s.store.ListNodes(ctx)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 
+	var centreZoneIDs map[int64]bool
+	if excludeCentre {
+		zones, zErr := s.store.ListZones(ctx)
+		if zErr != nil {
+			return nil, nil, 0, zErr
+		}
+		centreZoneIDs = make(map[int64]bool, 2)
+		for _, z := range zones {
+			if z.IsCentre {
+				centreZoneIDs[z.ID] = true
+			}
+		}
+	}
+
+	now := s.now()
+	freshTTL := s.HeartbeatFreshTTL()
+
+	var dstNode *EdgeNode
+	for i := range nodes {
+		if nodes[i].ID == landingNodeID {
+			dstNode = &nodes[i]
+			break
+		}
+	}
+	if dstNode == nil || dstNode.Status != EdgeNodeStatusActive {
+		return nil, nil, 0, ErrNoRouteAvailable
+	}
+	if !IsEdgeNodeHeartbeatFresh(dstNode, now, freshTTL) {
+		return nil, nil, 0, staleEdgeNodeError(dstNode, now, freshTTL)
+	}
+
 	candidates := make([]EdgeNode, 0, 8)
-	for _, n := range nodes {
+	var staleIngressSample *EdgeNode
+	for i := range nodes {
+		n := nodes[i]
 		if !isZoneClientEntry(n) {
 			continue
 		}
+		if excludeCentre && centreZoneIDs[n.ZoneID] {
+			continue
+		}
 		if clientZoneID > 0 && n.ZoneID != clientZoneID {
+			continue
+		}
+		if !IsEdgeNodeHeartbeatFresh(&n, now, freshTTL) {
+			if staleIngressSample == nil {
+				cp := n
+				staleIngressSample = &cp
+			}
 			continue
 		}
 		candidates = append(candidates, n)
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
 
-	freshMeasured := s.snapshotFreshMeasured(time.Now())
+	freshMeasured := s.snapshotFreshMeasured(now)
 
+	var firstStaleErr error
 	selectPass := func(allowBackupOnly bool) (*EdgeNode, []edgeproto.RouteHop, int) {
 		var bestIngress *EdgeNode
 		var bestHops []edgeproto.RouteHop
@@ -1168,9 +1436,12 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 				continue
 			}
 			hops, pathCost, err := buildLogicalRouteHops(
-				nodes, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false,
+				nodes, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false, now, freshTTL,
 			)
 			if err != nil {
+				if firstStaleErr == nil && errors.Is(err, ErrEdgeNodeStale) {
+					firstStaleErr = err
+				}
 				continue
 			}
 			totalCost := pathCost
@@ -1186,13 +1457,19 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 		return bestIngress, bestHops, bestCost
 	}
 
-	// Pass 1 prefers normal public ingress nodes; Pass 2 falls back to backup_only ingress nodes
-	// only if zero normal public ingress nodes can reach landingNodeID.
+	// Pass 1 prefers normal fresh public ingress nodes; Pass 2 falls back to fresh backup_only
+	// ingress nodes only if zero normal fresh public ingress nodes can reach landingNodeID.
 	if bestIngress, bestHops, bestCost := selectPass(false); bestIngress != nil {
 		return bestIngress, bestHops, bestCost, nil
 	}
 	if bestIngress, bestHops, bestCost := selectPass(true); bestIngress != nil {
 		return bestIngress, bestHops, bestCost, nil
+	}
+	if firstStaleErr != nil {
+		return nil, nil, 0, firstStaleErr
+	}
+	if staleIngressSample != nil {
+		return nil, nil, 0, staleEdgeNodeError(staleIngressSample, now, freshTTL)
 	}
 	return nil, nil, 0, ErrNoRouteAvailable
 }
@@ -1445,19 +1722,25 @@ func syncEdgeLandingProxiesOnNodeUpdate(ctx context.Context, tx *sql.Tx, nodeID 
 }
 
 func (s *sqlZoneStore) RecordHeartbeat(ctx context.Context, nodeID int64, upd EdgeHeartbeatUpdate, at time.Time) (*EdgeNode, error) {
+	at = at.UTC().Truncate(time.Microsecond)
 	var metaParam sql.NullString
 	if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" && trimmed != "null" {
 		metaParam = sql.NullString{String: trimmed, Valid: true}
 	}
 	row := s.db.QueryRowContext(ctx, `
 		UPDATE berth_edge_nodes SET
-			status = CASE WHEN status IN ('suspended', 'draining') OR $2 = '' THEN status ELSE $2 END,
-			exit_ip = CASE WHEN $3 <> '' THEN $3 ELSE exit_ip END,
-			exit_country_code = CASE WHEN $4 <> '' THEN $4 ELSE exit_country_code END,
-			exit_timezone = CASE WHEN $5 <> '' THEN $5 ELSE exit_timezone END,
-			exit_locale = CASE WHEN $6 <> '' THEN $6 ELSE exit_locale END,
-			exit_asn_class = CASE WHEN $7 <> '' THEN $7 ELSE exit_asn_class END,
+			status = CASE
+				WHEN last_heartbeat_at IS NOT NULL AND $9 < last_heartbeat_at THEN status
+				WHEN status IN ('suspended', 'draining') OR $2 = '' THEN status
+				ELSE $2
+			END,
+			exit_ip = CASE WHEN (last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at) AND $3 <> '' THEN $3 ELSE exit_ip END,
+			exit_country_code = CASE WHEN (last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at) AND $4 <> '' THEN $4 ELSE exit_country_code END,
+			exit_timezone = CASE WHEN (last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at) AND $5 <> '' THEN $5 ELSE exit_timezone END,
+			exit_locale = CASE WHEN (last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at) AND $6 <> '' THEN $6 ELSE exit_locale END,
+			exit_asn_class = CASE WHEN (last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at) AND $7 <> '' THEN $7 ELSE exit_asn_class END,
 			meta = CASE
+				WHEN last_heartbeat_at IS NOT NULL AND $9 < last_heartbeat_at THEN COALESCE(meta, '{}'::jsonb)
 				WHEN $8::jsonb IS NOT NULL AND jsonb_typeof($8::jsonb) = 'object' THEN
 					(CASE WHEN jsonb_typeof(meta) = 'object' THEN meta ELSE '{}'::jsonb END)
 					|| jsonb_build_object(
@@ -1475,8 +1758,8 @@ func (s *sqlZoneStore) RecordHeartbeat(ctx context.Context, nodeID int64, upd Ed
 				ELSE
 					COALESCE(meta, '{}'::jsonb)
 			END,
-			last_heartbeat_at = $9,
-			updated_at = NOW()
+			last_heartbeat_at = CASE WHEN last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at THEN $9 ELSE last_heartbeat_at END,
+			updated_at = CASE WHEN last_heartbeat_at IS NULL OR $9 >= last_heartbeat_at THEN NOW() ELSE updated_at END
 		WHERE id = $1
 		RETURNING `+edgeNodeSelectCols,
 		nodeID, upd.Status, upd.ExitIP, upd.ExitCountryCode, upd.ExitTimezone,
@@ -1688,11 +1971,16 @@ func (m *MemoryZoneStore) UpdateNode(_ context.Context, n EdgeNode) (*EdgeNode, 
 }
 
 func (m *MemoryZoneStore) RecordHeartbeat(_ context.Context, nodeID int64, upd EdgeHeartbeatUpdate, at time.Time) (*EdgeNode, error) {
+	at = at.UTC().Truncate(time.Microsecond)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.nodes[nodeID]
 	if !ok {
 		return nil, ErrEdgeZoneNotFound
+	}
+	if cur.LastHeartbeatAt != nil && at.Before(cur.LastHeartbeatAt.UTC().Truncate(time.Microsecond)) {
+		cp := cur
+		return &cp, nil
 	}
 	if cur.Status != EdgeNodeStatusSuspended && cur.Status != EdgeNodeStatusDraining && upd.Status != "" {
 		cur.Status = upd.Status

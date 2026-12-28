@@ -396,6 +396,7 @@ func TestEdgeCredentials_SIWCAndGrokOAuthIdentity(t *testing.T) {
 	zones := NewBerthZoneServiceWithStore(zoneStore)
 	zList, err := zones.ListZones(ctx)
 	require.NoError(t, err)
+	hb := time.Now()
 	landing, err := zones.CreateNode(ctx, EdgeNode{
 		Name:            "edge-us",
 		ZoneID:          zList[2].ID,
@@ -403,6 +404,7 @@ func TestEdgeCredentials_SIWCAndGrokOAuthIdentity(t *testing.T) {
 		PublicAddr:      "http://1.2.3.4:19443",
 		ExitCountryCode: "US",
 		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 

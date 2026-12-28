@@ -767,7 +767,7 @@ impl CentralClient {
                 body,
             )
             .await
-            .map_err(|e| CredentialError::Unavailable(e.to_string()))?;
+            .map_err(|e| CredentialError::Unavailable(format!("{e:#}")))?;
         if code == 204 {
             if std::env::var("BERTH_EDGE_ALLOW_UNWIRED_204").as_deref() == Ok("1") {
                 return Ok(None);
@@ -816,7 +816,7 @@ impl CentralClient {
                 body,
             )
             .await
-            .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+            .map_err(|e| PermitError::Unavailable(format!("{e:#}")))?;
         if code == 204 {
             if std::env::var("BERTH_EDGE_ALLOW_UNWIRED_204").as_deref() == Ok("1") {
                 return Ok(None);
@@ -886,7 +886,7 @@ impl CentralClient {
                 body,
             )
             .await
-            .map_err(|e| PermitError::Unavailable(e.to_string()))?;
+            .map_err(|e| PermitError::Unavailable(format!("{e:#}")))?;
         if code == 204 {
             if std::env::var("BERTH_EDGE_ALLOW_UNWIRED_204").as_deref() == Ok("1") {
                 return Ok(true);
@@ -1491,6 +1491,168 @@ mod tests {
         );
 
         data_task.await.unwrap();
+        ctrl_task.abort();
+        fb.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn central_fabric_error_chain_formats_underlying_cause_without_leaking_secrets() {
+        use fabric_proto::{
+            DataplaneCapabilityStatus, HealthResponse, HttpResponse, PlanTrunkResponse,
+            RegisterBusinessResponse, read_http_request, write_http_response,
+        };
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_sock = dir.path().join("fabricd-err-chain.sock");
+        let ctrl_ln = UnixListener::bind(&ctrl_sock).unwrap();
+
+        let root_cause = "no healthy physical path to isvoro-hk (carrier probe timeout)";
+        let secret_fabric_token = "secret-fabric-auth-token-9f8e7d6c5b4a";
+        let root_cause_c = root_cause.to_string();
+
+        let ctrl_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ctrl_ln.accept().await {
+                let root_cause_c = root_cause_c.clone();
+                tokio::spawn(async move {
+                    let Ok(req) = read_http_request(&mut s).await else { return };
+                    let resp = match (req.method.as_str(), req.path.as_str()) {
+                        ("GET", "/v1/health") => HttpResponse::json(
+                            200,
+                            serde_json::to_vec(&HealthResponse {
+                                status: "ok".into(),
+                                node_id: "houston-vm103".into(),
+                                version: "0.2.0".into(),
+                                protocol: "v1".into(),
+                                kernel_fastpath: true,
+                                dataplane_name: "splice".into(),
+                                capabilities: DataplaneCapabilityStatus::default(),
+                                active_businesses: 1,
+                                active_routes: 0,
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/businesses/register") => HttpResponse::json(
+                            200,
+                            serde_json::to_vec(&RegisterBusinessResponse {
+                                lease_id: "lease-err-chain".into(),
+                                ttl_secs: 60,
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/trunk/plan") => HttpResponse::json(
+                            200,
+                            serde_json::to_vec(&PlanTrunkResponse {
+                                eligible: false,
+                                dst_node_id: "isvoro-hk".into(),
+                                service_tag: "berth.bhe1".into(),
+                                mode: TrunkProtectionMode::E2eTls13,
+                                selected: None,
+                                alternates: Vec::new(),
+                                error_code: Some(fabric_proto::TrunkErrorCode::TrunkUnavailable),
+                                reason: root_cause_c,
+                            })
+                            .unwrap(),
+                        ),
+                        _ => HttpResponse::json(200, b"{}".to_vec()),
+                    };
+                    let _ = write_http_response(&mut s, &resp).await;
+                });
+            }
+        });
+
+        let fcfg = crate::fabric::FabricIntegrationConfig {
+            enabled: Some(true),
+            trunk_enabled: true,
+            socket: ctrl_sock.to_string_lossy().into_owned(),
+            auth_token: secret_fabric_token.into(),
+            trunk_mgmt_peer_node_id: Some("isvoro-hk".into()),
+            ..Default::default()
+        };
+        let fb = FabricBridge::start_with_timing(
+            fcfg,
+            103,
+            "houston-vm103",
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bridge");
+
+        let key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let cli = CentralClient::new_with_fabric(
+            "https://berth.test",
+            103,
+            key,
+            Some(Arc::clone(&fb)),
+        )
+        .unwrap();
+
+        let hb_err = cli
+            .heartbeat_snapshot()
+            .await
+            .expect_err("heartbeat must fail when fabricd reports no healthy path");
+        let shallow = format!("{hb_err}");
+        let full_chain = format!("{hb_err:#}");
+        assert!(
+            shallow.contains("central HarborFabric trunk dial"),
+            "outer context missing: {shallow}"
+        );
+        assert!(
+            !shallow.contains(root_cause),
+            "regression check: Display without # swallows root cause: {shallow}"
+        );
+        assert!(
+            full_chain.contains("central HarborFabric trunk dial")
+                && full_chain.contains(root_cause),
+            "alternate Display {{e:#}} must include outer context and fabricd root cause: {full_chain}"
+        );
+
+        let poll_err = cli
+            .poll_oauth_tasks(1)
+            .await
+            .expect_err("oauth long-poll must fail with fabricd root cause");
+        let poll_chain = format!("{poll_err:#}");
+        assert!(
+            poll_chain.contains("/api/v1/internal/edge/oauth-tasks")
+                && poll_chain.contains(root_cause),
+            "oauth long-poll {{e:#}} must include path and fabricd root cause: {poll_chain}"
+        );
+
+        let cred_err = cli
+            .fetch_upstream_credential("lease-1", 30)
+            .await
+            .expect_err("credential lookup must propagate root cause");
+        let permit_err = cli
+            .acquire_account_permit("lease-1", 30, "op-1")
+            .await
+            .expect_err("permit acquire must propagate root cause");
+        let refresh_err = cli
+            .refresh_account_permit("lease-1", 30, 0, "op-1")
+            .await
+            .expect_err("permit refresh must propagate root cause");
+
+        for rendered in [
+            &full_chain,
+            &poll_chain,
+            &cred_err.to_string(),
+            &permit_err.to_string(),
+            &refresh_err.to_string(),
+        ] {
+            assert!(
+                rendered.contains(root_cause),
+                "expected underlying fabricd root cause in: {rendered}"
+            );
+            assert!(
+                !rendered.contains(secret_fabric_token)
+                    && !rendered.contains("Bearer ")
+                    && !rendered.contains(HEADER_NODE_SIGNATURE)
+                    && !rendered.contains("X-Fabric-Token"),
+                "formatted error chain must never leak secrets/tokens: {rendered}"
+            );
+        }
+
         ctrl_task.abort();
         fb.shutdown().await;
     }

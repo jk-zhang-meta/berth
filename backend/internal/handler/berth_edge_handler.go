@@ -533,12 +533,19 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 		}
 	}
 	now := time.Now()
-	node, err := h.zones.RecordHeartbeat(c.Request.Context(), nodeID, upd, now)
+	// Build signed RevocationSnapshot and load grant limits BEFORE persisting last_heartbeat_at
+	// so failed heartbeat responses never advance node liveness eligibility.
+	snap, err := h.leases.BuildRevocationSnapshot(c.Request.Context(), now)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	snap, err := h.leases.BuildRevocationSnapshot(c.Request.Context(), now)
+	grantLimits, glErr := h.grants.ListActiveNodeGrantLimits(c.Request.Context(), nodeID)
+	if glErr != nil {
+		response.ErrorFrom(c, glErr)
+		return
+	}
+	node, err := h.zones.RecordHeartbeat(c.Request.Context(), nodeID, upd, now)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -562,11 +569,6 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 				peerRoles[n.ID] = rolesCopy
 			}
 		}
-	}
-	grantLimits, glErr := h.grants.ListActiveNodeGrantLimits(c.Request.Context(), nodeID)
-	if glErr != nil {
-		response.ErrorFrom(c, glErr)
-		return
 	}
 	payload := gin.H{
 		"node":                node,

@@ -1116,14 +1116,14 @@ impl ReverseTunnelClient {
                     None
                 }
                 ConnectOutcome::SessionError(e) => {
-                    warn!("reverse_tunnel session {} ended: {e}", self.hub_addr);
+                    warn!("reverse_tunnel session {} ended: {e:#}", self.hub_addr);
                     backoff = base_backoff;
                     fast_retry_available = true;
                     None
                 }
                 ConnectOutcome::EarlyFabricDrop { err, feedback } => {
                     warn!(
-                        "reverse_tunnel early HarborFabric upstream drop {} error: {err}",
+                        "reverse_tunnel early HarborFabric upstream drop {} error: {err:#}",
                         self.hub_addr
                     );
                     if fast_retry_available
@@ -1136,7 +1136,7 @@ impl ReverseTunnelClient {
                     }
                 }
                 ConnectOutcome::DialOrHandshakeError(e) => {
-                    warn!("reverse_tunnel dial {} error: {e}", self.hub_addr);
+                    warn!("reverse_tunnel dial {} error: {e:#}", self.hub_addr);
                     None
                 }
             };

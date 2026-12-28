@@ -150,23 +150,26 @@ func TestWave1_LeaseSiblingKeyRedactionExpiryAndFailoverCallerCheck(t *testing.T
 
 	zones, err := zoneSvc.ListZones(ctx)
 	require.NoError(t, err)
+	hb := time.Now()
 	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{
-		Name:          "relay-hk",
-		ZoneID:        zones[2].ID,
-		Roles:         []string{EdgeRoleIngressRelay},
-		PublicAddr:    "https://relay.example.com:19443",
-		TunnelAddr:    "10.0.0.1:19443",
-		ExitIP:        "198.51.100.1",
-		PubkeyEd25519: "secret-pub-1",
-		Status:        EdgeNodeStatusActive,
-		Meta:          []byte(`{"internal_ip":"10.0.0.1"}`),
+		Name:            "relay-hk",
+		ZoneID:          zones[2].ID,
+		Roles:           []string{EdgeRoleIngressRelay},
+		PublicAddr:      "https://relay.example.com:19443",
+		TunnelAddr:      "10.0.0.1:19443",
+		ExitIP:          "198.51.100.1",
+		PubkeyEd25519:   "secret-pub-1",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
+		Meta:            []byte(`{"internal_ip":"10.0.0.1"}`),
 	})
 	require.NoError(t, err)
 	rogue, err := zoneSvc.CreateNode(ctx, EdgeNode{
-		Name:   "rogue-node",
-		ZoneID: zones[2].ID,
-		Roles:  []string{EdgeRoleTransit},
-		Status: EdgeNodeStatusActive,
+		Name:            "rogue-node",
+		ZoneID:          zones[2].ID,
+		Roles:           []string{EdgeRoleTransit},
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	landing, err := zoneSvc.CreateNode(ctx, EdgeNode{
@@ -180,6 +183,7 @@ func TestWave1_LeaseSiblingKeyRedactionExpiryAndFailoverCallerCheck(t *testing.T
 		ExitLocale:      "ja_JP.UTF-8",
 		PubkeyEd25519:   "secret-pub-2",
 		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 		Meta:            []byte(`{"agent_version":"0.2.25"}`),
 	})
 	require.NoError(t, err)

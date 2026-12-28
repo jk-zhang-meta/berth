@@ -38,13 +38,14 @@ func TestBerthEdgeLeaseService_MintRenewRevokeFailoverAndStrictEgress(t *testing
 		zoneBySlug[z.Slug] = z.ID
 	}
 
-	relayCN, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "gz-relay", ZoneID: zoneBySlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.0.1.1:9443", Status: EdgeNodeStatusActive})
+	hb := time.Now()
+	relayCN, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "gz-relay", ZoneID: zoneBySlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.0.1.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	landingJP1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "tokyo-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.2.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo", ExitLocale: "ja_JP.UTF-8"})
+	landingJP1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "tokyo-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.2.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo", ExitLocale: "ja_JP.UTF-8"})
 	require.NoError(t, err)
-	landingJP2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "tokyo-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.2.2:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo", ExitLocale: "ja_JP.UTF-8"})
+	landingJP2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "tokyo-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.2.2:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo", ExitLocale: "ja_JP.UTF-8"})
 	require.NoError(t, err)
-	landingUS, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "houston-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.3.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8"})
+	landingUS, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "houston-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.0.3.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8"})
 	require.NoError(t, err)
 
 	_, err = zoneSvc.CreateLink(ctx, ServerLink{SrcNodeID: relayCN.ID, DstNodeID: landingJP1.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassIPLC, Weight: 10, RTTMs: 30, Enabled: true})
@@ -198,13 +199,14 @@ func TestBerthEdgeLeaseService_CoordinateFailoverAutoResolvesCandidatesFromStore
 	for _, z := range zones {
 		zoneBySlug[z.Slug] = z.ID
 	}
-	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "relay-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.1.0.1:9443", Status: EdgeNodeStatusActive})
+	hb := time.Now()
+	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "relay-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.1.0.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	sg1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.1.1.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
+	sg1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.1.1.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
 	require.NoError(t, err)
-	sg2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.1.1.2:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
+	sg2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.1.1.2:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
 	require.NoError(t, err)
-	us1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "us-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.1.2.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "US", ExitTimezone: "America/Los_Angeles", ExitLocale: "en_US.UTF-8"})
+	us1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "us-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.1.2.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "US", ExitTimezone: "America/Los_Angeles", ExitLocale: "en_US.UTF-8"})
 	require.NoError(t, err)
 	for _, dst := range []*EdgeNode{sg1, sg2, us1} {
 		_, err = zoneSvc.CreateLink(ctx, ServerLink{SrcNodeID: relay.ID, DstNodeID: dst.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 10, RTTMs: 25, Enabled: true})
@@ -271,11 +273,12 @@ func TestBerthEdgeLeaseService_RenewAllowsSignedBRT2HubHandoffAndRejectsLegacyDi
 	for _, z := range zones {
 		zoneBySlug[z.Slug] = z.ID
 	}
-	po0GZ, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zoneBySlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive})
+	hb := time.Now()
+	po0GZ, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "po0-gz", ZoneID: zoneBySlug["cn_mainland"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	hySG, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", TunnelAddr: "178.173.239.234:19443", Status: EdgeNodeStatusActive})
+	hySG, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "hyonix-sg", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://178.173.239.234:19443", TunnelAddr: "178.173.239.234:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	legendSG, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "legend-sg", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive})
+	legendSG, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "legend-sg", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, ConnectMode: ConnectModeReverseTunnel, Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
 
 	now := time.Now()
@@ -470,13 +473,14 @@ func TestBerthEdgeLeaseService_CoordinateFailover403AccountLevelAndBlastRadius(t
 	for _, z := range zones {
 		zoneBySlug[z.Slug] = z.ID
 	}
-	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "relay-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.2.0.1:9443", Status: EdgeNodeStatusActive})
+	hb := time.Now()
+	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "relay-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, TunnelAddr: "10.2.0.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb})
 	require.NoError(t, err)
-	sg1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.1.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
+	sg1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.1.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
 	require.NoError(t, err)
-	sg2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.1.2:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
+	sg2, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "sg-2", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.1.2:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore", ExitLocale: "en_SG.UTF-8"})
 	require.NoError(t, err)
-	us1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "us-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.2.1:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8"})
+	us1, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "us-1", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleLanding}, TunnelAddr: "10.2.2.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8"})
 	require.NoError(t, err)
 	for _, dst := range []*EdgeNode{sg1, sg2, us1} {
 		_, err = zoneSvc.CreateLink(ctx, ServerLink{SrcNodeID: relay.ID, DstNodeID: dst.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 10, RTTMs: 20, Enabled: true})

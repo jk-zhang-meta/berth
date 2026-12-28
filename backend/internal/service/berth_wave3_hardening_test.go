@@ -211,9 +211,10 @@ func TestWave3_R5_LeaseExpiryCappedAtMarketplaceOrderAndAccountExpiry(t *testing
 	ctx := context.Background()
 	zones, err := zoneSvc.ListZones(ctx)
 	require.NoError(t, err)
+	hb := time.Now()
 	node, err := zoneSvc.CreateNode(ctx, EdgeNode{
-		Name: "landing-1", ZoneID: zones[0].ID, Roles: []string{EdgeRoleIngressRelay, EdgeRoleLanding},
-		PublicAddr: "https://landing-1.example.com", Status: EdgeNodeStatusActive,
+		Name: "landing-1", ZoneID: zones[2].ID, Roles: []string{EdgeRoleIngressRelay, EdgeRoleLanding},
+		PublicAddr: "https://landing-1.example.com", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb,
 		ExitTimezone: "America/Chicago", ExitCountryCode: "US",
 	})
 	require.NoError(t, err)

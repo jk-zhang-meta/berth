@@ -446,7 +446,7 @@ async fn main() -> Result<()> {
                                 );
                             }
                             Err(e) => {
-                                warn!("berth-edge[{node_name}] heartbeat failed: {e}");
+                                warn!("berth-edge[{node_name}] heartbeat failed: {e:#}");
                             }
                         }
                     }
@@ -552,7 +552,7 @@ async fn main() -> Result<()> {
             _ = wait_for_shutdown_signal() => {}
             Some(join_res) = mandatory_listeners.join_next() => {
                 let reason = match join_res {
-                    Ok((name, Err(e))) => format!("mandatory listener `{name}` exited with error: {e}"),
+                    Ok((name, Err(e))) => format!("mandatory listener `{name}` exited with error: {e:#}"),
                     Ok((name, Ok(()))) => format!("mandatory listener `{name}` exited unexpectedly"),
                     Err(e) => format!("mandatory listener task failed: {e}"),
                 };

@@ -120,19 +120,23 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 		return plan, nil
 	}
 
-	now := time.Now().UTC()
+	now := s.now().UTC()
 	exp := now.Add(defaultEdgeProbeTokenTTL)
+	freshTTL := s.zones.HeartbeatFreshTTL()
+	if !IsEdgeNodeHeartbeatFresh(landing, now, freshTTL) {
+		return plan, nil
+	}
 	freshMeasured := s.zones.snapshotFreshMeasured(now)
 	liveRev := s.liveTunnelsSnapshot(nil)
 
 	for i := range nodes {
 		ing := &nodes[i]
-		if !isZoneClientEntry(*ing) {
+		if !isZoneClientEntry(*ing) || !IsEdgeNodeHeartbeatFresh(ing, now, freshTTL) {
 			continue
 		}
 		// Use the exact same logical (ingress -> landing) intent builder as production routing;
 		// HarborFabric (`fabricd`) converges optimal multi-hop physical paths under redlines.
-		hops, pathCost, rErr := buildLogicalRouteHops(nodes, freshMeasured, ing.ID, landing.ID, liveRev, true)
+		hops, pathCost, rErr := buildLogicalRouteHops(nodes, freshMeasured, ing.ID, landing.ID, liveRev, true, now, freshTTL)
 		if rErr != nil || len(hops) == 0 {
 			continue
 		}

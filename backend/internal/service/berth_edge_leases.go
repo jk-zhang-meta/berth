@@ -162,6 +162,7 @@ type MintLeaseInput struct {
 	CohortLocale              string         `json:"cohort_locale"`
 	RequiredCohortTimezone    string         `json:"-"`
 	RequiredCohortCountryCode string         `json:"-"`
+	RequiredIngressNodeID     int64          `json:"-"`
 	LiveReverseTunnels        map[int64]bool `json:"-"`
 }
 
@@ -346,6 +347,8 @@ type BerthEdgeLeaseService struct {
 	keyID               string
 	leaseTTL            time.Duration
 	snapshotTTL         time.Duration
+	heartbeatFreshTTL   time.Duration
+	nowFn               func() time.Time
 	edgeDataPlaneStrict bool
 
 	failover403Mu      sync.Mutex
@@ -374,7 +377,11 @@ func NewBerthEdgeLeaseService(
 	priv ed25519.PrivateKey,
 	keyID string,
 ) *BerthEdgeLeaseService {
-	return NewBerthEdgeLeaseServiceWithStore(&sqlEdgeLeaseStore{db: db}, zones, grants, pub, priv, keyID)
+	store := &sqlEdgeLeaseStore{db: db}
+	svc := NewBerthEdgeLeaseServiceWithStore(store, zones, grants, pub, priv, keyID)
+	store.heartbeatFreshTTL = svc.HeartbeatFreshTTL
+	store.nowFn = svc.now
+	return svc
 }
 
 // NewBerthEdgeLeaseServiceWithStore constructs a BerthEdgeLeaseService backed by a custom store.
@@ -428,15 +435,101 @@ func (s *BerthEdgeLeaseService) SetEdgeDataPlaneStrict(strict bool) {
 }
 
 func (s *BerthEdgeLeaseService) SetSnapshotTTL(d time.Duration) {
-	if d > 0 {
-		s.snapshotTTL = d
+	if d <= 0 {
+		return
 	}
+	s.mu.Lock()
+	s.snapshotTTL = d
+	if s.heartbeatFreshTTL <= 0 && s.zones != nil {
+		// Acyclic lock order: BerthEdgeLeaseService.mu -> BerthZoneService.measuredMu (leaf).
+		s.zones.SetHeartbeatFreshTTL(EdgeHeartbeatFreshTTLForSnapshotTTL(d))
+	}
+	s.mu.Unlock()
+}
+
+// SetHeartbeatFreshTTL overrides the maximum allowed edge node heartbeat age for lease
+// allocation, failover, and route selection. When unset, it derives directly from snapshotTTL.
+func (s *BerthEdgeLeaseService) SetHeartbeatFreshTTL(d time.Duration) {
+	s.mu.Lock()
+	if d > 0 {
+		s.heartbeatFreshTTL = d
+	} else {
+		s.heartbeatFreshTTL = 0
+	}
+	eff := s.heartbeatFreshTTLLocked()
+	if s.zones != nil {
+		s.zones.SetHeartbeatFreshTTL(eff)
+	}
+	s.mu.Unlock()
+}
+
+func (s *BerthEdgeLeaseService) heartbeatFreshTTLLocked() time.Duration {
+	if s.heartbeatFreshTTL > 0 {
+		return s.heartbeatFreshTTL
+	}
+	return EdgeHeartbeatFreshTTLForSnapshotTTL(s.snapshotTTL)
+}
+
+// HeartbeatFreshTTL returns the effective stale-heartbeat threshold used to gate leases.
+func (s *BerthEdgeLeaseService) HeartbeatFreshTTL() time.Duration {
+	if s == nil {
+		return DefaultEdgeNodeHeartbeatFreshTTL
+	}
+	s.mu.RLock()
+	d := s.heartbeatFreshTTLLocked()
+	s.mu.RUnlock()
+	return d
+}
+
+// SetNowFunc overrides the wall clock used for freshness checks (intended for deterministic tests).
+func (s *BerthEdgeLeaseService) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.nowFn = fn
+	if s.zones != nil {
+		s.zones.SetNowFunc(fn)
+	}
+	s.mu.Unlock()
+}
+
+func (s *BerthEdgeLeaseService) now() time.Time {
+	if s != nil {
+		s.mu.RLock()
+		fn := s.nowFn
+		s.mu.RUnlock()
+		if fn != nil {
+			return fn()
+		}
+	}
+	return time.Now()
+}
+
+func (s *BerthEdgeLeaseService) isNodeHeartbeatFresh(n *EdgeNode, now time.Time) bool {
+	return IsEdgeNodeHeartbeatFresh(n, now, s.HeartbeatFreshTTL())
 }
 
 func (s *BerthEdgeLeaseService) SetLeaseTTL(d time.Duration) {
-	if d > 0 {
-		s.leaseTTL = d
+	if d <= 0 {
+		return
 	}
+	s.mu.Lock()
+	s.leaseTTL = d
+	s.mu.Unlock()
+}
+
+func (s *BerthEdgeLeaseService) getLeaseTTL() time.Duration {
+	if s == nil {
+		return DefaultEdgeLeaseTTL
+	}
+	s.mu.RLock()
+	d := s.leaseTTL
+	s.mu.RUnlock()
+	if d <= 0 {
+		return DefaultEdgeLeaseTTL
+	}
+	return d
 }
 
 // AssertDirectProviderEgressAllowed enforces Codex Blocker #1.1 on Central.
@@ -467,7 +560,7 @@ func (s *BerthEdgeLeaseService) liveTunnelsSnapshot(override map[int64]bool) map
 	}
 	var zoneSnap map[int64]bool
 	if s.zones != nil {
-		zoneSnap = s.zones.LiveReverseTunnelsSnapshot(time.Now())
+		zoneSnap = s.zones.LiveReverseTunnelsSnapshot(s.now())
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -544,6 +637,10 @@ type edgeLeaseFailoverCandidateResolver interface {
 	ListAuthorizedFailoverCandidates(ctx context.Context, userID, apiKeyID int64, platform string, excludeAccountID int64) ([]FailoverCandidate, error)
 }
 
+type edgeLeaseStaleFailoverDetector interface {
+	FindStaleAuthorizedFailoverNode(ctx context.Context, userID, apiKeyID int64, platform string, excludeAccountID int64) (*EdgeNode, error)
+}
+
 type edgeLeaseMarketplaceOrderResolver interface {
 	ResolveActiveMarketplaceOrderForLease(ctx context.Context, userID, apiKeyID, accountID int64) (orderID int64, orderExpiresAt *time.Time, accountExpiresAt *time.Time, err error)
 }
@@ -557,7 +654,7 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 	if in.PreferredZoneSlug == "" && in.ZonePreference != "" && !strings.EqualFold(strings.TrimSpace(in.ZonePreference), "auto") {
 		in.PreferredZoneSlug = strings.TrimSpace(in.ZonePreference)
 	}
-	now := time.Now()
+	now := s.now()
 
 	// 1. Resolve and strictly authorize the active schedulable account FIRST (honoring API key group,
 	//    steward ownership, and active marketplace rental orders) so we can pin its landing node.
@@ -570,11 +667,18 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 					if foResolver, ok := s.store.(edgeLeaseFailoverCandidateResolver); ok {
 						if cands, cErr := foResolver.ListAuthorizedFailoverCandidates(ctx, in.UserID, in.APIKeyID, in.Platform, 0); cErr == nil {
 							for _, cand := range cands {
-								if strings.EqualFold(strings.TrimSpace(cand.CohortTimezone), hint) ||
-									strings.EqualFold(strings.TrimSpace(cand.CohortCountryCode), hint) {
-									in.AccountID = cand.AccountID
-									break
+								if !strings.EqualFold(strings.TrimSpace(cand.CohortTimezone), hint) &&
+									!strings.EqualFold(strings.TrimSpace(cand.CohortCountryCode), hint) {
+									continue
 								}
+								if s.zones != nil && cand.LandingNodeID > 0 {
+									node, nErr := s.zones.GetNode(ctx, cand.LandingNodeID)
+									if nErr != nil || node == nil || node.Status != EdgeNodeStatusActive || !s.isNodeHeartbeatFresh(node, now) {
+										continue
+									}
+								}
+								in.AccountID = cand.AccountID
+								break
 							}
 						}
 					}
@@ -650,6 +754,7 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 			var pinnedGrant *LandingNodeGrant
 			var hintGrant *LandingNodeGrant
 			var fallbackGrant *LandingNodeGrant
+			var staleLandingSample *EdgeNode
 			for i := range userGrants {
 				g := &userGrants[i]
 				if g.Status != GrantStatusActive {
@@ -680,6 +785,12 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 					// Account has an authoritative edge landing pin; never select a different landing node.
 					continue
 				}
+				if !s.isNodeHeartbeatFresh(node, now) {
+					if staleLandingSample == nil {
+						staleLandingSample = node
+					}
+					continue
+				}
 				if fallbackGrant == nil {
 					fallbackGrant = g
 				}
@@ -694,7 +805,11 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 				// Authorized renter/caller on an account pinned to a seller's edge landing proxy:
 				// bind the active grant backing that proxy so the rented account exits from its pinned IP.
 				if authResolver, ok := s.store.(edgeLeaseAuthorizedAccountResolver); ok {
-					if backingGrantID, bErr := authResolver.ResolveActiveGrantForProxy(ctx, pinnedProxyID); bErr == nil && backingGrantID > 0 {
+					backingGrantID, bErr := authResolver.ResolveActiveGrantForProxy(ctx, pinnedProxyID)
+					if bErr != nil && !errors.Is(bErr, sql.ErrNoRows) {
+						return nil, fmt.Errorf("resolve active grant for proxy %d: %w", pinnedProxyID, bErr)
+					}
+					if backingGrantID > 0 {
 						if bg, bgErr := s.grants.GetGrant(ctx, backingGrantID); bgErr == nil && bg != nil && bg.Status == GrantStatusActive && bg.NodeID == pinnedEdgeNodeID {
 							chosen = bg
 							grantBackedByAuthorizedAccount = true
@@ -711,6 +826,9 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 			}
 			if chosen == nil {
 				chosen = fallbackGrant
+			}
+			if chosen == nil && staleLandingSample != nil {
+				return nil, staleEdgeNodeError(staleLandingSample, now, s.HeartbeatFreshTTL())
 			}
 			if chosen != nil {
 				in.GrantID = chosen.ID
@@ -739,11 +857,17 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		return nil, fmt.Errorf("%w: node %s does not have landing role", ErrEdgeLeaseInvalid, landingNode.Name)
 	}
 
-	// Validate landing grant. When an account is pinned to a Berth Edge Landing proxy,
-	// enforce a positive active grant even if the caller supplied landing_node_id directly.
+	// Validate landing grant BEFORE surfacing node heartbeat diagnostics so unauthorized
+	// callers receive 403 ErrLandingGrantForbidden rather than node liveness details.
+	// When an account is pinned to a Berth Edge Landing proxy, enforce a positive active
+	// grant even if the caller supplied landing_node_id directly.
 	if in.GrantID <= 0 && pinnedEdgeNodeID > 0 && pinnedProxyID > 0 && s.grants != nil {
 		if authResolver, ok := s.store.(edgeLeaseAuthorizedAccountResolver); ok {
-			if backingGrantID, bErr := authResolver.ResolveActiveGrantForProxy(ctx, pinnedProxyID); bErr == nil && backingGrantID > 0 {
+			backingGrantID, bErr := authResolver.ResolveActiveGrantForProxy(ctx, pinnedProxyID)
+			if bErr != nil && !errors.Is(bErr, sql.ErrNoRows) {
+				return nil, fmt.Errorf("resolve active grant for proxy %d: %w", pinnedProxyID, bErr)
+			}
+			if backingGrantID > 0 {
 				in.GrantID = backingGrantID
 				grantBackedByAuthorizedAccount = true
 			}
@@ -791,6 +915,17 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 			return nil, err
 		}
 		if grant.GranteeUserID != in.UserID {
+			if !grantBackedByAuthorizedAccount && pinnedEdgeNodeID > 0 && pinnedProxyID > 0 {
+				if authResolver, ok := s.store.(edgeLeaseAuthorizedAccountResolver); ok {
+					backingGrantID, bErr := authResolver.ResolveActiveGrantForProxy(ctx, pinnedProxyID)
+					if bErr != nil && !errors.Is(bErr, sql.ErrNoRows) {
+						return nil, fmt.Errorf("resolve active grant for proxy %d: %w", pinnedProxyID, bErr)
+					}
+					if backingGrantID == in.GrantID {
+						grantBackedByAuthorizedAccount = true
+					}
+				}
+			}
 			if !(grantBackedByAuthorizedAccount && pinnedProxyID > 0 && grant.ProxyID != nil && *grant.ProxyID == pinnedProxyID) {
 				return nil, ErrLandingGrantForbidden
 			}
@@ -819,6 +954,10 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		}
 	}
 
+	if !s.isNodeHeartbeatFresh(landingNode, now) {
+		return nil, staleEdgeNodeError(landingNode, now, s.HeartbeatFreshTTL())
+	}
+
 	// Resolve client zone via FR-138.
 	zoneRes, err := s.zones.ResolveClientZone(ctx, ZoneResolutionInput{
 		PinnedZoneSlug:    in.PinnedZoneSlug,
@@ -835,6 +974,7 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 
 	var clientZoneID int64
 	clientZoneSlug := ""
+	zoneSource := zoneRes.Source
 	if zoneRes.Zone != nil {
 		clientZoneID = zoneRes.Zone.ID
 		clientZoneSlug = zoneRes.Zone.Slug
@@ -843,13 +983,59 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 	// Select best active public zone entry node and build logical (ingress -> landing) intent.
 	// HarborFabric (`fabricd`) owns physical multi-hop convergence and carrier redlines.
 	liveTunnels := s.liveTunnelsSnapshot(in.LiveReverseTunnels)
-	ingressNode, routeChain, _, err := s.zones.SelectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNode.ID, liveTunnels, in.EntryRTTMs)
-	if err != nil && clientZoneID > 0 {
-		// Fall back to any non-centre public entry if resolved zone has no reachable entry node.
-		ingressNode, routeChain, _, err = s.zones.SelectBestIngressAndRouteWithRTT(ctx, 0, landingNode.ID, liveTunnels, in.EntryRTTMs)
-	}
-	if err != nil {
-		return nil, err
+	var ingressNode *EdgeNode
+	var routeChain []edgeproto.RouteHop
+	if in.RequiredIngressNodeID > 0 {
+		// Failover replacement leases must remain anchored to the originating ingress node so
+		// that ingress can execute or dispatch the retry instead of receiving a foreign 1-hop route.
+		ingressNode, err = s.zones.GetNode(ctx, in.RequiredIngressNodeID)
+		if err != nil {
+			return nil, err
+		}
+		if ingressNode == nil || ingressNode.Status != EdgeNodeStatusActive {
+			return nil, ErrNoRouteAvailable
+		}
+		if !s.isNodeHeartbeatFresh(ingressNode, now) {
+			return nil, staleEdgeNodeError(ingressNode, now, s.HeartbeatFreshTTL())
+		}
+		routeChain, _, err = s.zones.ResolveLogicalRoute(ctx, ingressNode.ID, landingNode.ID, liveTunnels)
+		if err != nil {
+			return nil, err
+		}
+		zoneSource = "failover_pinned"
+		clientZoneSlug = ""
+		if ingressNode.ZoneID > 0 {
+			if zones, zErr := s.zones.ListZones(ctx); zErr == nil {
+				for _, z := range zones {
+					if z.ID == ingressNode.ZoneID {
+						clientZoneSlug = z.Slug
+						break
+					}
+				}
+			}
+		}
+	} else {
+		ingressNode, routeChain, _, err = s.zones.SelectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNode.ID, liveTunnels, in.EntryRTTMs)
+		if err != nil && clientZoneID > 0 && zoneRes.Source != "pinned" &&
+			(errors.Is(err, ErrNoRouteAvailable) || errors.Is(err, ErrEdgeNodeStale)) {
+			// Fall back to any non-centre public entry if an unpinned resolved zone has no reachable entry node.
+			ingressNode, routeChain, _, err = s.zones.SelectBestNonCentreIngressAndRouteWithRTT(ctx, landingNode.ID, liveTunnels, in.EntryRTTMs)
+			if err == nil && ingressNode != nil && ingressNode.ZoneID > 0 && ingressNode.ZoneID != clientZoneID {
+				zoneSource = "fallback"
+				clientZoneSlug = ""
+				if zones, zErr := s.zones.ListZones(ctx); zErr == nil {
+					for _, z := range zones {
+						if z.ID == ingressNode.ZoneID {
+							clientZoneSlug = z.Slug
+							break
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	cohortTZ := strings.TrimSpace(landingNode.ExitTimezone)
@@ -910,7 +1096,7 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 	}
 
 	leaseID := uuid.NewString()
-	exp := now.Add(s.leaseTTL)
+	exp := now.Add(s.getLeaseTTL())
 	if grantExpiry != nil && grantExpiry.Before(exp) {
 		exp = *grantExpiry
 	}
@@ -972,7 +1158,7 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 		return nil, err
 	}
 
-	return buildMintedLeaseResponse(rec, tok, clientZoneSlug, zoneRes.Source, ingressNode, landingNode), nil
+	return buildMintedLeaseResponse(rec, tok, clientZoneSlug, zoneSource, ingressNode, landingNode), nil
 }
 
 func redactEdgeNodeForTenant(n *EdgeNode, isIngress bool) *EdgeNode {
@@ -1123,7 +1309,8 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if callerAPIKeyID > 0 && rec.APIKeyID > 0 && callerAPIKeyID != rec.APIKeyID {
 		return nil, ErrEdgeLeaseForbidden
 	}
-	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
+	now := s.now()
+	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt)) {
 		return nil, ErrEdgeLeaseRevoked
 	}
 	// Reject persisted legacy multi-hop transit routes (physical transit hops retired under HarborFabric
@@ -1131,24 +1318,6 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if !isAllowedLogicalRouteChain(rec.RouteChain) {
 		return nil, ErrEdgeLeaseRevoked
 	}
-	// If the lease targets a reverse-tunnel landing and live hub telemetry is active, verify the
-	// assigned BRT2 hub (or direct hub) still matches the current live route; otherwise force remint.
-	if s.zones != nil && len(rec.RouteChain) >= 2 && rec.RouteChain[len(rec.RouteChain)-1].LinkClass == LinkClassReverseTunnel {
-		if liveTunnels := s.liveTunnelsSnapshot(nil); liveTunnels != nil {
-			srcID := rec.RouteChain[0].NodeID
-			dstID := rec.RouteChain[len(rec.RouteChain)-1].NodeID
-			resolved, _, rErr := s.zones.ResolveLogicalRoute(ctx, srcID, dstID, liveTunnels)
-			if rErr != nil || len(resolved) != len(rec.RouteChain) {
-				return nil, ErrEdgeLeaseRevoked
-			}
-			for i := range resolved {
-				if resolved[i].NodeID != rec.RouteChain[i].NodeID || resolved[i].LinkClass != rec.RouteChain[i].LinkClass {
-					return nil, ErrEdgeLeaseRevoked
-				}
-			}
-		}
-	}
-	now := time.Now()
 	if !rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt) {
 		return nil, ErrEdgeLeaseRevoked
 	}
@@ -1185,7 +1354,7 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 		}
 	}
 
-	nextExpiry := now.Add(s.leaseTTL)
+	nextExpiry := now.Add(s.getLeaseTTL())
 	if rec.GrantID > 0 && s.grants != nil {
 		grant, err := s.grants.GetGrant(ctx, rec.GrantID)
 		if err != nil {
@@ -1226,6 +1395,83 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 		}
 	}
 
+	var landingNode, ingressNode *EdgeNode
+	if s.zones != nil {
+		if rec.LandingNodeID > 0 {
+			ln, lErr := s.zones.GetNode(ctx, rec.LandingNodeID)
+			if lErr != nil {
+				if errors.Is(lErr, ErrEdgeZoneNotFound) {
+					return nil, ErrEdgeLeaseRevoked
+				}
+				return nil, fmt.Errorf("verify lease landing node %d: %w", rec.LandingNodeID, lErr)
+			}
+			if ln == nil {
+				return nil, ErrEdgeLeaseRevoked
+			}
+			if ln.Status != EdgeNodeStatusActive {
+				return nil, fmt.Errorf("%w: landing node %s is not active", ErrNoRouteAvailable, ln.Name)
+			}
+			if !s.isNodeHeartbeatFresh(ln, now) {
+				return nil, staleEdgeNodeError(ln, now, s.HeartbeatFreshTTL())
+			}
+			landingNode = ln
+		}
+		if rec.IngressNodeID > 0 {
+			if rec.IngressNodeID == rec.LandingNodeID && landingNode != nil {
+				ingressNode = landingNode
+			} else {
+				inNode, iErr := s.zones.GetNode(ctx, rec.IngressNodeID)
+				if iErr != nil {
+					if errors.Is(iErr, ErrEdgeZoneNotFound) {
+						return nil, ErrEdgeLeaseRevoked
+					}
+					return nil, fmt.Errorf("verify lease ingress node %d: %w", rec.IngressNodeID, iErr)
+				}
+				if inNode == nil {
+					return nil, ErrEdgeLeaseRevoked
+				}
+				if inNode.Status != EdgeNodeStatusActive {
+					return nil, fmt.Errorf("%w: ingress node %s is not active", ErrNoRouteAvailable, inNode.Name)
+				}
+				if !s.isNodeHeartbeatFresh(inNode, now) {
+					return nil, staleEdgeNodeError(inNode, now, s.HeartbeatFreshTTL())
+				}
+				ingressNode = inNode
+			}
+		}
+
+		// Revalidate reverse-tunnel routes unconditionally (even if telemetry is empty post-restart)
+		// AND revalidate whenever the landing node is currently configured for reverse-tunnel mode
+		// so direct leases cannot keep renewing after a landing moves behind NAT.
+		needRouteRevalidation := (len(rec.RouteChain) >= 2 && rec.RouteChain[len(rec.RouteChain)-1].LinkClass == LinkClassReverseTunnel) ||
+			(landingNode != nil && landingNode.ConnectMode == ConnectModeReverseTunnel)
+		if needRouteRevalidation {
+			if len(rec.RouteChain) < 2 {
+				return nil, ErrEdgeLeaseRevoked
+			}
+			srcID := rec.RouteChain[0].NodeID
+			dstID := rec.RouteChain[len(rec.RouteChain)-1].NodeID
+			resolved, _, rErr := s.zones.ResolveLogicalRoute(ctx, srcID, dstID, s.liveTunnelsSnapshot(nil))
+			if rErr != nil {
+				if errors.Is(rErr, ErrEdgeNodeStale) {
+					return nil, rErr
+				}
+				if errors.Is(rErr, ErrNoRouteAvailable) || errors.Is(rErr, ErrEdgeZoneNotFound) || errors.Is(rErr, ErrEdgeZoneInvalid) {
+					return nil, ErrEdgeLeaseRevoked
+				}
+				return nil, fmt.Errorf("revalidate lease route: %w", rErr)
+			}
+			if len(resolved) != len(rec.RouteChain) {
+				return nil, ErrEdgeLeaseRevoked
+			}
+			for i := range resolved {
+				if resolved[i].NodeID != rec.RouteChain[i].NodeID || resolved[i].LinkClass != rec.RouteChain[i].LinkClass {
+					return nil, ErrEdgeLeaseRevoked
+				}
+			}
+		}
+	}
+
 	revSeq, err := s.store.CurrentRevSeq(ctx)
 	if err != nil {
 		return nil, err
@@ -1238,8 +1484,12 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if err != nil {
 		return nil, err
 	}
-	landingNode, _ := s.zones.GetNode(ctx, updated.LandingNodeID)
-	ingressNode, _ := s.zones.GetNode(ctx, updated.IngressNodeID)
+	if landingNode == nil && s.zones != nil && updated.LandingNodeID > 0 {
+		landingNode, _ = s.zones.GetNode(ctx, updated.LandingNodeID)
+	}
+	if ingressNode == nil && s.zones != nil && updated.IngressNodeID > 0 {
+		ingressNode, _ = s.zones.GetNode(ctx, updated.IngressNodeID)
+	}
 	zoneSlug := ""
 	if ingressNode != nil && ingressNode.ZoneID > 0 {
 		if zones, zErr := s.zones.ListZones(ctx); zErr == nil {
@@ -1366,6 +1616,7 @@ func (s *BerthEdgeLeaseService) BuildRevocationSnapshot(ctx context.Context, now
 	}
 
 	s.mu.RLock()
+	snapshotTTL := s.snapshotTTL
 	for k := range s.revokedAPIKeys {
 		revokedKeySet[k] = struct{}{}
 	}
@@ -1385,7 +1636,7 @@ func (s *BerthEdgeLeaseService) BuildRevocationSnapshot(ctx context.Context, now
 	snap := &edgeproto.RevocationSnapshot{
 		Seq:              revSeq,
 		IssuedAt:         now.Unix(),
-		ValidUntil:       now.Add(s.snapshotTTL).Unix(),
+		ValidUntil:       now.Add(snapshotTTL).Unix(),
 		RevokedLeaseIDs:  revokedLeases,
 		RevokedGrantIDs:  revokedGrants,
 		RevokedAPIKeyIDs: revokedKeys,
@@ -1528,7 +1779,8 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 	if cur.RevokedAt != nil {
 		return nil, ErrEdgeLeaseRevoked
 	}
-	if !cur.ExpiresAt.IsZero() && !time.Now().Before(cur.ExpiresAt) {
+	now := s.now()
+	if !cur.ExpiresAt.IsZero() && !now.Before(cur.ExpiresAt) {
 		return nil, ErrEdgeLeaseRevoked
 	}
 	if req.CallerNodeID > 0 {
@@ -1561,7 +1813,6 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 		}
 	}
 
-	now := time.Now()
 	isAccount403 := req.StatusCode == http.StatusForbidden
 	var (
 		lineageKey              string
@@ -1644,21 +1895,49 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 
 	cageResolver, hasCageResolver := s.store.(edgeLeaseAccountCageResolver)
 	var crossCohortOffer *CageRebindOffer
+	var staleFailoverErr error
+	var sawNonStaleFailure bool
+	var unexpectedMintErr error
 	recordCrossCohort := func(cand FailoverCandidate) {
 		if crossCohortOffer != nil {
 			return
 		}
 		var offerTZ, offerCC, offerLocale string
 		if s.zones != nil && cand.LandingNodeID > 0 {
-			if node, nErr := s.zones.GetNode(ctx, cand.LandingNodeID); nErr == nil && node != nil {
-				offerTZ = strings.TrimSpace(node.ExitTimezone)
-				offerCC = strings.TrimSpace(node.ExitCountryCode)
-				offerLocale = strings.TrimSpace(node.ExitLocale)
+			node, nErr := s.zones.GetNode(ctx, cand.LandingNodeID)
+			if nErr != nil {
+				sawNonStaleFailure = true
+				if !errors.Is(nErr, ErrEdgeZoneNotFound) && unexpectedMintErr == nil {
+					unexpectedMintErr = nErr
+				}
+				return
 			}
+			if node == nil || node.Status != EdgeNodeStatusActive {
+				sawNonStaleFailure = true
+				return
+			}
+			if !s.isNodeHeartbeatFresh(node, now) {
+				if staleFailoverErr == nil {
+					staleFailoverErr = staleEdgeNodeError(node, now, s.HeartbeatFreshTTL())
+				}
+				return
+			}
+			offerTZ = strings.TrimSpace(node.ExitTimezone)
+			offerCC = strings.TrimSpace(node.ExitCountryCode)
+			offerLocale = strings.TrimSpace(node.ExitLocale)
 		}
 		if hasCageResolver {
-			if _, _, gateState, dbTZ, dbCC, dbLocale, found, cErr := cageResolver.ResolveAccountCageState(ctx, cand.AccountID); cErr == nil && found {
+			_, _, gateState, dbTZ, dbCC, dbLocale, found, cErr := cageResolver.ResolveAccountCageState(ctx, cand.AccountID)
+			if cErr != nil {
+				sawNonStaleFailure = true
+				if !errors.Is(cErr, sql.ErrNoRows) && unexpectedMintErr == nil {
+					unexpectedMintErr = fmt.Errorf("resolve candidate account %d cage state: %w", cand.AccountID, cErr)
+				}
+				return
+			}
+			if found {
 				if gateState == CageGateStateQuarantined || gateState == CageGateStateClosed {
+					sawNonStaleFailure = true
 					return
 				}
 				if strings.TrimSpace(dbTZ) != "" {
@@ -1708,6 +1987,7 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 				CageEpoch:                 cand.CageEpoch,
 				GrantID:                   cand.GrantID,
 				LandingNodeID:             cand.LandingNodeID,
+				RequiredIngressNodeID:     cur.IngressNodeID,
 				RequiredCohortTimezone:    cur.CohortTimezone,
 				RequiredCohortCountryCode: cur.CohortCountryCode,
 			})
@@ -1721,10 +2001,50 @@ func (s *BerthEdgeLeaseService) CoordinateFailover(ctx context.Context, req Edge
 			}
 			if errors.Is(mintErr, ErrEdgeCageRebindRequired) {
 				recordCrossCohort(cand)
+			} else if errors.Is(mintErr, ErrEdgeNodeStale) {
+				if staleFailoverErr == nil {
+					staleFailoverErr = mintErr
+				}
+			} else {
+				sawNonStaleFailure = true
+				if unexpectedMintErr == nil &&
+					!errors.Is(mintErr, ErrEdgeLeaseForbidden) &&
+					!errors.Is(mintErr, ErrLandingGrantForbidden) &&
+					!errors.Is(mintErr, ErrLandingGrantInactive) &&
+					!errors.Is(mintErr, ErrLandingGrantExpired) &&
+					!errors.Is(mintErr, ErrNoRouteAvailable) &&
+					!errors.Is(mintErr, ErrEdgeLeaseInvalid) &&
+					!errors.Is(mintErr, ErrEdgeZoneNotFound) {
+					unexpectedMintErr = mintErr
+				}
 			}
 			continue
 		}
 		recordCrossCohort(cand)
+	}
+
+	if crossCohortOffer == nil && unexpectedMintErr != nil {
+		return nil, unexpectedMintErr
+	}
+
+	// If SQL filtered out every authorized failover candidate, distinguish an all-stale
+	// candidate pool (503 EDGE_NODE_STALE) from truly having zero alternative accounts.
+	if len(candidates) == 0 && crossCohortOffer == nil && staleFailoverErr == nil && !sawNonStaleFailure {
+		if staleDetector, ok := s.store.(edgeLeaseStaleFailoverDetector); ok && platform != "" {
+			staleNode, dErr := staleDetector.FindStaleAuthorizedFailoverNode(
+				ctx, cur.UserID, cur.APIKeyID, platform, failedAccountID,
+			)
+			if dErr != nil {
+				return nil, dErr
+			}
+			if staleNode != nil {
+				staleFailoverErr = staleEdgeNodeError(staleNode, now, s.HeartbeatFreshTTL())
+			}
+		}
+	}
+
+	if crossCohortOffer == nil && staleFailoverErr != nil && !sawNonStaleFailure {
+		return nil, staleFailoverErr
 	}
 
 	if isAccount403 && crossCohortOffer == nil {
@@ -2301,7 +2621,25 @@ func (s *BerthEdgeLeaseService) CancelOAuthTask(nodeID int64, taskID, reason str
 // ---------- PostgreSQL BerthEdgeLeaseStore ----------
 
 type sqlEdgeLeaseStore struct {
-	db *sql.DB
+	db                *sql.DB
+	heartbeatFreshTTL func() time.Duration
+	nowFn             func() time.Time
+}
+
+func (s *sqlEdgeLeaseStore) effectiveHeartbeatFreshTTL() time.Duration {
+	if s != nil && s.heartbeatFreshTTL != nil {
+		if d := s.heartbeatFreshTTL(); d > 0 {
+			return d
+		}
+	}
+	return DefaultEdgeNodeHeartbeatFreshTTL
+}
+
+func (s *sqlEdgeLeaseStore) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 func (s *sqlEdgeLeaseStore) CurrentRevSeq(ctx context.Context) (int64, error) {
@@ -2359,8 +2697,11 @@ func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context
 		FROM accounts a
 		JOIN users u ON u.id = $1 AND u.deleted_at IS NULL AND u.status = 'active'
 		LEFT JOIN account_cages c ON c.account_id = a.id AND c.deleted_at IS NULL
+		LEFT JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL
+		LEFT JOIN berth_edge_nodes n ON n.id = p.edge_node_id
 		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
 		  AND (c.id IS NULL OR c.gate_state = 'open')
+		  AND (a.proxy_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active'))
 		  AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
 		  AND (
 		    $2 = ''
@@ -2410,49 +2751,97 @@ func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context
 		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
 		  AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
 		  AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())`
+	freshLandingPred := `
+		  AND (
+		    p.edge_node_id IS NULL
+		    OR (
+		      n.id IS NOT NULL
+		      AND n.status = 'active'
+		      AND n.last_heartbeat_at IS NOT NULL
+		      AND n.last_heartbeat_at >= $4
+		      AND n.last_heartbeat_at <= $5
+		    )
+		  )`
 	baseOrder := `
 		ORDER BY EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC`
+	staleDiagnosticOrder := `
+		ORDER BY CASE WHEN p.edge_node_id IS NOT NULL AND n.status = 'active' THEN 0 ELSE 1 END ASC,
+		         EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC`
 
-	// Pass 1: Preferred accounts that are NOT in temporary cooldown / rate-limit / overload.
+	now := s.now()
+	minHeartbeatAt := now.Add(-s.effectiveHeartbeatFreshTTL())
+	maxHeartbeatAt := now.Add(edgeproto.DefaultMaxClockSkew)
+
+	// Pass 1: Preferred accounts that are NOT cooling AND whose pinned edge landing node is live.
 	for _, pref := range preferred {
 		pref = strings.TrimSpace(pref)
 		if pref == "" {
 			continue
 		}
 		var id int64
-		if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+`
-			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))`+baseOrder+`
-			LIMIT 1`, userID, platform, keyGroupID, pref).Scan(&id); err == nil && id > 0 {
+		if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+freshLandingPred+`
+			AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+baseOrder+`
+			LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref).Scan(&id); err == nil && id > 0 {
 			return id, nil
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
 	}
 
-	// Pass 2: Any authorized healthy account (ensures a cooling preferred account yields to a
-	// healthy partner account in the group).
+	// Pass 2: Any authorized healthy account on a live landing node (automatic failover away
+	// from stale-heartbeat or cooling accounts).
 	var id int64
-	if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+baseOrder+`
-		LIMIT 1`, userID, platform, keyGroupID).Scan(&id); err == nil && id > 0 {
+	if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+freshLandingPred+baseOrder+`
+		LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt).Scan(&id); err == nil && id > 0 {
 		return id, nil
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
 
-	// Pass 3: Only when ZERO healthy accounts exist anywhere for this user/group (e.g. a
-	// single-account user who just renewed billing within 30m), allow falling back to cooling accounts.
+	// Pass 3: Cooling fallback ONLY when zero non-cooling live accounts exist; still requires
+	// a fresh landing node so we never prefer a dead edge node over a live one.
 	for _, pref := range preferred {
 		pref = strings.TrimSpace(pref)
 		if pref == "" {
 			continue
 		}
 		var fallbackID int64
-		if err := s.db.QueryRowContext(ctx, queryBase+`
-			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))`+baseOrder+`
-			LIMIT 1`, userID, platform, keyGroupID, pref).Scan(&fallbackID); err == nil && fallbackID > 0 {
+		if err := s.db.QueryRowContext(ctx, queryBase+freshLandingPred+`
+			AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+baseOrder+`
+			LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref).Scan(&fallbackID); err == nil && fallbackID > 0 {
 			return fallbackID, nil
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
+	if err := s.db.QueryRowContext(ctx, queryBase+freshLandingPred+baseOrder+`
+		LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt).Scan(&id); err == nil && id > 0 {
+		return id, nil
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+
+	// Pass 4: Zero accounts have a fresh landing node. If an authorized account with an active
+	// proxy binding exists on a stale/inactive edge landing node, return it so MintLease fails
+	// closed with 503 EDGE_NODE_STALE (or EDGE_NO_ROUTE) rather than misreporting 403.
+	for _, pref := range preferred {
+		pref = strings.TrimSpace(pref)
+		if pref == "" {
+			continue
+		}
+		var staleID int64
+		if err := s.db.QueryRowContext(ctx, queryBase+`
+			AND p.edge_node_id IS NOT NULL
+			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))`+staleDiagnosticOrder+`
+			LIMIT 1`, userID, platform, keyGroupID, pref).Scan(&staleID); err == nil && staleID > 0 {
+			return staleID, nil
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
 	}
 
-	err := s.db.QueryRowContext(ctx, queryBase+baseOrder+`
+	err := s.db.QueryRowContext(ctx, queryBase+`
+		AND p.edge_node_id IS NOT NULL`+staleDiagnosticOrder+`
 		LIMIT 1`, userID, platform, keyGroupID).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -2584,38 +2973,77 @@ func (s *sqlEdgeLeaseStore) RevokeUserGroupLeases(ctx context.Context, userID, g
 }
 
 func (s *sqlEdgeLeaseStore) ResolveAccountForLease(ctx context.Context, _ int64, platform string, preferred []string) (int64, error) {
+	baseQuery := `
+		SELECT a.id FROM accounts a
+		LEFT JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL
+		LEFT JOIN berth_edge_nodes n ON n.id = p.edge_node_id
+		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
+		  AND (a.proxy_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active'))
+		  AND (
+		    $1 = ''
+		    OR LOWER(a.platform) = LOWER($1)
+		    OR (LOWER($1) IN ('antigravity','gemini') AND LOWER(a.platform) IN ('antigravity','gemini'))
+		    OR (LOWER($1) IN ('grok','xai') AND LOWER(a.platform) IN ('grok','xai'))
+		  )`
+	freshLandingPred := `
+		  AND (
+		    p.edge_node_id IS NULL
+		    OR (
+		      n.id IS NOT NULL
+		      AND n.status = 'active'
+		      AND n.last_heartbeat_at IS NOT NULL
+		      AND n.last_heartbeat_at >= $2
+		      AND n.last_heartbeat_at <= $3
+		    )
+		  )`
+	now := s.now()
+	minHeartbeatAt := now.Add(-s.effectiveHeartbeatFreshTTL())
+	maxHeartbeatAt := now.Add(edgeproto.DefaultMaxClockSkew)
+
 	for _, pref := range preferred {
 		pref = strings.TrimSpace(pref)
 		if pref == "" {
 			continue
 		}
 		var id int64
-		if err := s.db.QueryRowContext(ctx, `
-			SELECT id FROM accounts
-			WHERE deleted_at IS NULL AND status = 'active' AND schedulable = TRUE
-			  AND (
-			    $1 = ''
-			    OR LOWER(platform) = LOWER($1)
-			    OR (LOWER($1) IN ('antigravity','gemini') AND LOWER(platform) IN ('antigravity','gemini'))
-			    OR (LOWER($1) IN ('grok','xai') AND LOWER(platform) IN ('grok','xai'))
-			  )
-			  AND (id::text = $2 OR LOWER(name) = LOWER($2))
-			ORDER BY priority ASC, id ASC
-			LIMIT 1`, platform, pref).Scan(&id); err == nil && id > 0 {
+		if err := s.db.QueryRowContext(ctx, baseQuery+freshLandingPred+`
+			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))
+			ORDER BY a.priority ASC, a.id ASC
+			LIMIT 1`, platform, minHeartbeatAt, maxHeartbeatAt, pref).Scan(&id); err == nil && id > 0 {
 			return id, nil
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
 	}
 	var id int64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id FROM accounts
-		WHERE deleted_at IS NULL AND status = 'active' AND schedulable = TRUE
-		  AND (
-		    $1 = ''
-		    OR LOWER(platform) = LOWER($1)
-		    OR (LOWER($1) IN ('antigravity','gemini') AND LOWER(platform) IN ('antigravity','gemini'))
-		    OR (LOWER($1) IN ('grok','xai') AND LOWER(platform) IN ('grok','xai'))
-		  )
-		ORDER BY priority ASC, id ASC
+	if err := s.db.QueryRowContext(ctx, baseQuery+freshLandingPred+`
+		ORDER BY a.priority ASC, a.id ASC
+		LIMIT 1`, platform, minHeartbeatAt, maxHeartbeatAt).Scan(&id); err == nil && id > 0 {
+		return id, nil
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+
+	// Fallback when zero accounts have a fresh landing node so MintLease fails closed with 503 EDGE_NODE_STALE.
+	for _, pref := range preferred {
+		pref = strings.TrimSpace(pref)
+		if pref == "" {
+			continue
+		}
+		var staleID int64
+		if err := s.db.QueryRowContext(ctx, baseQuery+`
+			AND p.edge_node_id IS NOT NULL
+			AND (a.id::text = $2 OR LOWER(a.name) = LOWER($2))
+			ORDER BY CASE WHEN n.status = 'active' THEN 0 ELSE 1 END ASC, a.priority ASC, a.id ASC
+			LIMIT 1`, platform, pref).Scan(&staleID); err == nil && staleID > 0 {
+			return staleID, nil
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+	}
+	err := s.db.QueryRowContext(ctx, baseQuery+`
+		AND p.edge_node_id IS NOT NULL
+		ORDER BY CASE WHEN n.status = 'active' THEN 0 ELSE 1 END ASC, a.priority ASC, a.id ASC
 		LIMIT 1`, platform).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -2625,14 +3053,21 @@ func (s *sqlEdgeLeaseStore) ResolveAccountForLease(ctx context.Context, _ int64,
 
 func (s *sqlEdgeLeaseStore) ResolveAccountProxyBinding(ctx context.Context, accountID int64) (int64, int64, error) {
 	var proxyID sql.NullInt64
+	var activeProxyID sql.NullInt64
+	var proxyStatus sql.NullString
 	var edgeNodeID sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT a.proxy_id, p.edge_node_id
+		SELECT a.proxy_id, p.id, p.status, p.edge_node_id
 		FROM accounts a
 		LEFT JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL
-		WHERE a.id = $1 AND a.deleted_at IS NULL`, accountID).Scan(&proxyID, &edgeNodeID)
+		WHERE a.id = $1 AND a.deleted_at IS NULL`, accountID).Scan(&proxyID, &activeProxyID, &proxyStatus, &edgeNodeID)
 	if err != nil {
 		return 0, 0, err
+	}
+	if proxyID.Valid && proxyID.Int64 > 0 {
+		if !activeProxyID.Valid || !proxyStatus.Valid || proxyStatus.String != StatusActive {
+			return 0, 0, ErrLandingGrantInactive
+		}
 	}
 	var pid, eid int64
 	if proxyID.Valid {
@@ -2665,6 +3100,9 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		}
 	}
 
+	now := s.now()
+	minHeartbeatAt := now.Add(-s.effectiveHeartbeatFreshTTL())
+	maxHeartbeatAt := now.Add(edgeproto.DefaultMaxClockSkew)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT a.id,
 		       COALESCE(c.id, a.id),
@@ -2685,7 +3123,11 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		FROM accounts a
 		JOIN users u ON u.id = $1 AND u.deleted_at IS NULL AND u.status = 'active'
 		JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL AND p.status = 'active'
-		JOIN berth_edge_nodes n ON n.id = p.edge_node_id AND n.status = 'active'
+		JOIN berth_edge_nodes n ON n.id = p.edge_node_id
+		  AND n.status = 'active'
+		  AND n.last_heartbeat_at IS NOT NULL
+		  AND n.last_heartbeat_at >= $5
+		  AND n.last_heartbeat_at <= $6
 		LEFT JOIN account_cages c ON c.account_id = a.id AND c.deleted_at IS NULL
 		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
 		  AND (c.id IS NULL OR c.gate_state = 'open')
@@ -2747,7 +3189,7 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		      )
 		    ))
 		  )
-		ORDER BY a.priority ASC, a.id ASC`, userID, platform, keyGroupID, excludeAccountID)
+		ORDER BY a.priority ASC, a.id ASC`, userID, platform, keyGroupID, excludeAccountID, minHeartbeatAt, maxHeartbeatAt)
 	if err != nil {
 		return nil, err
 	}
@@ -2768,6 +3210,128 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// FindStaleAuthorizedFailoverNode reports a sample active-but-stale landing node backing an
+// otherwise-eligible failover candidate when ListAuthorizedFailoverCandidates returned empty.
+func (s *sqlEdgeLeaseStore) FindStaleAuthorizedFailoverNode(
+	ctx context.Context,
+	userID, apiKeyID int64,
+	platform string,
+	excludeAccountID int64,
+) (*EdgeNode, error) {
+	if userID <= 0 {
+		return nil, nil
+	}
+	var keyGroupID int64
+	if apiKeyID > 0 {
+		var gid sql.NullInt64
+		var keyStatus string
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT group_id, status FROM api_keys
+			WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, apiKeyID, userID).Scan(&gid, &keyStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if keyStatus != "active" {
+			return nil, nil
+		}
+		if gid.Valid && gid.Int64 > 0 {
+			keyGroupID = gid.Int64
+		}
+	}
+
+	now := s.now()
+	minHeartbeatAt := now.Add(-s.effectiveHeartbeatFreshTTL())
+	maxHeartbeatAt := now.Add(edgeproto.DefaultMaxClockSkew)
+	var nodeID int64
+	var nodeName string
+	var lastHB sql.NullTime
+	err := s.db.QueryRowContext(ctx, `
+		SELECT n.id, n.name, n.last_heartbeat_at
+		FROM accounts a
+		JOIN users u ON u.id = $1 AND u.deleted_at IS NULL AND u.status = 'active'
+		JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL AND p.status = 'active'
+		JOIN berth_edge_nodes n ON n.id = p.edge_node_id
+		  AND n.status = 'active'
+		  AND (n.last_heartbeat_at IS NULL OR n.last_heartbeat_at < $5 OR n.last_heartbeat_at > $6)
+		LEFT JOIN account_cages c ON c.account_id = a.id AND c.deleted_at IS NULL
+		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
+		  AND (c.id IS NULL OR c.gate_state = 'open')
+		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
+		  AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
+		  AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())
+		  AND (
+		    COALESCE(p.source_type, '') <> 'edge_landing_grant'
+		    OR EXISTS(
+		      SELECT 1 FROM berth_landing_node_grants g3
+		      WHERE g3.status = 'active'
+		        AND (g3.expires_at IS NULL OR g3.expires_at > clock_timestamp())
+		        AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes - g3.reserved_bytes) > 0)
+		        AND (g3.proxy_id = p.id OR (g3.node_id = n.id AND g3.grantee_user_id = $1))
+		    )
+		  )
+		  AND a.id <> $4
+		  AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+		  AND (
+		    $2 = ''
+		    OR LOWER(a.platform) = LOWER($2)
+		    OR (LOWER($2) IN ('antigravity','gemini') AND LOWER(a.platform) IN ('antigravity','gemini'))
+		    OR (LOWER($2) IN ('grok','xai') AND LOWER(a.platform) IN ('grok','xai'))
+		  )
+		  AND (
+		    ($3 > 0 AND EXISTS(
+		      SELECT 1 FROM account_groups ag
+		      JOIN groups g ON g.id = ag.group_id AND g.deleted_at IS NULL AND g.status = 'active'
+		      WHERE ag.account_id = a.id AND ag.group_id = $3
+		        AND (
+		          u.role = 'admin'
+		          OR NOT EXISTS(SELECT 1 FROM berth_account_groups bg WHERE bg.group_id = g.id)
+		          OR EXISTS(
+		            SELECT 1 FROM berth_account_groups bg
+		            JOIN account_stewards st ON st.account_id = bg.account_id AND st.user_id = u.id
+		            WHERE bg.group_id = g.id AND bg.owner_user_id = u.id
+		          )
+		          OR EXISTS(
+		            SELECT 1 FROM berth_marketplace_orders o
+		            WHERE o.group_id = g.id AND o.resource_type = 'account' AND o.resource_id = a.id
+		              AND o.buyer_id = u.id AND o.status = 'active' AND o.terminating_at IS NULL
+		              AND o.starts_at <= clock_timestamp()
+		              AND (o.expires_at IS NULL OR o.expires_at > clock_timestamp())
+		              AND (o.quota_limit_usd IS NULL OR o.quota_used_usd < o.quota_limit_usd)
+		          )
+		        )
+		    ))
+		    OR ($3 = 0 AND (
+		      u.role = 'admin'
+		      OR EXISTS(SELECT 1 FROM account_stewards st WHERE st.account_id = a.id AND st.user_id = u.id)
+		      OR EXISTS(
+		        SELECT 1 FROM berth_account_groups bg
+		        JOIN berth_marketplace_orders o ON o.group_id = bg.group_id
+		        WHERE bg.account_id = a.id AND o.resource_type = 'account' AND o.resource_id = a.id
+		          AND o.buyer_id = u.id AND o.status = 'active' AND o.terminating_at IS NULL
+		          AND o.starts_at <= clock_timestamp()
+		          AND (o.expires_at IS NULL OR o.expires_at > clock_timestamp())
+		          AND (o.quota_limit_usd IS NULL OR o.quota_used_usd < o.quota_limit_usd)
+		      )
+		    ))
+		  )
+		ORDER BY a.priority ASC, a.id ASC
+		LIMIT 1`, userID, platform, keyGroupID, excludeAccountID, minHeartbeatAt, maxHeartbeatAt).Scan(&nodeID, &nodeName, &lastHB)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	n := &EdgeNode{ID: nodeID, Name: nodeName, Status: EdgeNodeStatusActive}
+	if lastHB.Valid {
+		t := lastHB.Time
+		n.LastHeartbeatAt = &t
+	}
+	return n, nil
 }
 
 func (s *sqlEdgeLeaseStore) SetAccountTempUnschedulable(ctx context.Context, accountID int64, until time.Time, reason string) error {

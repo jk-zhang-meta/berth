@@ -124,9 +124,10 @@ func TestEdgeAccountPermitLifecycleAndLiveWebConcurrencyEdit(t *testing.T) {
 	leaseStore := NewMemoryEdgeLeaseStore(&revSeq)
 	leaseSvc := NewBerthEdgeLeaseServiceWithStore(leaseStore, zoneSvc, grantSvc, pub, priv, edgeproto.KeyIDFromPublicKey(pub))
 
+	hb := time.Now()
 	node, err := zoneSvc.CreateNode(ctx, EdgeNode{
 		Name:            "land-1",
-		ZoneID:          zList[0].ID,
+		ZoneID:          zList[2].ID,
 		Roles:           []string{EdgeRoleLanding},
 		PublicAddr:      "http://1.2.3.4:19443",
 		TunnelAddr:      "1.2.3.4:19443",
@@ -134,6 +135,7 @@ func TestEdgeAccountPermitLifecycleAndLiveWebConcurrencyEdit(t *testing.T) {
 		ExitTimezone:    "America/Chicago",
 		ExitLocale:      "en_US.UTF-8",
 		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -300,10 +302,11 @@ func TestEdgeAccountPermitRespectsDefaultAIMDLimiter(t *testing.T) {
 	var revSeq int64 = 1
 	grantSvc := NewBerthLandingGrantServiceWithStore(NewMemoryLandingGrantStore(zoneStore, &revSeq))
 	leaseSvc := NewBerthEdgeLeaseServiceWithStore(NewMemoryEdgeLeaseStore(&revSeq), zoneSvc, grantSvc, pub, priv, edgeproto.KeyIDFromPublicKey(pub))
+	hb := time.Now()
 	node, err := zoneSvc.CreateNode(ctx, EdgeNode{
-		Name: "aimd-land", ZoneID: zList[0].ID, Roles: []string{EdgeRoleLanding},
+		Name: "aimd-land", ZoneID: zList[2].ID, Roles: []string{EdgeRoleLanding},
 		PublicAddr: "http://1.2.3.5:19443", TunnelAddr: "1.2.3.5:19443",
-		ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8", Status: EdgeNodeStatusActive,
+		ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb,
 	})
 	if err != nil {
 		t.Fatal(err)

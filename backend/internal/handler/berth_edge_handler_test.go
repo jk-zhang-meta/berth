@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -149,24 +150,6 @@ func TestBerthEdgeHandler_RoutesAuthAndContracts(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), `"remaining_bytes":50000`)
 
-	// User 42 mints an AGS v2 lease.
-	w = doReq(http.MethodPost, "/api/v1/ags/leases", map[string]any{
-		"work_session_id":   10,
-		"platform":          "openai",
-		"account_id":        501,
-		"cage_id":           88,
-		"cage_epoch":        1,
-		"grant_id":          grantEnv.Data.ID,
-		"landing_node_id":   landEnv.Data.ID,
-		"peer_country_code": "CN",
-	}, userHeaders)
-	require.Equal(t, http.StatusOK, w.Code)
-	var leaseEnv struct {
-		Data service.MintedLeaseResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &leaseEnv))
-	require.NotEmpty(t, leaseEnv.Data.Token)
-
 	// Helper for Ed25519-signed Edge internal calls.
 	doEdgeReq := func(nodeID int64, method, path string, body any) *httptest.ResponseRecorder {
 		var raw []byte
@@ -188,12 +171,27 @@ func TestBerthEdgeHandler_RoutesAuthAndContracts(t *testing.T) {
 		return w
 	}
 
+	// Before nodes report their first heartbeat, lease minting MUST fail closed with 503 EDGE_NODE_STALE!
+	w = doReq(http.MethodPost, "/api/v1/ags/leases", map[string]any{
+		"work_session_id":   10,
+		"platform":          "openai",
+		"account_id":        501,
+		"cage_id":           88,
+		"cage_epoch":        1,
+		"grant_id":          grantEnv.Data.ID,
+		"landing_node_id":   landEnv.Data.ID,
+		"peer_country_code": "CN",
+	}, userHeaders)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Contains(t, w.Body.String(), `"reason":"EDGE_NODE_STALE"`)
+
 	// Unauthenticated internal heartbeat MUST return 401.
 	w = doReq(http.MethodPost, "/api/v1/internal/edge/heartbeat", map[string]any{"status": "active"}, nil)
 	require.Equal(t, http.StatusUnauthorized, w.Code)
 
-	// Signed heartbeat returns fresh signed RevocationSnapshot, empty probe_targets,
-	// and authoritative peer_roles (decoupling reverse-tunnel hub auth from probe scheduling).
+	// Signed heartbeats bring relay and landing live with fresh RevocationSnapshots!
+	w = doEdgeReq(relayEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/heartbeat", map[string]any{"status": "active"})
+	require.Equal(t, http.StatusOK, w.Code)
 	w = doEdgeReq(landEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/heartbeat", map[string]any{"status": "active"})
 	require.Equal(t, http.StatusOK, w.Code)
 	var hbEnv struct {
@@ -208,6 +206,24 @@ func TestBerthEdgeHandler_RoutesAuthAndContracts(t *testing.T) {
 	require.Empty(t, hbEnv.Data.ProbeTargets)
 	require.Equal(t, []string{service.EdgeRoleIngressRelay}, hbEnv.Data.PeerRoles[relayEnv.Data.ID])
 	require.Equal(t, []string{service.EdgeRoleLanding}, hbEnv.Data.PeerRoles[landEnv.Data.ID])
+
+	// User 42 mints an AGS v2 lease once nodes have fresh heartbeats.
+	w = doReq(http.MethodPost, "/api/v1/ags/leases", map[string]any{
+		"work_session_id":   10,
+		"platform":          "openai",
+		"account_id":        501,
+		"cage_id":           88,
+		"cage_epoch":        1,
+		"grant_id":          grantEnv.Data.ID,
+		"landing_node_id":   landEnv.Data.ID,
+		"peer_country_code": "CN",
+	}, userHeaders)
+	require.Equal(t, http.StatusOK, w.Code)
+	var leaseEnv struct {
+		Data service.MintedLeaseResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &leaseEnv))
+	require.NotEmpty(t, leaseEnv.Data.Token)
 
 	// Signed grant-slice reserves bytes atomically!
 	w = doEdgeReq(landEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/grant-slice", map[string]any{
@@ -228,6 +244,34 @@ func TestBerthEdgeHandler_RoutesAuthAndContracts(t *testing.T) {
 	})
 	require.Equal(t, http.StatusConflict, w.Code)
 	require.Equal(t, "cage_rebind_required", w.Header().Get(edgeproto.HeaderAction))
+
+	// Signed failover when all candidate landing nodes are stale returns HTTP 503 EDGE_NODE_STALE!
+	w = doReq(http.MethodPost, "/api/v1/admin/network/nodes", map[string]any{
+		"name":              "us-stale-landing",
+		"zone_id":           overseasZoneID,
+		"roles":             []string{service.EdgeRoleLanding},
+		"tunnel_addr":       "10.0.0.99:9443",
+		"status":            service.EdgeNodeStatusActive,
+		"exit_country_code": "US",
+		"exit_timezone":     "America/Chicago",
+		"exit_locale":       "en_US.UTF-8",
+		"pubkey_ed25519":    base64.RawURLEncoding.EncodeToString(nodePub),
+	}, adminHeaders)
+	require.Equal(t, http.StatusCreated, w.Code)
+	var staleLandEnv struct {
+		Data service.EdgeNode `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &staleLandEnv))
+	w = doEdgeReq(relayEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/failover", service.EdgeFailoverRequest{
+		LeaseID:         leaseEnv.Data.LeaseID,
+		FailedAccountID: 501,
+		StatusCode:      429,
+		Candidates: []service.FailoverCandidate{
+			{AccountID: 901, LandingNodeID: staleLandEnv.Data.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US"},
+		},
+	})
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Contains(t, w.Body.String(), `"reason":"EDGE_NODE_STALE"`)
 
 	// Signed usage-outbox ACKs receipts idempotently!
 	w = doEdgeReq(landEnv.Data.ID, http.MethodPost, "/api/v1/internal/edge/usage-outbox", map[string]any{
@@ -376,4 +420,111 @@ func TestBerthEdgeHandler_GetLeaseStatus(t *testing.T) {
 	require.Greater(t, env.Data.FetchedAt, int64(0))
 	require.Nil(t, env.Data.Windows)
 	require.Nil(t, env.Data.Resets)
+}
+
+func TestBerthEdgeHandler_FailedHeartbeatSnapshotDoesNotAdvanceLastHeartbeatAt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	nodePub, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	revSeq := int64(1)
+	zoneStore := service.NewMemoryZoneStore(true)
+	zoneSvc := service.NewBerthZoneServiceWithStore(zoneStore)
+	grantSvc := service.NewBerthLandingGrantServiceWithStore(service.NewMemoryLandingGrantStore(zoneStore, &revSeq))
+	// Invalid empty signing key forces BuildRevocationSnapshot to fail before heartbeat persistence.
+	leaseSvc := service.NewBerthEdgeLeaseServiceWithStore(service.NewMemoryEdgeLeaseStore(&revSeq), zoneSvc, grantSvc, nil, nil, "")
+
+	zones, err := zoneSvc.ListZones(context.Background())
+	require.NoError(t, err)
+	node, err := zoneSvc.CreateNode(context.Background(), service.EdgeNode{
+		Name:          "unready-landing",
+		ZoneID:        zones[2].ID,
+		Roles:         []string{service.EdgeRoleLanding},
+		Status:        service.EdgeNodeStatusActive,
+		PubkeyEd25519: base64.RawURLEncoding.EncodeToString(nodePub),
+	})
+	require.NoError(t, err)
+	require.Nil(t, node.LastHeartbeatAt)
+
+	h := NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
+	router := gin.New()
+	h.RegisterRoutes(router, nil, nil, nil)
+
+	raw := []byte(`{"status":"active"}`)
+	ts := time.Now().Unix()
+	sig, err := edgeproto.SignNodeRequest(nodePriv, node.ID, http.MethodPost, "/api/v1/internal/edge/heartbeat", ts, raw)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/internal/edge/heartbeat", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(edgeproto.HeaderNodeID, strconv.FormatInt(node.ID, 10))
+	req.Header.Set(edgeproto.HeaderNodeTimestamp, strconv.FormatInt(ts, 10))
+	req.Header.Set(edgeproto.HeaderNodeSignature, sig)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	require.GreaterOrEqual(t, w.Code, 500)
+	after, err := zoneSvc.GetNode(context.Background(), node.ID)
+	require.NoError(t, err)
+	require.Nil(t, after.LastHeartbeatAt, "failed heartbeat snapshot must never advance last_heartbeat_at")
+}
+
+type failingGrantLimitsStore struct {
+	service.BerthLandingGrantStore
+	err error
+}
+
+func (f *failingGrantLimitsStore) ListGrants(context.Context, int64) ([]service.LandingNodeGrant, error) {
+	return nil, f.err
+}
+
+func TestBerthEdgeHandler_FailedGrantLimitsDoesNotAdvanceLastHeartbeatAt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	centralPub, centralPriv, centralKid, err := service.LoadOrGenerateEdgeSigningKey("", "")
+	require.NoError(t, err)
+	nodePub, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	revSeq := int64(1)
+	zoneStore := service.NewMemoryZoneStore(true)
+	zoneSvc := service.NewBerthZoneServiceWithStore(zoneStore)
+	grantSvc := service.NewBerthLandingGrantServiceWithStore(&failingGrantLimitsStore{
+		BerthLandingGrantStore: service.NewMemoryLandingGrantStore(zoneStore, &revSeq),
+		err:                    errors.New("grant db unavailable"),
+	})
+	leaseSvc := service.NewBerthEdgeLeaseServiceWithStore(service.NewMemoryEdgeLeaseStore(&revSeq), zoneSvc, grantSvc, centralPub, centralPriv, centralKid)
+
+	zones, err := zoneSvc.ListZones(context.Background())
+	require.NoError(t, err)
+	node, err := zoneSvc.CreateNode(context.Background(), service.EdgeNode{
+		Name:          "grant-err-landing",
+		ZoneID:        zones[2].ID,
+		Roles:         []string{service.EdgeRoleLanding},
+		Status:        service.EdgeNodeStatusActive,
+		PubkeyEd25519: base64.RawURLEncoding.EncodeToString(nodePub),
+	})
+	require.NoError(t, err)
+	require.Nil(t, node.LastHeartbeatAt)
+
+	h := NewBerthEdgeHandler(zoneSvc, grantSvc, leaseSvc)
+	router := gin.New()
+	h.RegisterRoutes(router, nil, nil, nil)
+
+	raw := []byte(`{"status":"active"}`)
+	ts := time.Now().Unix()
+	sig, err := edgeproto.SignNodeRequest(nodePriv, node.ID, http.MethodPost, "/api/v1/internal/edge/heartbeat", ts, raw)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/internal/edge/heartbeat", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(edgeproto.HeaderNodeID, strconv.FormatInt(node.ID, 10))
+	req.Header.Set(edgeproto.HeaderNodeTimestamp, strconv.FormatInt(ts, 10))
+	req.Header.Set(edgeproto.HeaderNodeSignature, sig)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	require.GreaterOrEqual(t, w.Code, 500)
+	after, err := zoneSvc.GetNode(context.Background(), node.ID)
+	require.NoError(t, err)
+	require.Nil(t, after.LastHeartbeatAt, "failed grant limits query must never advance last_heartbeat_at")
 }

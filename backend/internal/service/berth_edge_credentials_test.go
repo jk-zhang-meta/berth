@@ -34,6 +34,7 @@ func TestResolveUpstreamCredentialForLease_AllPlatformsAndAuthChecks(t *testing.
 	require.NoError(t, err)
 	overseasID := zList[2].ID
 
+	hb := time.Now()
 	landing, err := zones.CreateNode(ctx, EdgeNode{
 		Name:            "hyonix-la",
 		ZoneID:          overseasID,
@@ -44,14 +45,16 @@ func TestResolveUpstreamCredentialForLease_AllPlatformsAndAuthChecks(t *testing.
 		ExitTimezone:    "America/Los_Angeles",
 		ExitLocale:      "en_US.UTF-8",
 		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	otherNode, err := zones.CreateNode(ctx, EdgeNode{
-		Name:       "hyonix-sg",
-		ZoneID:     overseasID,
-		Roles:      []string{EdgeRoleLanding},
-		PublicAddr: "http://9.9.9.9:19443",
-		Status:     EdgeNodeStatusActive,
+		Name:            "hyonix-sg",
+		ZoneID:          overseasID,
+		Roles:           []string{EdgeRoleLanding},
+		PublicAddr:      "http://9.9.9.9:19443",
+		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 
@@ -232,6 +235,7 @@ func TestResolveUpstreamCredential_ExtremeHardeningAndFailClosed(t *testing.T) {
 	require.NoError(t, err)
 	overseasID := zList[2].ID
 
+	hb := time.Now()
 	landing, err := zones.CreateNode(ctx, EdgeNode{
 		Name:            "houston-host",
 		ZoneID:          overseasID,
@@ -241,6 +245,7 @@ func TestResolveUpstreamCredential_ExtremeHardeningAndFailClosed(t *testing.T) {
 		ExitTimezone:    "America/Chicago",
 		ExitLocale:      "en_US.UTF-8",
 		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 
@@ -429,6 +434,7 @@ func TestResolveUpstreamCredential_GrokDoesNotOverwriteLandingCageUAOrVersion(t 
 	zones := NewBerthZoneServiceWithStore(zoneStore)
 	zList, err := zones.ListZones(ctx)
 	require.NoError(t, err)
+	hb := time.Now()
 	landing, err := zones.CreateNode(ctx, EdgeNode{
 		Name:            "grok-land",
 		ZoneID:          zList[2].ID,
@@ -438,6 +444,7 @@ func TestResolveUpstreamCredential_GrokDoesNotOverwriteLandingCageUAOrVersion(t 
 		ExitTimezone:    "America/Los_Angeles",
 		ExitLocale:      "en_US.UTF-8",
 		Status:          EdgeNodeStatusActive,
+		LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 

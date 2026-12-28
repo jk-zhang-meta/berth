@@ -489,21 +489,22 @@ func TestTrack3_T33_MintLeaseEnforcesLandingRoleAndNonAdminGrant(t *testing.T) {
 
 	zones, err := zoneSvc.ListZones(ctx)
 	require.NoError(t, err)
-	zoneID := zones[0].ID
+	zoneID := zones[2].ID
 
+	hb := time.Now()
 	relay, err := zoneSvc.CreateNode(ctx, EdgeNode{
 		Name: "relay-t33", ZoneID: zoneID, Roles: []string{EdgeRoleIngressRelay},
-		TunnelAddr: "10.0.0.1:9443", Status: EdgeNodeStatusActive,
+		TunnelAddr: "10.0.0.1:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	transitOnly, err := zoneSvc.CreateNode(ctx, EdgeNode{
 		Name: "transit-t33", ZoneID: zoneID, Roles: []string{EdgeRoleTransit},
-		TunnelAddr: "10.0.0.2:9443", Status: EdgeNodeStatusActive,
+		TunnelAddr: "10.0.0.2:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb,
 	})
 	require.NoError(t, err)
 	landing, err := zoneSvc.CreateNode(ctx, EdgeNode{
 		Name: "landing-t33", ZoneID: zoneID, Roles: []string{EdgeRoleLanding},
-		TunnelAddr: "10.0.0.3:9443", Status: EdgeNodeStatusActive, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo",
+		TunnelAddr: "10.0.0.3:9443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &hb, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo",
 	})
 	require.NoError(t, err)
 	_, err = zoneSvc.CreateLink(ctx, ServerLink{SrcNodeID: relay.ID, DstNodeID: transitOnly.ID, Direction: LinkDirectionOneWay, LinkClass: LinkClassDirect, Weight: 1, RTTMs: 5, Enabled: true})
