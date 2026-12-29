@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -356,6 +357,12 @@ func (h *BerthEdgeHandler) GetLeaseStatus(c *gin.Context) {
 	response.Success(c, status)
 }
 
+type renewLeaseHTTPBody struct {
+	ExcludeIngressNodeIDs []int64       `json:"exclude_ingress_node_ids"`
+	EntryRTTMs            map[int64]int `json:"entry_rtt_ms"`
+	PreferredZoneSlug     string        `json:"preferred_zone_slug"`
+}
+
 func (h *BerthEdgeHandler) RenewLease(c *gin.Context) {
 	userID, apiKeyID, _, ok := edgeCallerIdentity(c)
 	if !ok {
@@ -366,7 +373,57 @@ func (h *BerthEdgeHandler) RenewLease(c *gin.Context) {
 		response.BadRequest(c, "Missing lease ID")
 		return
 	}
-	resp, err := h.leases.RenewLeaseWithKey(c.Request.Context(), userID, apiKeyID, leaseID)
+	var opts service.RenewLeaseOptions
+	if c.Request.Body != nil {
+		const maxRenewBodyBytes = 16 * 1024
+		limitedBody := http.MaxBytesReader(c.Writer, c.Request.Body, maxRenewBodyBytes)
+		rawBytes, readErr := io.ReadAll(limitedBody)
+		if readErr != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(readErr, &maxBytesErr) {
+				response.BadRequest(c, "Renew lease request body too large")
+				return
+			}
+			response.BadRequest(c, "Failed to read renew lease request body")
+			return
+		}
+		trimmed := bytes.TrimSpace(rawBytes)
+		if len(trimmed) > 0 {
+			var rawBody renewLeaseHTTPBody
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			if err := dec.Decode(&rawBody); err != nil {
+				response.BadRequest(c, "Invalid renew lease request body")
+				return
+			}
+			var trailing any
+			if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+				response.BadRequest(c, "Invalid trailing content in renew lease request body")
+				return
+			}
+			if len(rawBody.ExcludeIngressNodeIDs) > 32 || len(rawBody.EntryRTTMs) > 64 {
+				response.BadRequest(c, "Renew lease options exceed limit")
+				return
+			}
+			for _, id := range rawBody.ExcludeIngressNodeIDs {
+				if id <= 0 {
+					response.BadRequest(c, "Invalid exclude_ingress_node_ids value")
+					return
+				}
+			}
+			for nodeID, rtt := range rawBody.EntryRTTMs {
+				if nodeID <= 0 || rtt < 0 {
+					response.BadRequest(c, "Invalid entry_rtt_ms value")
+					return
+				}
+			}
+			opts = service.RenewLeaseOptions{
+				ExcludeIngressNodeIDs: rawBody.ExcludeIngressNodeIDs,
+				EntryRTTMs:            rawBody.EntryRTTMs,
+				PreferredZoneSlug:     strings.TrimSpace(rawBody.PreferredZoneSlug),
+			}
+		}
+	}
+	resp, err := h.leases.RenewLeaseWithOptions(c.Request.Context(), userID, apiKeyID, leaseID, opts)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

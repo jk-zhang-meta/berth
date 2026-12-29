@@ -82,8 +82,12 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 		return nil, err
 	}
 	zoneSlugByID := make(map[int64]string, len(zones))
+	centreZoneIDs := make(map[int64]bool, 2)
 	for _, z := range zones {
 		zoneSlugByID[z.ID] = z.Slug
+		if z.IsCentre {
+			centreZoneIDs[z.ID] = true
+		}
 	}
 	nodes, err := s.zones.ListNodes(ctx)
 	if err != nil {
@@ -131,12 +135,12 @@ func (s *BerthEdgeLeaseService) BuildProbePlanForLandingNode(
 
 	for i := range nodes {
 		ing := &nodes[i]
-		if !isZoneClientEntry(*ing) || !IsEdgeNodeHeartbeatFresh(ing, now, freshTTL) {
+		if !isZoneClientEntry(*ing) || centreZoneIDs[ing.ZoneID] || !IsEdgeNodeHeartbeatFresh(ing, now, freshTTL) {
 			continue
 		}
 		// Use the exact same logical (ingress -> landing) intent builder as production routing;
 		// HarborFabric (`fabricd`) converges optimal multi-hop physical paths under redlines.
-		hops, pathCost, rErr := buildLogicalRouteHops(nodes, freshMeasured, ing.ID, landing.ID, liveRev, true, now, freshTTL)
+		hops, pathCost, rErr := buildLogicalRouteHops(nodes, freshMeasured, ing.ID, landing.ID, liveRev, true, now, freshTTL, centreZoneIDs)
 		if rErr != nil || len(hops) == 0 {
 			continue
 		}

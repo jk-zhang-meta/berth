@@ -2264,8 +2264,7 @@ func (m *MemoryLandingGrantStore) RevokeGrant(_ context.Context, grantID int64, 
 			p.Status = "inactive"
 		}
 	}
-	*m.revSeqPtr++
-	return *m.revSeqPtr, nil
+	return atomic.AddInt64(m.revSeqPtr, 1), nil
 }
 
 func (m *MemoryLandingGrantStore) expireGrantLocked(g *LandingNodeGrant, now time.Time) {
@@ -2289,7 +2288,7 @@ func (m *MemoryLandingGrantStore) expireGrantLocked(g *LandingNodeGrant, now tim
 			p.Status = "inactive"
 		}
 	}
-	*m.revSeqPtr++
+	atomic.AddInt64(m.revSeqPtr, 1)
 }
 
 func (m *MemoryLandingGrantStore) ExpireDueGrants(_ context.Context, now time.Time) (int, error) {

@@ -321,8 +321,10 @@ func TestBerthEdgeLeaseService_RenewAllowsSignedBRT2HubHandoffAndRejectsLegacyDi
 	require.Equal(t, int64(2), renewed.LeaseEpoch)
 	require.Len(t, renewed.RouteChain, 3)
 
-	// 1b. If legend-sg reconnects to a different BRT2 hub (hyonix-la), renewal MUST return
-	// ErrEdgeLeaseRevoked so the client remints a fresh lease targeting the new active hub!
+	// 1b. If legend-sg reconnects to a different healthy BRT2 hub (hyonix-la), pre-landing
+	// renewal seamlessly updates RouteChain in place to [po0-gz, hyonix-la, legend-sg] while
+	// keeping the exact same LeaseID and LandingNodeID; if ALL hubs drop legend-sg, renewal
+	// fails closed with ErrEdgeLeaseRevoked!
 	hyLA, err := zoneSvc.CreateNode(ctx, EdgeNode{Name: "hyonix-la", ZoneID: zoneBySlug["overseas"], Roles: []string{EdgeRoleIngressRelay}, PublicAddr: "http://38.240.55.68:19443", TunnelAddr: "38.240.55.68:19443", Status: EdgeNodeStatusActive})
 	require.NoError(t, err)
 	nowMove := time.Now().Add(time.Second)
@@ -337,6 +339,28 @@ func TestBerthEdgeLeaseService_RenewAllowsSignedBRT2HubHandoffAndRejectsLegacyDi
 		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: legendSG.ID, Reachable: true, RTTMs: 18, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: nowMove.Unix()}},
 		LiveReverseTunnels: []int64{legendSG.ID},
 	}, nowMove)
+	require.NoError(t, err)
+	renewedHub, err := leaseSvc.RenewLease(ctx, 42, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, minted.LeaseID, renewedHub.LeaseID)
+	require.Equal(t, legendSG.ID, renewedHub.LandingNode.ID)
+	require.Equal(t, "renew_route_failover", renewedHub.ZoneSource)
+	require.Equal(t, []string{"po0-gz", "hyonix-la", "legend-sg"}, []string{
+		renewedHub.RouteChain[0].NodeName,
+		renewedHub.RouteChain[1].NodeName,
+		renewedHub.RouteChain[2].NodeName,
+	})
+	storedHubRec, err := leaseStore.GetLease(ctx, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, hyLA.ID, storedHubRec.RouteChain[1].NodeID)
+
+	// Dropping legend-sg from hyonix-la as well leaves zero live reverse tunnels -> fail closed!
+	nowDrop := nowMove.Add(time.Second)
+	_, err = zoneSvc.RecordHeartbeat(ctx, hyLA.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{},
+		LiveReverseTunnels: []int64{},
+	}, nowDrop)
 	require.NoError(t, err)
 	_, err = leaseSvc.RenewLease(ctx, 42, minted.LeaseID)
 	require.ErrorIs(t, err, ErrEdgeLeaseRevoked)

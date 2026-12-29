@@ -1035,6 +1035,20 @@ func (s *BerthZoneService) ResolveClientZone(ctx context.Context, in ZoneResolut
 	return &ZoneResolutionResult{Status: ZoneResolutionUnresolvedStrict, Source: "no_fallback"}, ErrEdgeZoneUnresolved
 }
 
+func (s *BerthZoneService) centreZoneIDs(ctx context.Context) (map[int64]bool, error) {
+	zones, err := s.store.ListZones(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]bool, 2)
+	for _, z := range zones {
+		if z.IsCentre {
+			out[z.ID] = true
+		}
+	}
+	return out, nil
+}
+
 // ResolveLogicalRoute builds a direct 1- or 2-hop logical route intent
 // `(ingress_node_id, landing_node_id, service_tag="berth.h2c", traffic_class="interactive")`
 // without synthesizing intermediate Berth transit hops. HarborFabric (`fabricd`) owns
@@ -1055,8 +1069,12 @@ func (s *BerthZoneService) ResolveLogicalRoute(
 	if err != nil {
 		return nil, 0, err
 	}
+	centreIDs, err := s.centreZoneIDs(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 	now := s.now()
-	return buildLogicalRouteHops(nodes, s.snapshotFreshMeasured(now), srcNodeID, dstNodeID, liveReverseTunnels, false, now, s.HeartbeatFreshTTL())
+	return buildLogicalRouteHops(nodes, s.snapshotFreshMeasured(now), srcNodeID, dstNodeID, liveReverseTunnels, false, now, s.HeartbeatFreshTTL(), centreIDs)
 }
 
 // FindShortestPath is retained as a compatibility alias for ResolveLogicalRoute.
@@ -1177,6 +1195,7 @@ func buildLogicalRouteHops(
 	allowDrainingDst bool,
 	now time.Time,
 	heartbeatFreshTTL time.Duration,
+	centreZoneIDs map[int64]bool,
 ) ([]edgeproto.RouteHop, int, error) {
 	var srcNode, dstNode *EdgeNode
 	for i := range nodes {
@@ -1187,7 +1206,7 @@ func buildLogicalRouteHops(
 			dstNode = &nodes[i]
 		}
 	}
-	if srcNode == nil || srcNode.Status != EdgeNodeStatusActive {
+	if srcNode == nil || srcNode.Status != EdgeNodeStatusActive || centreZoneIDs[srcNode.ZoneID] {
 		return nil, 0, ErrNoRouteAvailable
 	}
 	if !IsEdgeNodeHeartbeatFresh(srcNode, now, heartbeatFreshTTL) {
@@ -1231,7 +1250,7 @@ func buildLogicalRouteHops(
 				bestCost := math.MaxInt
 				for i := range nodes {
 					hub := &nodes[i]
-					if hub.ID == srcNodeID || hub.ID == dstNodeID || hub.Status != EdgeNodeStatusActive || hub.ConnectMode == ConnectModeReverseTunnel {
+					if hub.ID == srcNodeID || hub.ID == dstNodeID || hub.Status != EdgeNodeStatusActive || hub.ConnectMode == ConnectModeReverseTunnel || centreZoneIDs[hub.ZoneID] {
 						continue
 					}
 					rtt, ok := measuredReverseTunnelRTT(measured, hub.ID, dstNodeID)
@@ -1340,7 +1359,19 @@ func (s *BerthZoneService) SelectBestIngressAndRouteWithRTT(
 	liveReverseTunnels map[int64]bool,
 	clientEntryRTTMs map[int64]int,
 ) (*EdgeNode, []edgeproto.RouteHop, int, error) {
-	return s.selectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNodeID, liveReverseTunnels, clientEntryRTTMs, false)
+	return s.selectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNodeID, liveReverseTunnels, clientEntryRTTMs, false, nil, false)
+}
+
+// SelectBestIngressAndRouteExcluding picks the best active public zone entry node in clientZoneID
+// with a usable client PublicAddr while skipping any ingress node IDs in excludedNodeIDs.
+func (s *BerthZoneService) SelectBestIngressAndRouteExcluding(
+	ctx context.Context,
+	clientZoneID, landingNodeID int64,
+	liveReverseTunnels map[int64]bool,
+	clientEntryRTTMs map[int64]int,
+	excludedNodeIDs map[int64]bool,
+) (*EdgeNode, []edgeproto.RouteHop, int, error) {
+	return s.selectBestIngressAndRouteWithRTT(ctx, clientZoneID, landingNodeID, liveReverseTunnels, clientEntryRTTMs, false, excludedNodeIDs, true)
 }
 
 // SelectBestNonCentreIngressAndRouteWithRTT selects the best fresh public ingress node
@@ -1352,7 +1383,19 @@ func (s *BerthZoneService) SelectBestNonCentreIngressAndRouteWithRTT(
 	liveReverseTunnels map[int64]bool,
 	clientEntryRTTMs map[int64]int,
 ) (*EdgeNode, []edgeproto.RouteHop, int, error) {
-	return s.selectBestIngressAndRouteWithRTT(ctx, 0, landingNodeID, liveReverseTunnels, clientEntryRTTMs, true)
+	return s.selectBestIngressAndRouteWithRTT(ctx, 0, landingNodeID, liveReverseTunnels, clientEntryRTTMs, true, nil, false)
+}
+
+// SelectBestNonCentreIngressAndRouteExcluding selects the best fresh public ingress node
+// with a usable client PublicAddr across non-centre zones while skipping excludedNodeIDs.
+func (s *BerthZoneService) SelectBestNonCentreIngressAndRouteExcluding(
+	ctx context.Context,
+	landingNodeID int64,
+	liveReverseTunnels map[int64]bool,
+	clientEntryRTTMs map[int64]int,
+	excludedNodeIDs map[int64]bool,
+) (*EdgeNode, []edgeproto.RouteHop, int, error) {
+	return s.selectBestIngressAndRouteWithRTT(ctx, 0, landingNodeID, liveReverseTunnels, clientEntryRTTMs, true, excludedNodeIDs, true)
 }
 
 func (s *BerthZoneService) selectBestIngressAndRouteWithRTT(
@@ -1361,25 +1404,21 @@ func (s *BerthZoneService) selectBestIngressAndRouteWithRTT(
 	liveReverseTunnels map[int64]bool,
 	clientEntryRTTMs map[int64]int,
 	excludeCentre bool,
+	excludedNodeIDs map[int64]bool,
+	requirePublicAddr bool,
 ) (*EdgeNode, []edgeproto.RouteHop, int, error) {
 	nodes, err := s.store.ListNodes(ctx)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 
-	var centreZoneIDs map[int64]bool
-	if excludeCentre {
-		zones, zErr := s.store.ListZones(ctx)
-		if zErr != nil {
-			return nil, nil, 0, zErr
-		}
-		centreZoneIDs = make(map[int64]bool, 2)
-		for _, z := range zones {
-			if z.IsCentre {
-				centreZoneIDs[z.ID] = true
-			}
-		}
+	// Always load centre zone IDs so centre_isvoro can NEVER serve as tenant ingress
+	// or intermediate BRT2 hub, regardless of whether clientZoneID is specified.
+	centreZoneIDs, zErr := s.centreZoneIDs(ctx)
+	if zErr != nil {
+		return nil, nil, 0, zErr
 	}
+	_ = excludeCentre
 
 	now := s.now()
 	freshTTL := s.HeartbeatFreshTTL()
@@ -1405,7 +1444,13 @@ func (s *BerthZoneService) selectBestIngressAndRouteWithRTT(
 		if !isZoneClientEntry(n) {
 			continue
 		}
-		if excludeCentre && centreZoneIDs[n.ZoneID] {
+		if requirePublicAddr && strings.TrimSpace(n.PublicAddr) == "" {
+			continue
+		}
+		if len(excludedNodeIDs) > 0 && excludedNodeIDs[n.ID] {
+			continue
+		}
+		if centreZoneIDs[n.ZoneID] {
 			continue
 		}
 		if clientZoneID > 0 && n.ZoneID != clientZoneID {
@@ -1436,7 +1481,7 @@ func (s *BerthZoneService) selectBestIngressAndRouteWithRTT(
 				continue
 			}
 			hops, pathCost, err := buildLogicalRouteHops(
-				nodes, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false, now, freshTTL,
+				nodes, freshMeasured, c.ID, landingNodeID, liveReverseTunnels, false, now, freshTTL, centreZoneIDs,
 			)
 			if err != nil {
 				if firstStaleErr == nil && errors.Is(err, ErrEdgeNodeStale) {

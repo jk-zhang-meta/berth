@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -1229,4 +1231,548 @@ func TestBuildProbePlanForLandingNode_SkipsStaleLandingUsingInjectedClock(t *tes
 	plan, err := leaseSvc.BuildProbePlanForLandingNode(ctx, 1, 10, staleLanding.ID)
 	require.NoError(t, err)
 	require.Empty(t, plan.Entries, "stale active landing node must yield zero probe entries")
+}
+
+func TestBerthEdgeLeaseService_RenewPreLandingIngressAutoFailover(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, kid, err := LoadOrGenerateEdgeSigningKey("", "")
+	require.NoError(t, err)
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	curNow := baseNow
+	freshHB := baseNow.Add(-5 * time.Second)
+
+	revSeq := int64(1)
+	zoneStore := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	grantSvc := NewBerthLandingGrantServiceWithStore(NewMemoryLandingGrantStore(zoneStore, &revSeq))
+	leaseStore := NewMemoryEdgeLeaseStore(&revSeq)
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(leaseStore, zoneSvc, grantSvc, pub, priv, kid)
+	leaseSvc.SetNowFunc(func() time.Time { return curNow })
+
+	zones, err := zoneSvc.ListZones(ctx)
+	require.NoError(t, err)
+	zID := map[string]int64{}
+	for _, z := range zones {
+		zID[z.Slug] = z.ID
+	}
+
+	tencentSH, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "tencent-sh", ZoneID: zID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://43.143.86.156:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	po0GZ, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "po0-gz", ZoneID: zID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	hyonixSG, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "hyonix-sg", ZoneID: zID["overseas"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://178.173.239.234:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	centreNode, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "centre-isvoro", ZoneID: zID["centre_isvoro"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://10.99.0.1:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	houstonLand, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "houston-vm100", ZoneID: zID["overseas"], Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "198.51.100.100:19443", ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	otherLand, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "hyonix-la-other", ZoneID: zID["overseas"], Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "198.51.100.101:19443", ExitCountryCode: "US", ExitTimezone: "America/Los_Angeles", ExitLocale: "en_US.UTF-8",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+
+	gHouston, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: houstonLand.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	_, err = grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: otherLand.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+
+	// Mint initial lease on Tencent(SH) -> Houston(VM100).
+	minted, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, Platform: "anthropic", AccountID: 26, CageID: 5, CageEpoch: 3,
+		GrantID: gHouston.ID, LandingNodeID: houstonLand.ID, PeerCountryCode: "CN",
+		EntryRTTMs: map[int64]int{tencentSH.ID: 10, po0GZ.ID: 50},
+	})
+	require.NoError(t, err)
+	require.Equal(t, tencentSH.ID, minted.IngressNode.ID)
+	require.Equal(t, houstonLand.ID, minted.LandingNode.ID)
+
+	// 1. Tencent(SH) goes stale (+60s) while PO0(GZ), Hyonix(SG), centre, and Houston(VM100) stay fresh:
+	//    RenewLease MUST automatically fail over to same-zone PO0(GZ) while keeping exact same landing/account/cage!
+	curNow = baseNow.Add(60 * time.Second)
+	for _, nid := range []int64{po0GZ.ID, hyonixSG.ID, centreNode.ID, houstonLand.ID, otherLand.ID} {
+		_, err = zoneSvc.RecordHeartbeat(ctx, nid, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+		require.NoError(t, err)
+	}
+	renewed, err := leaseSvc.RenewLease(ctx, 7, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, minted.LeaseID, renewed.LeaseID)
+	require.Equal(t, int64(26), renewed.AccountID)
+	require.Equal(t, int64(5), renewed.Cage.CageID)
+	require.Equal(t, houstonLand.ID, renewed.LandingNode.ID)
+	require.Equal(t, po0GZ.ID, renewed.IngressNode.ID)
+	require.Equal(t, "cn_mainland", renewed.ClientZone)
+	require.Equal(t, "renew_ingress_failover", renewed.ZoneSource)
+	require.Len(t, renewed.Zone.IngressCandidates, 1)
+	require.Equal(t, po0GZ.PublicAddr, renewed.Zone.IngressCandidates[0].URL)
+	require.Equal(t, int64(2), renewed.LeaseEpoch)
+
+	claims, err := edgeproto.VerifyLease(pub, renewed.LeaseToken, curNow)
+	require.NoError(t, err)
+	require.Equal(t, po0GZ.ID, claims.IngressNodeID)
+	require.Equal(t, houstonLand.ID, claims.LandingNodeID)
+	require.Equal(t, po0GZ.ID, claims.RouteChain[0].NodeID)
+	require.Equal(t, houstonLand.ID, claims.RouteChain[1].NodeID)
+
+	storedRec, err := leaseStore.GetLease(ctx, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, po0GZ.ID, storedRec.IngressNodeID)
+	require.Equal(t, po0GZ.ID, storedRec.RouteChain[0].NodeID)
+
+	// 2. Both CN ingress nodes (Tencent + PO0) go stale while overseas Hyonix(SG) & centre_isvoro stay fresh:
+	//    - Admin PinnedZoneSlug="cn_mainland" MUST fail closed with 503 EDGE_NODE_STALE!
+	//    - Unpinned renewal MUST fail over to overseas Hyonix(SG) (NEVER centre_isvoro!), keeping Houston(VM100)!
+	curNow = curNow.Add(60 * time.Second)
+	for _, nid := range []int64{hyonixSG.ID, centreNode.ID, houstonLand.ID, otherLand.ID} {
+		_, err = zoneSvc.RecordHeartbeat(ctx, nid, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+		require.NoError(t, err)
+	}
+	_, err = leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		PinnedZoneSlug: "cn_mainland",
+	})
+	require.ErrorIs(t, err, ErrEdgeNodeStale)
+
+	renewedOverseas, err := leaseSvc.RenewLease(ctx, 7, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, hyonixSG.ID, renewedOverseas.IngressNode.ID)
+	require.Equal(t, houstonLand.ID, renewedOverseas.LandingNode.ID)
+	require.Equal(t, "overseas", renewedOverseas.ClientZone)
+	require.Equal(t, "renew_ingress_failover", renewedOverseas.ZoneSource)
+
+	// 3. Client-driven ExcludeIngressNodeIDs: bring PO0(GZ) & Tencent(SH) back fresh;
+	//    client reports current ingress (hyonixSG) unreachable and prefers cn_mainland -> switches to PO0/Tencent!
+	curNow = curNow.Add(10 * time.Second)
+	for _, nid := range []int64{tencentSH.ID, po0GZ.ID, hyonixSG.ID, houstonLand.ID} {
+		_, err = zoneSvc.RecordHeartbeat(ctx, nid, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+		require.NoError(t, err)
+	}
+	renewedExcl, err := leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		ExcludeIngressNodeIDs: []int64{hyonixSG.ID, tencentSH.ID},
+		PreferredZoneSlug:     "cn_mainland",
+	})
+	require.NoError(t, err)
+	require.Equal(t, po0GZ.ID, renewedExcl.IngressNode.ID)
+	require.Equal(t, houstonLand.ID, renewedExcl.LandingNode.ID)
+
+	// 3b. If caller excludes EVERY available ingress while current ingress (po0GZ) is still fresh on Central,
+	//     preserve the live lease on po0GZ rather than breaking a single-path session.
+	renewedKeep, err := leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		ExcludeIngressNodeIDs: []int64{po0GZ.ID, tencentSH.ID, hyonixSG.ID},
+	})
+	require.NoError(t, err)
+	require.Equal(t, po0GZ.ID, renewedKeep.IngressNode.ID)
+	require.Equal(t, houstonLand.ID, renewedKeep.LandingNode.ID)
+
+	// 4. All non-centre ingress nodes go stale while centre_isvoro + landing stay fresh -> MUST fail closed!
+	curNow = curNow.Add(60 * time.Second)
+	for _, nid := range []int64{centreNode.ID, houstonLand.ID} {
+		_, err = zoneSvc.RecordHeartbeat(ctx, nid, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+		require.NoError(t, err)
+	}
+	_, err = leaseSvc.RenewLease(ctx, 7, minted.LeaseID)
+	require.ErrorIs(t, err, ErrEdgeNodeStale)
+
+	// 5. LANDING NODE STALE (Houston VM100 stale) while ALL ingress nodes AND another landing node (otherLand) are fresh:
+	//    RenewLease MUST FAIL CLOSED with 503 EDGE_NODE_STALE and NEVER switch landing node!
+	curNow = curNow.Add(60 * time.Second)
+	for _, nid := range []int64{tencentSH.ID, po0GZ.ID, hyonixSG.ID, otherLand.ID} {
+		_, err = zoneSvc.RecordHeartbeat(ctx, nid, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+		require.NoError(t, err)
+	}
+	_, err = leaseSvc.RenewLease(ctx, 7, minted.LeaseID)
+	require.ErrorIs(t, err, ErrEdgeNodeStale)
+
+	// 6. Pre-landing BRT2 hub failover: reverse-tunnel landing stays fresh while old hub goes stale
+	//    and a fresh replacement hub hosts its live reverse tunnel -> RenewLease updates RouteChain in place!
+	curNow = curNow.Add(10 * time.Second)
+	revLand, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "tokyo-home", ZoneID: zID["overseas"], Roles: []string{EdgeRoleLanding},
+		ConnectMode: ConnectModeReverseTunnel, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &curNow,
+	})
+	require.NoError(t, err)
+	hubOld, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "hyonix-hk-hub", ZoneID: zID["overseas"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://103.131.130.148:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &curNow,
+	})
+	require.NoError(t, err)
+	hubNew, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "hyonix-tokyo-hub", ZoneID: zID["overseas"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://203.0.113.20:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &curNow,
+	})
+	require.NoError(t, err)
+	for _, nid := range []int64{po0GZ.ID, revLand.ID} {
+		_, err = zoneSvc.RecordHeartbeat(ctx, nid, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+		require.NoError(t, err)
+	}
+	_, err = zoneSvc.RecordHeartbeat(ctx, hubOld.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: revLand.ID, Reachable: true, RTTMs: 10, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: curNow.Unix()}},
+		LiveReverseTunnels: []int64{revLand.ID},
+	}, curNow)
+	require.NoError(t, err)
+	gRev, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: revLand.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+
+	mintedRev, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, Platform: "anthropic", AccountID: 27, GrantID: gRev.ID,
+		LandingNodeID: revLand.ID, PeerCountryCode: "CN",
+		EntryRTTMs: map[int64]int{po0GZ.ID: 5, tencentSH.ID: 50},
+	})
+	require.NoError(t, err)
+	require.Len(t, mintedRev.RouteChain, 3)
+	require.Equal(t, []int64{po0GZ.ID, hubOld.ID, revLand.ID}, []int64{
+		mintedRev.RouteChain[0].NodeID, mintedRev.RouteChain[1].NodeID, mintedRev.RouteChain[2].NodeID,
+	})
+
+	// Advance +60s so hubOld goes stale while po0GZ, hubNew (now hosting revLand), and revLand stay fresh!
+	curNow = curNow.Add(60 * time.Second)
+	_, err = zoneSvc.RecordHeartbeat(ctx, po0GZ.ID, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+	require.NoError(t, err)
+	_, err = zoneSvc.RecordHeartbeat(ctx, revLand.ID, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+	require.NoError(t, err)
+	_, err = zoneSvc.RecordHeartbeat(ctx, hubNew.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: revLand.ID, Reachable: true, RTTMs: 15, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: curNow.Unix()}},
+		LiveReverseTunnels: []int64{revLand.ID},
+	}, curNow)
+	require.NoError(t, err)
+
+	renewedRev, err := leaseSvc.RenewLease(ctx, 7, mintedRev.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, "renew_route_failover", renewedRev.ZoneSource)
+	require.Equal(t, revLand.ID, renewedRev.LandingNode.ID)
+	require.Equal(t, []int64{po0GZ.ID, hubNew.ID, revLand.ID}, []int64{
+		renewedRev.RouteChain[0].NodeID, renewedRev.RouteChain[1].NodeID, renewedRev.RouteChain[2].NodeID,
+	})
+}
+
+func TestSQLEdgeLeaseStore_RenewLeaseRecordWithRoute(t *testing.T) {
+	ctx := context.Background()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	store := &sqlEdgeLeaseStore{db: db}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	newExp := now.Add(15 * time.Minute)
+	newRoute := []edgeproto.RouteHop{
+		{NodeID: 1, NodeName: "po0-gz", Role: EdgeRoleIngressRelay, Addr: "81.71.126.162:19443", LinkClass: LinkClassDirect},
+		{NodeID: 10, NodeName: "houston-vm100", Role: EdgeRoleLanding, Addr: "198.51.100.100:19443", LinkClass: LinkClassDirect},
+	}
+	routeJSON, err := json.Marshal(newRoute)
+	require.NoError(t, err)
+
+	cols := []string{
+		"lease_id", "work_session_id", "user_id", "api_key_id", "platform", "account_id",
+		"marketplace_order_id", "cage_id", "cage_epoch", "grant_id", "landing_node_id", "ingress_node_id",
+		"route_chain", "cohort_timezone", "cohort_country_code", "cohort_locale",
+		"lease_epoch", "rev_seq", "expires_at", "revoked_at", "created_at",
+	}
+	mock.ExpectQuery(`UPDATE berth_work_session_leases[\s\S]*ingress_node_id = \$4[\s\S]*route_chain = \$5[\s\S]*lease_epoch = \$6[\s\S]*ingress_node_id = \$7[\s\S]*landing_node_id = \$8[\s\S]*RETURNING`).
+		WithArgs("lease-1", int64(9), newExp, sql.NullInt64{Int64: 1, Valid: true}, string(routeJSON), int64(1), int64(2), int64(10)).
+		WillReturnRows(sqlmock.NewRows(cols).AddRow(
+			"lease-1", int64(100), int64(7), int64(55), "anthropic", int64(26),
+			nil, int64(5), int64(3), int64(12), int64(10), int64(1),
+			routeJSON, "America/Chicago", "US", "en_US.UTF-8",
+			int64(2), int64(9), newExp, nil, now,
+		))
+
+	rec, err := store.RenewLeaseRecordWithRoute(ctx, "lease-1", 1, 2, 10, newExp, 9, 1, newRoute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), rec.IngressNodeID)
+	require.Equal(t, int64(10), rec.LandingNodeID)
+	require.Equal(t, int64(2), rec.LeaseEpoch)
+	require.Len(t, rec.RouteChain, 2)
+	require.Equal(t, "po0-gz", rec.RouteChain[0].NodeName)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBerthEdgeLeaseService_RenewCodexHardeningInvariants(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, kid, err := LoadOrGenerateEdgeSigningKey("", "")
+	require.NoError(t, err)
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	curNow := baseNow
+	freshHB := baseNow.Add(-5 * time.Second)
+
+	revSeq := int64(1)
+	zoneStore := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	grantSvc := NewBerthLandingGrantServiceWithStore(NewMemoryLandingGrantStore(zoneStore, &revSeq))
+	leaseStore := NewMemoryEdgeLeaseStore(&revSeq)
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(leaseStore, zoneSvc, grantSvc, pub, priv, kid)
+	leaseSvc.SetNowFunc(func() time.Time { return curNow })
+
+	zones, err := zoneSvc.ListZones(ctx)
+	require.NoError(t, err)
+	zID := map[string]int64{}
+	for _, z := range zones {
+		zID[z.Slug] = z.ID
+	}
+
+	cn1, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "tencent-sh", ZoneID: zID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://43.143.86.156:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	cn2, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "po0-gz", ZoneID: zID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://81.71.126.162:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	overseasIng, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "hyonix-sg", ZoneID: zID["overseas"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://178.173.239.234:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	centreHub, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "centre-isvoro-hub", ZoneID: zID["centre_isvoro"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://10.99.0.1:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	directLand, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "houston-vm100", ZoneID: zID["overseas"], Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "198.51.100.100:19443", ExitCountryCode: "US", ExitTimezone: "America/Chicago",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	revLand, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "tokyo-home", ZoneID: zID["overseas"], Roles: []string{EdgeRoleLanding},
+		ConnectMode: ConnectModeReverseTunnel, ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+
+	gDirect, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: directLand.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+
+	minted, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, Platform: "anthropic", AccountID: 26, GrantID: gDirect.ID,
+		LandingNodeID: directLand.ID, PeerCountryCode: "CN",
+		EntryRTTMs: map[int64]int{cn1.ID: 5, cn2.ID: 50},
+	})
+	require.NoError(t, err)
+	require.Equal(t, cn1.ID, minted.IngressNode.ID)
+
+	// 1. Non-positive exclusion ID MUST fail with ErrEdgeLeaseInvalid at service boundary.
+	_, err = leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		ExcludeIngressNodeIDs: []int64{0},
+	})
+	require.ErrorIs(t, err, ErrEdgeLeaseInvalid)
+
+	// 2. PinnedZoneSlug="centre_isvoro" MUST fail closed with ErrEdgeZoneUnresolved.
+	_, err = leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		PinnedZoneSlug: "centre_isvoro",
+	})
+	require.ErrorIs(t, err, ErrEdgeZoneUnresolved)
+
+	// 3. Unknown or centre PreferredZoneSlug falls back to same-zone (cn_mainland -> cn2), NOT overseas!
+	renewSameZone, err := leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		ExcludeIngressNodeIDs: []int64{cn1.ID},
+		PreferredZoneSlug:     "centre_isvoro",
+	})
+	require.NoError(t, err)
+	require.Equal(t, cn2.ID, renewSameZone.IngressNode.ID)
+	require.Equal(t, "cn_mainland", renewSameZone.ClientZone)
+
+	// 4. Healthy current ingress (cn2 in cn_mainland) MUST switch into PinnedZoneSlug="overseas" when pinned!
+	renewPinned, err := leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		PinnedZoneSlug: "overseas",
+	})
+	require.NoError(t, err)
+	require.Equal(t, overseasIng.ID, renewPinned.IngressNode.ID)
+	require.Equal(t, "overseas", renewPinned.ClientZone)
+
+	// 5. Reconfigured ingress (ConnectModeReverseTunnel) is ineligible -> fails over to healthy direct ingress!
+	overseasUpdated := *overseasIng
+	overseasUpdated.ConnectMode = ConnectModeReverseTunnel
+	_, err = zoneSvc.UpdateNode(ctx, overseasUpdated)
+	require.NoError(t, err)
+	renewAfterReconfig, err := leaseSvc.RenewLease(ctx, 7, minted.LeaseID)
+	require.NoError(t, err)
+	require.NotEqual(t, overseasIng.ID, renewAfterReconfig.IngressNode.ID)
+	require.Equal(t, directLand.ID, renewAfterReconfig.LandingNode.ID)
+
+	// 6. centre_isvoro node MUST NEVER be selected as either BRT2 hub OR explicit source ingress!
+	_, err = zoneSvc.RecordHeartbeat(ctx, centreHub.ID, EdgeHeartbeatUpdate{
+		Status:             EdgeNodeStatusActive,
+		MeasuredLinks:      []MeasuredPeerLink{{TargetNodeID: revLand.ID, Reachable: true, RTTMs: 2, LinkClass: LinkClassReverseTunnel, MeasuredAtUnix: curNow.Unix()}},
+		LiveReverseTunnels: []int64{revLand.ID},
+	}, curNow)
+	require.NoError(t, err)
+	_, _, err = zoneSvc.ResolveLogicalRoute(ctx, cn1.ID, revLand.ID, map[int64]bool{revLand.ID: true})
+	require.ErrorIs(t, err, ErrNoRouteAvailable, "centre_isvoro must NEVER be selected as a BRT2 intermediate hub")
+	_, _, err = zoneSvc.ResolveLogicalRoute(ctx, centreHub.ID, directLand.ID, nil)
+	require.ErrorIs(t, err, ErrNoRouteAvailable, "centre_isvoro must NEVER be accepted as a logical route source")
+	_, err = leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID: 7, Platform: "anthropic", AccountID: 26, GrantID: gDirect.ID,
+		LandingNodeID: directLand.ID, RequiredIngressNodeID: centreHub.ID,
+	})
+	require.ErrorIs(t, err, ErrNoRouteAvailable, "RequiredIngressNodeID must reject centre_isvoro")
+
+	// 6b. Non-positive EntryRTTMs key rejected at service boundary; missing IngressNodeID rejected fail-closed!
+	_, err = leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		EntryRTTMs: map[int64]int{0: 10},
+	})
+	require.ErrorIs(t, err, ErrEdgeLeaseInvalid)
+	orphanRec, err := leaseStore.GetLease(ctx, minted.LeaseID)
+	require.NoError(t, err)
+	orphanRec.LeaseID = "orphan-no-ingress"
+	orphanRec.IngressNodeID = 0
+	require.NoError(t, leaseStore.InsertLease(ctx, *orphanRec))
+	_, err = leaseSvc.RenewLease(ctx, 7, "orphan-no-ingress")
+	require.ErrorIs(t, err, ErrEdgeLeaseRevoked)
+
+	// 7. Deterministic CAS barrier test: Renewal A (pinned to cn_mainland) pauses before
+	//    ordinary RenewLeaseRecordWithExpectedEpoch while Renewal B switches ingress to overseas.
+	//    A MUST hit ErrEdgeLeaseConflict, retry on epoch+1, and re-enforce its cn_mainland pin!
+	overseasRestored := *overseasIng
+	overseasRestored.ConnectMode = ConnectModeDirect
+	_, err = zoneSvc.UpdateNode(ctx, overseasRestored)
+	require.NoError(t, err)
+	_, err = zoneSvc.RecordHeartbeat(ctx, overseasIng.ID, EdgeHeartbeatUpdate{Status: EdgeNodeStatusActive}, curNow)
+	require.NoError(t, err)
+	// Ensure lease starts on cn1 (cn_mainland) before the barrier test.
+	_, err = leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		PinnedZoneSlug: "cn_mainland",
+	})
+	require.NoError(t, err)
+
+	aPaused := make(chan struct{})
+	releaseA := make(chan struct{})
+	barrierStore := &casBarrierLeaseStore{
+		MemoryEdgeLeaseStore: leaseStore,
+		pauseOnce:            true,
+		onPaused:             aPaused,
+		release:              releaseA,
+	}
+	barrierSvc := NewBerthEdgeLeaseServiceWithStore(barrierStore, zoneSvc, grantSvc, pub, priv, kid)
+	barrierSvc.SetNowFunc(func() time.Time { return curNow })
+
+	var wg sync.WaitGroup
+	var respA, respB *MintedLeaseResponse
+	var errA, errB error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		respA, errA = barrierSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+			PinnedZoneSlug: "cn_mainland",
+		})
+	}()
+	<-aPaused
+	// While A is paused before ordinary CAS commit, B switches lease to overseas!
+	respB, errB = barrierSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		ExcludeIngressNodeIDs: []int64{cn1.ID, cn2.ID},
+	})
+	require.NoError(t, errB)
+	require.Equal(t, overseasIng.ID, respB.IngressNode.ID)
+	close(releaseA)
+	wg.Wait()
+
+	require.NoError(t, errA)
+	require.NotNil(t, respA)
+	require.Equal(t, "cn_mainland", respA.ClientZone, "CAS retry MUST enforce cn_mainland pin instead of blindly renewing overseas")
+	cA, vErr := edgeproto.VerifyLease(pub, respA.LeaseToken, curNow)
+	require.NoError(t, vErr)
+	require.Equal(t, respA.IngressNode.ID, cA.IngressNodeID)
+	committed, err := leaseStore.GetLease(ctx, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, committed.IngressNodeID, respA.IngressNode.ID)
+	require.Equal(t, directLand.ID, cA.LandingNodeID)
+	// 8. Addressless legacy ingress_relay (empty PublicAddr) ranking ahead by lower RTT
+	//    MUST NOT be selected during automatic failover when a reachable PublicAddr relay exists!
+	addresslessCN, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "cn-no-public-addr", ZoneID: zID["cn_mainland"], Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "", TunnelAddr: "10.0.0.55:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &curNow,
+	})
+	require.NoError(t, err)
+	renewReachable, err := leaseSvc.RenewLeaseWithOptions(ctx, 7, 0, minted.LeaseID, RenewLeaseOptions{
+		ExcludeIngressNodeIDs: []int64{respA.IngressNode.ID},
+		EntryRTTMs:            map[int64]int{addresslessCN.ID: 1, cn1.ID: 80, cn2.ID: 80},
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, addresslessCN.ID, renewReachable.IngressNode.ID, "automatic failover must skip addressless relay")
+	require.NotEmpty(t, renewReachable.Zone.IngressCandidates, "failover response must contain a usable client endpoint")
+
+	// 9. Concurrent ON DELETE SET NULL clearing ingress_node_id between validation and commit
+	//    MUST fail closed with ErrEdgeLeaseRevoked without bumping lease_epoch!
+	delPaused := make(chan struct{})
+	delRelease := make(chan struct{})
+	delBarrierStore := &casBarrierLeaseStore{
+		MemoryEdgeLeaseStore: leaseStore,
+		pauseOnce:            true,
+		onPaused:             delPaused,
+		release:              delRelease,
+	}
+	delBarrierSvc := NewBerthEdgeLeaseServiceWithStore(delBarrierStore, zoneSvc, grantSvc, pub, priv, kid)
+	delBarrierSvc.SetNowFunc(func() time.Time { return curNow })
+	beforeDel, err := leaseStore.GetLease(ctx, minted.LeaseID)
+	require.NoError(t, err)
+
+	var delErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, delErr = delBarrierSvc.RenewLease(ctx, 7, minted.LeaseID)
+	}()
+	<-delPaused
+	leaseStore.mu.Lock()
+	leaseStore.leases[minted.LeaseID].IngressNodeID = 0
+	leaseStore.mu.Unlock()
+	close(delRelease)
+	wg.Wait()
+	require.ErrorIs(t, delErr, ErrEdgeLeaseRevoked)
+	afterDel, err := leaseStore.GetLease(ctx, minted.LeaseID)
+	require.NoError(t, err)
+	require.Equal(t, beforeDel.LeaseEpoch, afterDel.LeaseEpoch, "concurrent node deletion must not advance lease_epoch")
+}
+
+type casBarrierLeaseStore struct {
+	*MemoryEdgeLeaseStore
+	mu        sync.Mutex
+	pauseOnce bool
+	onPaused  chan struct{}
+	release   chan struct{}
+}
+
+func (c *casBarrierLeaseStore) RenewLeaseRecordWithExpectedEpoch(
+	ctx context.Context,
+	leaseID string,
+	expectedEpoch int64,
+	expectedIngressID int64,
+	expectedLandingID int64,
+	newExpiresAt time.Time,
+	revSeq int64,
+) (*WorkSessionLeaseRecord, error) {
+	c.mu.Lock()
+	shouldPause := c.pauseOnce
+	if shouldPause {
+		c.pauseOnce = false
+	}
+	c.mu.Unlock()
+	if shouldPause {
+		close(c.onPaused)
+		<-c.release
+	}
+	return c.MemoryEdgeLeaseStore.RenewLeaseRecordWithExpectedEpoch(ctx, leaseID, expectedEpoch, expectedIngressID, expectedLandingID, newExpiresAt, revSeq)
 }

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -29,6 +30,7 @@ var (
 	ErrEdgeLeaseNotFound          = infraerrors.New(http.StatusNotFound, "EDGE_LEASE_NOT_FOUND", "Edge session lease not found")
 	ErrEdgeLeaseForbidden         = infraerrors.New(http.StatusForbidden, "EDGE_LEASE_FORBIDDEN", "Edge session lease forbidden")
 	ErrEdgeLeaseRevoked           = infraerrors.New(http.StatusForbidden, "EDGE_LEASE_REVOKED", "Edge session lease has been revoked")
+	ErrEdgeLeaseConflict          = infraerrors.New(http.StatusConflict, "EDGE_LEASE_CONFLICT", "Edge session lease updated concurrently")
 	ErrEdgeCageRebindRequired     = infraerrors.New(http.StatusConflict, "cage_rebind_required", "Current cage cohort has no healthy accounts; rebind required")
 	ErrCentralDirectEgressBlocked = infraerrors.New(http.StatusForbidden, "EDGE_DATA_PLANE_STRICT", "Direct AI provider egress from Berth Central is blocked when EDGE_DATA_PLANE_STRICT=true")
 )
@@ -322,6 +324,44 @@ type BerthEdgeLeaseStore interface {
 	RenewLeaseRecord(ctx context.Context, leaseID string, newExpiresAt time.Time, revSeq int64) (*WorkSessionLeaseRecord, error)
 	RevokeLeaseRecord(ctx context.Context, leaseID string, revokedAt time.Time) (int64, error)
 	ListActiveRevokedLeaseIDs(ctx context.Context, now time.Time) ([]string, error)
+}
+
+type edgeLeaseRouteRenewalStore interface {
+	RenewLeaseRecordWithExpectedEpoch(
+		ctx context.Context,
+		leaseID string,
+		expectedEpoch int64,
+		expectedIngressID int64,
+		expectedLandingID int64,
+		newExpiresAt time.Time,
+		revSeq int64,
+	) (*WorkSessionLeaseRecord, error)
+	RenewLeaseRecordWithRoute(
+		ctx context.Context,
+		leaseID string,
+		expectedEpoch int64,
+		expectedIngressID int64,
+		expectedLandingID int64,
+		newExpiresAt time.Time,
+		revSeq int64,
+		ingressNodeID int64,
+		routeChain []edgeproto.RouteHop,
+	) (*WorkSessionLeaseRecord, error)
+}
+
+const (
+	maxRenewExcludeIngressIDs = 32
+	maxRenewEntryRTTEntries   = 64
+)
+
+// RenewLeaseOptions supplies optional client hints during lease renewal so
+// Central can seamlessly fail over a stale/unreachable pre-landing ingress node
+// (or BRT2 hub) while keeping the exact same account, cage, and pinned landing node.
+type RenewLeaseOptions struct {
+	ExcludeIngressNodeIDs []int64       `json:"exclude_ingress_node_ids,omitempty"`
+	EntryRTTMs            map[int64]int `json:"entry_rtt_ms,omitempty"`
+	PreferredZoneSlug     string        `json:"preferred_zone_slug,omitempty"`
+	PinnedZoneSlug        string        `json:"-"`
 }
 
 type failover403Window struct {
@@ -1291,14 +1331,75 @@ func (s *BerthEdgeLeaseService) signRecord(rec WorkSessionLeaseRecord, now time.
 	return edgeproto.SignLease(s.privKey, s.keyID, claims)
 }
 
+func routeChainsEqual(a, b []edgeproto.RouteHop) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].NodeID != b[i].NodeID || a[i].LinkClass != b[i].LinkClass || a[i].Addr != b[i].Addr || a[i].Role != b[i].Role {
+			return false
+		}
+	}
+	return true
+}
+
 // RenewLease extends an existing non-revoked lease belonging to userID and mints a fresh signed token.
 func (s *BerthEdgeLeaseService) RenewLease(ctx context.Context, userID int64, leaseID string) (*MintedLeaseResponse, error) {
-	return s.RenewLeaseWithKey(ctx, userID, 0, leaseID)
+	return s.RenewLeaseWithOptions(ctx, userID, 0, leaseID, RenewLeaseOptions{})
 }
 
 // RenewLeaseWithKey extends an existing non-revoked, non-expired lease belonging to
 // (userID, apiKeyID) after re-verifying account access, current landing pin, and grant validity.
 func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, callerAPIKeyID int64, leaseID string) (*MintedLeaseResponse, error) {
+	return s.RenewLeaseWithOptions(ctx, userID, callerAPIKeyID, leaseID, RenewLeaseOptions{})
+}
+
+// RenewLeaseWithOptions extends an existing non-revoked, non-expired lease belonging to
+// (userID, callerAPIKeyID). The pinned landing node is ALWAYS fail-closed (never switched);
+// if ONLY the pre-landing ingress node (or intermediate BRT2 hub) is stale, inactive, or
+// explicitly excluded by the caller, Central automatically selects a healthy replacement
+// pre-landing path to the exact same landing node, persists the updated ingress/route
+// atomically, and signs a fresh lease token.
+func (s *BerthEdgeLeaseService) RenewLeaseWithOptions(
+	ctx context.Context,
+	userID, callerAPIKeyID int64,
+	leaseID string,
+	opts RenewLeaseOptions,
+) (*MintedLeaseResponse, error) {
+	if len(opts.ExcludeIngressNodeIDs) > maxRenewExcludeIngressIDs || len(opts.EntryRTTMs) > maxRenewEntryRTTEntries {
+		return nil, fmt.Errorf("%w: renew lease options exceed cardinality limit", ErrEdgeLeaseInvalid)
+	}
+	excludedIngress := make(map[int64]bool, len(opts.ExcludeIngressNodeIDs))
+	for _, id := range opts.ExcludeIngressNodeIDs {
+		if id <= 0 {
+			return nil, fmt.Errorf("%w: exclude_ingress_node_ids must contain positive node IDs", ErrEdgeLeaseInvalid)
+		}
+		excludedIngress[id] = true
+	}
+	for nodeID, rtt := range opts.EntryRTTMs {
+		if nodeID <= 0 || rtt < 0 {
+			return nil, fmt.Errorf("%w: entry_rtt_ms requires positive node IDs and non-negative RTTs", ErrEdgeLeaseInvalid)
+		}
+	}
+
+	const maxOptimisticRetries = 2
+	for attempt := 0; attempt < maxOptimisticRetries; attempt++ {
+		resp, err := s.renewLeaseWithOptionsOnce(ctx, userID, callerAPIKeyID, leaseID, opts, excludedIngress)
+		if errors.Is(err, ErrEdgeLeaseConflict) && attempt+1 < maxOptimisticRetries {
+			continue
+		}
+		return resp, err
+	}
+	return nil, ErrEdgeLeaseConflict
+}
+
+func (s *BerthEdgeLeaseService) renewLeaseWithOptionsOnce(
+	ctx context.Context,
+	userID, callerAPIKeyID int64,
+	leaseID string,
+	opts RenewLeaseOptions,
+	excludedIngress map[int64]bool,
+) (*MintedLeaseResponse, error) {
 	rec, err := s.store.GetLease(ctx, leaseID)
 	if err != nil {
 		return nil, err
@@ -1318,7 +1419,8 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if !isAllowedLogicalRouteChain(rec.RouteChain) {
 		return nil, ErrEdgeLeaseRevoked
 	}
-	if !rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt) {
+	// Reject orphaned leases whose landing_node_id or ingress_node_id was cleared (e.g. ON DELETE SET NULL) before mutation.
+	if rec.LandingNodeID <= 0 || rec.IngressNodeID <= 0 {
 		return nil, ErrEdgeLeaseRevoked
 	}
 	if authResolver, ok := s.store.(edgeLeaseAuthorizedAccountResolver); ok && rec.UserID > 0 && rec.AccountID > 0 {
@@ -1340,7 +1442,7 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 		}
 	}
 	if cageResolver, ok := s.store.(edgeLeaseAccountCageResolver); ok && rec.AccountID > 0 {
-		_, dbEpoch, gateState, _, _, _, found, cErr := cageResolver.ResolveAccountCageState(ctx, rec.AccountID)
+		dbCageID, dbEpoch, gateState, _, _, _, found, cErr := cageResolver.ResolveAccountCageState(ctx, rec.AccountID)
 		if cErr != nil {
 			return nil, fmt.Errorf("re-verify account cage state: %w", cErr)
 		}
@@ -1348,9 +1450,14 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 			if gateState == CageGateStateQuarantined || gateState == CageGateStateClosed {
 				return nil, ErrEdgeLeaseRevoked
 			}
+			if dbCageID > 0 && dbCageID != rec.CageID {
+				return nil, ErrEdgeLeaseRevoked
+			}
 			if rec.CageEpoch > 0 && dbEpoch > rec.CageEpoch {
 				return nil, ErrEdgeLeaseRevoked
 			}
+		} else if rec.CageID > 0 {
+			return nil, ErrEdgeLeaseRevoked
 		}
 	}
 
@@ -1362,6 +1469,12 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 		}
 		if grant.Status != GrantStatusActive {
 			return nil, ErrLandingGrantInactive
+		}
+		if rec.LandingNodeID > 0 && grant.NodeID != rec.LandingNodeID {
+			return nil, ErrLandingGrantForbidden
+		}
+		if grant.MaxBytes > 0 && grant.RemainingBytes <= 0 {
+			return nil, ErrLandingGrantQuotaExhausted
 		}
 		if grant.ExpiresAt != nil {
 			if !now.Before(*grant.ExpiresAt) {
@@ -1396,31 +1509,83 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	}
 
 	var landingNode, ingressNode *EdgeNode
+	nextIngressNodeID := rec.IngressNodeID
+	nextRouteChain := rec.RouteChain
+	routeChanged := false
+	zoneSource := "renew"
+	var zoneSlugByID map[int64]string
+
 	if s.zones != nil {
-		if rec.LandingNodeID > 0 {
-			ln, lErr := s.zones.GetNode(ctx, rec.LandingNodeID)
-			if lErr != nil {
-				if errors.Is(lErr, ErrEdgeZoneNotFound) {
-					return nil, ErrEdgeLeaseRevoked
-				}
-				return nil, fmt.Errorf("verify lease landing node %d: %w", rec.LandingNodeID, lErr)
+		zones, zErr := s.zones.ListZones(ctx)
+		if zErr != nil {
+			return nil, fmt.Errorf("list zones for lease renewal: %w", zErr)
+		}
+		zoneBySlug := make(map[string]*NetworkZone, len(zones))
+		zoneIsCentre := make(map[int64]bool, len(zones))
+		zoneSlugByID = make(map[int64]string, len(zones))
+		for i := range zones {
+			z := &zones[i]
+			zoneBySlug[strings.ToLower(strings.TrimSpace(z.Slug))] = z
+			zoneSlugByID[z.ID] = z.Slug
+			if z.IsCentre {
+				zoneIsCentre[z.ID] = true
 			}
-			if ln == nil {
+		}
+
+		// Validate explicit administrative zone pin upfront (reject missing or centre zones).
+		pinnedSlug := strings.ToLower(strings.TrimSpace(opts.PinnedZoneSlug))
+		pinnedZoneID := int64(0)
+		if pinnedSlug != "" {
+			pz, ok := zoneBySlug[pinnedSlug]
+			if !ok || pz.IsCentre {
+				return nil, ErrEdgeZoneUnresolved
+			}
+			pinnedZoneID = pz.ID
+		}
+
+		// 1. Pinned landing node MUST ALWAYS be verified first and ALWAYS fail closed
+		//    (never auto-switched across landing nodes / exit IPs).
+		ln, lErr := s.zones.GetNode(ctx, rec.LandingNodeID)
+		if lErr != nil {
+			if errors.Is(lErr, ErrEdgeZoneNotFound) {
 				return nil, ErrEdgeLeaseRevoked
 			}
-			if ln.Status != EdgeNodeStatusActive {
-				return nil, fmt.Errorf("%w: landing node %s is not active", ErrNoRouteAvailable, ln.Name)
-			}
-			if !s.isNodeHeartbeatFresh(ln, now) {
-				return nil, staleEdgeNodeError(ln, now, s.HeartbeatFreshTTL())
-			}
-			landingNode = ln
+			return nil, fmt.Errorf("verify lease landing node %d: %w", rec.LandingNodeID, lErr)
 		}
+		if ln == nil {
+			return nil, ErrEdgeLeaseRevoked
+		}
+		if ln.Status != EdgeNodeStatusActive {
+			return nil, fmt.Errorf("%w: landing node %s is not active", ErrNoRouteAvailable, ln.Name)
+		}
+		if !s.isNodeHeartbeatFresh(ln, now) {
+			return nil, staleEdgeNodeError(ln, now, s.HeartbeatFreshTTL())
+		}
+		landingNode = ln
+
+		// 2. Enforce landing connect-mode compatibility (e.g., direct <-> reverse_tunnel switch
+		//    always revokes the obsolete lease instead of silently changing landing transport mode).
+		recIsReverse := len(rec.RouteChain) >= 2 && rec.RouteChain[len(rec.RouteChain)-1].LinkClass == LinkClassReverseTunnel
+		landingIsReverse := landingNode.ConnectMode == ConnectModeReverseTunnel
+		if recIsReverse != landingIsReverse {
+			return nil, ErrEdgeLeaseRevoked
+		}
+		if landingIsReverse && len(rec.RouteChain) < 2 {
+			return nil, ErrEdgeLeaseRevoked
+		}
+
+		liveTunnels := s.liveTunnelsSnapshot(nil)
+
+		// 3. Evaluate current pre-landing ingress node; if stale, inactive, ineligible, outside
+		//    the admin-pinned zone, excluded, or unroutable to the pinned landing node, seamlessly
+		//    fail over pre-landing hops ONLY.
 		if rec.IngressNodeID > 0 {
-			if rec.IngressNodeID == rec.LandingNodeID && landingNode != nil {
-				ingressNode = landingNode
+			var inNode *EdgeNode
+			if rec.IngressNodeID == rec.LandingNodeID {
+				inNode = landingNode
 			} else {
-				inNode, iErr := s.zones.GetNode(ctx, rec.IngressNodeID)
+				var iErr error
+				inNode, iErr = s.zones.GetNode(ctx, rec.IngressNodeID)
 				if iErr != nil {
 					if errors.Is(iErr, ErrEdgeZoneNotFound) {
 						return nil, ErrEdgeLeaseRevoked
@@ -1430,43 +1595,198 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 				if inNode == nil {
 					return nil, ErrEdgeLeaseRevoked
 				}
-				if inNode.Status != EdgeNodeStatusActive {
-					return nil, fmt.Errorf("%w: ingress node %s is not active", ErrNoRouteAvailable, inNode.Name)
-				}
-				if !s.isNodeHeartbeatFresh(inNode, now) {
-					return nil, staleEdgeNodeError(inNode, now, s.HeartbeatFreshTTL())
-				}
-				ingressNode = inNode
 			}
-		}
 
-		// Revalidate reverse-tunnel routes unconditionally (even if telemetry is empty post-restart)
-		// AND revalidate whenever the landing node is currently configured for reverse-tunnel mode
-		// so direct leases cannot keep renewing after a landing moves behind NAT.
-		needRouteRevalidation := (len(rec.RouteChain) >= 2 && rec.RouteChain[len(rec.RouteChain)-1].LinkClass == LinkClassReverseTunnel) ||
-			(landingNode != nil && landingNode.ConnectMode == ConnectModeReverseTunnel)
-		if needRouteRevalidation {
-			if len(rec.RouteChain) < 2 {
-				return nil, ErrEdgeLeaseRevoked
+			inNodeEligible := inNode.Status == EdgeNodeStatusActive &&
+				s.isNodeHeartbeatFresh(inNode, now) &&
+				isZoneClientEntry(*inNode) &&
+				!zoneIsCentre[inNode.ZoneID] &&
+				(pinnedZoneID == 0 || inNode.ZoneID == pinnedZoneID)
+			inNodeExcluded := excludedIngress[inNode.ID]
+
+			var currentErr error
+			if inNode.Status != EdgeNodeStatusActive {
+				currentErr = fmt.Errorf("%w: ingress node %s is not active", ErrNoRouteAvailable, inNode.Name)
+			} else if !s.isNodeHeartbeatFresh(inNode, now) {
+				currentErr = staleEdgeNodeError(inNode, now, s.HeartbeatFreshTTL())
+			} else if !isZoneClientEntry(*inNode) || zoneIsCentre[inNode.ZoneID] {
+				currentErr = fmt.Errorf("%w: ingress node %s is no longer an eligible public entry", ErrNoRouteAvailable, inNode.Name)
+			} else if pinnedZoneID > 0 && inNode.ZoneID != pinnedZoneID {
+				currentErr = fmt.Errorf("%w: ingress node %s is outside pinned zone %s", ErrNoRouteAvailable, inNode.Name, pinnedSlug)
 			}
-			srcID := rec.RouteChain[0].NodeID
-			dstID := rec.RouteChain[len(rec.RouteChain)-1].NodeID
-			resolved, _, rErr := s.zones.ResolveLogicalRoute(ctx, srcID, dstID, s.liveTunnelsSnapshot(nil))
-			if rErr != nil {
-				if errors.Is(rErr, ErrEdgeNodeStale) {
-					return nil, rErr
+
+			if inNodeEligible && !inNodeExcluded {
+				if landingIsReverse {
+					resolved, _, rErr := s.zones.ResolveLogicalRoute(ctx, inNode.ID, landingNode.ID, liveTunnels)
+					if rErr == nil &&
+						len(resolved) >= 2 &&
+						isAllowedLogicalRouteChain(resolved) &&
+						resolved[len(resolved)-1].NodeID == landingNode.ID &&
+						resolved[len(resolved)-1].LinkClass == LinkClassReverseTunnel {
+						ingressNode = inNode
+						if !routeChainsEqual(resolved, rec.RouteChain) {
+							nextRouteChain = resolved
+							routeChanged = true
+							zoneSource = "renew_route_failover"
+						}
+					} else if rErr != nil &&
+						!errors.Is(rErr, ErrEdgeNodeStale) &&
+						!errors.Is(rErr, ErrNoRouteAvailable) &&
+						!errors.Is(rErr, ErrEdgeZoneNotFound) &&
+						!errors.Is(rErr, ErrEdgeZoneInvalid) {
+						return nil, fmt.Errorf("revalidate lease route: %w", rErr)
+					} else if rErr != nil {
+						currentErr = rErr
+					} else {
+						currentErr = ErrEdgeLeaseRevoked
+					}
+				} else {
+					ingressNode = inNode
 				}
-				if errors.Is(rErr, ErrNoRouteAvailable) || errors.Is(rErr, ErrEdgeZoneNotFound) || errors.Is(rErr, ErrEdgeZoneInvalid) {
-					return nil, ErrEdgeLeaseRevoked
+			}
+
+			// Automatic pre-landing ingress/hub failover while keeping landingNode.ID strictly pinned.
+			if ingressNode == nil {
+				failoverExcluded := make(map[int64]bool, len(excludedIngress)+1)
+				for id := range excludedIngress {
+					failoverExcluded[id] = true
 				}
-				return nil, fmt.Errorf("revalidate lease route: %w", rErr)
-			}
-			if len(resolved) != len(rec.RouteChain) {
-				return nil, ErrEdgeLeaseRevoked
-			}
-			for i := range resolved {
-				if resolved[i].NodeID != rec.RouteChain[i].NodeID || resolved[i].LinkClass != rec.RouteChain[i].LinkClass {
+				if !inNodeEligible || currentErr != nil {
+					failoverExcluded[inNode.ID] = true
+				}
+
+				prefZoneID := int64(0)
+				currentZoneID := int64(0)
+				if inNode.ZoneID > 0 && !zoneIsCentre[inNode.ZoneID] {
+					currentZoneID = inNode.ZoneID
+				}
+				if pinnedZoneID > 0 {
+					prefZoneID = pinnedZoneID
+				} else if prefSlug := strings.ToLower(strings.TrimSpace(opts.PreferredZoneSlug)); prefSlug != "" {
+					if pz, ok := zoneBySlug[prefSlug]; ok && !pz.IsCentre {
+						prefZoneID = pz.ID
+					}
+				}
+
+				var (
+					altIngress *EdgeNode
+					altHops    []edgeproto.RouteHop
+					altErr     error
+				)
+				// Tier 1: pinned zone (strict) or explicit non-centre preferred zone.
+				if prefZoneID > 0 {
+					altIngress, altHops, _, altErr = s.zones.SelectBestIngressAndRouteExcluding(
+						ctx, prefZoneID, landingNode.ID, liveTunnels, opts.EntryRTTMs, failoverExcluded,
+					)
+					if altErr != nil &&
+						!errors.Is(altErr, ErrNoRouteAvailable) &&
+						!errors.Is(altErr, ErrEdgeNodeStale) {
+						return nil, fmt.Errorf("select replacement ingress in zone %d: %w", prefZoneID, altErr)
+					}
+				}
+				// Tier 2 (unpinned): current non-centre zone when distinct from preferred zone.
+				if altIngress == nil && pinnedZoneID == 0 && currentZoneID > 0 && currentZoneID != prefZoneID {
+					czIngress, czHops, _, czErr := s.zones.SelectBestIngressAndRouteExcluding(
+						ctx, currentZoneID, landingNode.ID, liveTunnels, opts.EntryRTTMs, failoverExcluded,
+					)
+					if czErr != nil &&
+						!errors.Is(czErr, ErrNoRouteAvailable) &&
+						!errors.Is(czErr, ErrEdgeNodeStale) {
+						return nil, fmt.Errorf("select replacement ingress in current zone %d: %w", currentZoneID, czErr)
+					}
+					if czErr == nil && czIngress != nil {
+						altIngress = czIngress
+						altHops = czHops
+						altErr = nil
+					} else if altErr == nil {
+						altErr = czErr
+					}
+				}
+				// Tier 3 (unpinned): global non-centre fallback (centre_isvoro never eligible).
+				if altIngress == nil && pinnedZoneID == 0 {
+					fbIngress, fbHops, _, fbErr := s.zones.SelectBestNonCentreIngressAndRouteExcluding(
+						ctx, landingNode.ID, liveTunnels, opts.EntryRTTMs, failoverExcluded,
+					)
+					if fbErr != nil &&
+						!errors.Is(fbErr, ErrNoRouteAvailable) &&
+						!errors.Is(fbErr, ErrEdgeNodeStale) {
+						return nil, fmt.Errorf("select fallback non-centre ingress: %w", fbErr)
+					}
+					if fbErr == nil && fbIngress != nil {
+						altIngress = fbIngress
+						altHops = fbHops
+						altErr = nil
+					} else if altErr == nil {
+						altErr = fbErr
+					}
+				}
+
+				// Require exact agreement on pinned landingNode.ID, transport mode (direct vs
+				// reverse_tunnel), non-centre zone, and admin pin before accepting replacement.
+				altLastIsReverse := len(altHops) >= 2 && altHops[len(altHops)-1].LinkClass == LinkClassReverseTunnel
+				validAlt := altIngress != nil &&
+					len(altHops) >= 1 &&
+					isAllowedLogicalRouteChain(altHops) &&
+					altHops[len(altHops)-1].NodeID == landingNode.ID &&
+					altLastIsReverse == landingIsReverse &&
+					!zoneIsCentre[altIngress.ZoneID] &&
+					(pinnedZoneID == 0 || altIngress.ZoneID == pinnedZoneID)
+
+				if validAlt {
+					ingressNode = altIngress
+					nextIngressNodeID = altIngress.ID
+					nextRouteChain = altHops
+					routeChanged = true
+					zoneSource = "renew_ingress_failover"
+				} else if inNodeEligible && inNodeExcluded {
+					// Caller suggested excluding current ingress, but zero healthy alternatives exist.
+					// Always revalidate the complete retained route (including fresh landing state &
+					// connect mode) before keeping inNode so a concurrent landing failure never slips through.
+					resolved, _, rErr := s.zones.ResolveLogicalRoute(ctx, inNode.ID, landingNode.ID, liveTunnels)
+					if rErr != nil {
+						if !errors.Is(rErr, ErrEdgeNodeStale) &&
+							!errors.Is(rErr, ErrNoRouteAvailable) &&
+							!errors.Is(rErr, ErrEdgeZoneNotFound) &&
+							!errors.Is(rErr, ErrEdgeZoneInvalid) {
+							return nil, fmt.Errorf("revalidate retained lease route: %w", rErr)
+						}
+						if errors.Is(rErr, ErrEdgeNodeStale) {
+							return nil, rErr
+						}
+						if landingIsReverse {
+							return nil, ErrEdgeLeaseRevoked
+						}
+						return nil, rErr
+					}
+					resLastIsReverse := len(resolved) >= 2 && resolved[len(resolved)-1].LinkClass == LinkClassReverseTunnel
+					if len(resolved) == 0 ||
+						!isAllowedLogicalRouteChain(resolved) ||
+						resolved[len(resolved)-1].NodeID != landingNode.ID ||
+						resLastIsReverse != landingIsReverse {
+						return nil, ErrEdgeLeaseRevoked
+					}
+					ingressNode = inNode
+					if !routeChainsEqual(resolved, rec.RouteChain) {
+						nextRouteChain = resolved
+						routeChanged = true
+						zoneSource = "renew_route_failover"
+					}
+				} else if landingIsReverse {
+					if errors.Is(currentErr, ErrEdgeNodeStale) {
+						return nil, currentErr
+					}
+					if errors.Is(altErr, ErrEdgeNodeStale) {
+						return nil, altErr
+					}
 					return nil, ErrEdgeLeaseRevoked
+				} else {
+					if currentErr != nil {
+						return nil, currentErr
+					}
+					if altErr != nil {
+						return nil, altErr
+					}
+					return nil, ErrNoRouteAvailable
 				}
 			}
 		}
@@ -1476,7 +1796,18 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if err != nil {
 		return nil, err
 	}
-	updated, err := s.store.RenewLeaseRecord(ctx, leaseID, nextExpiry, revSeq)
+	var updated *WorkSessionLeaseRecord
+	if routeChanged {
+		routeStore, ok := s.store.(edgeLeaseRouteRenewalStore)
+		if !ok {
+			return nil, fmt.Errorf("%w: lease store does not support atomic ingress route update", ErrNoRouteAvailable)
+		}
+		updated, err = routeStore.RenewLeaseRecordWithRoute(ctx, leaseID, rec.LeaseEpoch, rec.IngressNodeID, rec.LandingNodeID, nextExpiry, revSeq, nextIngressNodeID, nextRouteChain)
+	} else if casStore, ok := s.store.(edgeLeaseRouteRenewalStore); ok {
+		updated, err = casStore.RenewLeaseRecordWithExpectedEpoch(ctx, leaseID, rec.LeaseEpoch, rec.IngressNodeID, rec.LandingNodeID, nextExpiry, revSeq)
+	} else {
+		updated, err = s.store.RenewLeaseRecord(ctx, leaseID, nextExpiry, revSeq)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1484,24 +1815,29 @@ func (s *BerthEdgeLeaseService) RenewLeaseWithKey(ctx context.Context, userID, c
 	if err != nil {
 		return nil, err
 	}
-	if landingNode == nil && s.zones != nil && updated.LandingNodeID > 0 {
-		landingNode, _ = s.zones.GetNode(ctx, updated.LandingNodeID)
-	}
-	if ingressNode == nil && s.zones != nil && updated.IngressNodeID > 0 {
-		ingressNode, _ = s.zones.GetNode(ctx, updated.IngressNodeID)
-	}
-	zoneSlug := ""
-	if ingressNode != nil && ingressNode.ZoneID > 0 {
-		if zones, zErr := s.zones.ListZones(ctx); zErr == nil {
-			for _, z := range zones {
-				if z.ID == ingressNode.ZoneID {
-					zoneSlug = z.Slug
-					break
-				}
+	// Guarantee response metadata strictly reflects the committed DB record (even if a concurrent
+	// renewal switched ingress_node_id between GetLease and RenewLeaseRecord).
+	if s.zones != nil {
+		if updated.LandingNodeID > 0 && (landingNode == nil || landingNode.ID != updated.LandingNodeID) {
+			ln, lErr := s.zones.GetNode(ctx, updated.LandingNodeID)
+			if lErr != nil {
+				return nil, fmt.Errorf("load committed landing node %d: %w", updated.LandingNodeID, lErr)
 			}
+			landingNode = ln
+		}
+		if updated.IngressNodeID > 0 && (ingressNode == nil || ingressNode.ID != updated.IngressNodeID) {
+			in, iErr := s.zones.GetNode(ctx, updated.IngressNodeID)
+			if iErr != nil {
+				return nil, fmt.Errorf("load committed ingress node %d: %w", updated.IngressNodeID, iErr)
+			}
+			ingressNode = in
 		}
 	}
-	return buildMintedLeaseResponse(*updated, tok, zoneSlug, "renew", ingressNode, landingNode), nil
+	zoneSlug := ""
+	if ingressNode != nil && ingressNode.ZoneID > 0 && zoneSlugByID != nil {
+		zoneSlug = zoneSlugByID[ingressNode.ZoneID]
+	}
+	return buildMintedLeaseResponse(*updated, tok, zoneSlug, zoneSource, ingressNode, landingNode), nil
 }
 
 // GetLeaseRecord returns the persisted lease record by leaseID.
@@ -3513,9 +3849,11 @@ func (s *sqlEdgeLeaseStore) ResolveActiveMarketplaceOrderForLease(
 
 	// Owner self-use is never attributed to a buyer rental order.
 	var isOwner bool
-	_ = s.db.QueryRowContext(ctx, `
+	if err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS(SELECT 1 FROM account_stewards WHERE account_id = $1 AND user_id = $2)`,
-		accountID, userID).Scan(&isOwner)
+		accountID, userID).Scan(&isOwner); err != nil {
+		return 0, nil, nil, err
+	}
 	if isOwner {
 		return 0, nil, accountExpiresAt, nil
 	}
@@ -3523,7 +3861,11 @@ func (s *sqlEdgeLeaseStore) ResolveActiveMarketplaceOrderForLease(
 	var keyGroupID int64
 	if apiKeyID > 0 {
 		var gid sql.NullInt64
-		if err := s.db.QueryRowContext(ctx, `SELECT group_id FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, apiKeyID, userID).Scan(&gid); err == nil && gid.Valid {
+		if err := s.db.QueryRowContext(ctx, `SELECT group_id FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, apiKeyID, userID).Scan(&gid); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return 0, nil, nil, err
+			}
+		} else if gid.Valid {
 			keyGroupID = gid.Int64
 		}
 	}
@@ -3700,6 +4042,93 @@ func (s *sqlEdgeLeaseStore) RenewLeaseRecord(ctx context.Context, leaseID string
 	return scanLeaseRecord(row)
 }
 
+func (s *sqlEdgeLeaseStore) RenewLeaseRecordWithExpectedEpoch(
+	ctx context.Context,
+	leaseID string,
+	expectedEpoch int64,
+	expectedIngressID int64,
+	expectedLandingID int64,
+	newExpiresAt time.Time,
+	revSeq int64,
+) (*WorkSessionLeaseRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+		UPDATE berth_work_session_leases
+		SET lease_epoch = lease_epoch + 1,
+		    rev_seq = $2,
+		    expires_at = $3
+		WHERE lease_id = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > NOW()
+		  AND lease_epoch = $4
+		  AND ingress_node_id = $5
+		  AND landing_node_id = $6
+		RETURNING `+leaseSelectCols, leaseID, revSeq, newExpiresAt, expectedEpoch, expectedIngressID, expectedLandingID)
+	rec, err := scanLeaseRecord(row)
+	if errors.Is(err, ErrEdgeLeaseNotFound) {
+		cur, gErr := s.GetLease(ctx, leaseID)
+		if gErr == nil && cur != nil && cur.RevokedAt == nil {
+			if cur.IngressNodeID <= 0 || cur.LandingNodeID <= 0 {
+				return nil, ErrEdgeLeaseRevoked
+			}
+			if cur.LeaseEpoch != expectedEpoch || cur.IngressNodeID != expectedIngressID || cur.LandingNodeID != expectedLandingID {
+				return nil, ErrEdgeLeaseConflict
+			}
+		}
+	}
+	return rec, err
+}
+
+func (s *sqlEdgeLeaseStore) RenewLeaseRecordWithRoute(
+	ctx context.Context,
+	leaseID string,
+	expectedEpoch int64,
+	expectedIngressID int64,
+	expectedLandingID int64,
+	newExpiresAt time.Time,
+	revSeq int64,
+	ingressNodeID int64,
+	routeChain []edgeproto.RouteHop,
+) (*WorkSessionLeaseRecord, error) {
+	if !isAllowedLogicalRouteChain(routeChain) {
+		return nil, ErrEdgeLeaseRevoked
+	}
+	routeJSON, err := json.Marshal(routeChain)
+	if err != nil {
+		return nil, err
+	}
+	var nullIngress sql.NullInt64
+	if ingressNodeID > 0 {
+		nullIngress = sql.NullInt64{Int64: ingressNodeID, Valid: true}
+	}
+	row := s.db.QueryRowContext(ctx, `
+		UPDATE berth_work_session_leases
+		SET lease_epoch = lease_epoch + 1,
+		    rev_seq = $2,
+		    expires_at = $3,
+		    ingress_node_id = $4,
+		    route_chain = $5
+		WHERE lease_id = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > NOW()
+		  AND lease_epoch = $6
+		  AND ingress_node_id = $7
+		  AND landing_node_id = $8
+		RETURNING `+leaseSelectCols, leaseID, revSeq, newExpiresAt, nullIngress, string(routeJSON), expectedEpoch, expectedIngressID, expectedLandingID)
+	rec, err := scanLeaseRecord(row)
+	if errors.Is(err, ErrEdgeLeaseNotFound) {
+		cur, gErr := s.GetLease(ctx, leaseID)
+		if gErr == nil && cur != nil && cur.RevokedAt == nil {
+			if cur.IngressNodeID <= 0 || cur.LandingNodeID <= 0 {
+				return nil, ErrEdgeLeaseRevoked
+			}
+			if cur.LeaseEpoch != expectedEpoch || cur.IngressNodeID != expectedIngressID || cur.LandingNodeID != expectedLandingID {
+				return nil, ErrEdgeLeaseConflict
+			}
+		}
+	}
+	return rec, err
+}
+
 func (s *sqlEdgeLeaseStore) RevokeLeaseRecord(ctx context.Context, leaseID string, revokedAt time.Time) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -3772,23 +4201,32 @@ func NewMemoryEdgeLeaseStore(revSeqPtr *int64) *MemoryEdgeLeaseStore {
 }
 
 func (m *MemoryEdgeLeaseStore) CurrentRevSeq(context.Context) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return *m.revSeqPtr, nil
+	return atomic.LoadInt64(m.revSeqPtr), nil
 }
 
 func (m *MemoryEdgeLeaseStore) BumpRevSeq(context.Context) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	*m.revSeqPtr++
-	return *m.revSeqPtr, nil
+	return atomic.AddInt64(m.revSeqPtr, 1), nil
+}
+
+func cloneLeaseRecord(rec *WorkSessionLeaseRecord) *WorkSessionLeaseRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	if rec.RouteChain != nil {
+		cp.RouteChain = append([]edgeproto.RouteHop(nil), rec.RouteChain...)
+	}
+	if rec.RevokedAt != nil {
+		t := *rec.RevokedAt
+		cp.RevokedAt = &t
+	}
+	return &cp
 }
 
 func (m *MemoryEdgeLeaseStore) InsertLease(_ context.Context, rec WorkSessionLeaseRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := rec
-	m.leases[rec.LeaseID] = &cp
+	m.leases[rec.LeaseID] = cloneLeaseRecord(&rec)
 	return nil
 }
 
@@ -3799,11 +4237,22 @@ func (m *MemoryEdgeLeaseStore) GetLease(_ context.Context, leaseID string) (*Wor
 	if !ok {
 		return nil, ErrEdgeLeaseNotFound
 	}
-	cp := *rec
-	return &cp, nil
+	return cloneLeaseRecord(rec), nil
 }
 
 func (m *MemoryEdgeLeaseStore) RenewLeaseRecord(_ context.Context, leaseID string, newExpiresAt time.Time, revSeq int64) (*WorkSessionLeaseRecord, error) {
+	return m.RenewLeaseRecordWithExpectedEpoch(context.Background(), leaseID, 0, 0, 0, newExpiresAt, revSeq)
+}
+
+func (m *MemoryEdgeLeaseStore) RenewLeaseRecordWithExpectedEpoch(
+	_ context.Context,
+	leaseID string,
+	expectedEpoch int64,
+	expectedIngressID int64,
+	expectedLandingID int64,
+	newExpiresAt time.Time,
+	revSeq int64,
+) (*WorkSessionLeaseRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.leases[leaseID]
@@ -3813,6 +4262,14 @@ func (m *MemoryEdgeLeaseStore) RenewLeaseRecord(_ context.Context, leaseID strin
 	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
 		return nil, ErrEdgeLeaseRevoked
 	}
+	if (expectedIngressID > 0 && rec.IngressNodeID <= 0) || (expectedLandingID > 0 && rec.LandingNodeID <= 0) {
+		return nil, ErrEdgeLeaseRevoked
+	}
+	if (expectedEpoch > 0 && rec.LeaseEpoch != expectedEpoch) ||
+		(expectedIngressID > 0 && rec.IngressNodeID != expectedIngressID) ||
+		(expectedLandingID > 0 && rec.LandingNodeID != expectedLandingID) {
+		return nil, ErrEdgeLeaseConflict
+	}
 	// Reject persisted legacy multi-hop transit routes (physical transit hops retired under HarborFabric
 	// two-layer peer separation), while permitting the tightly-scoped signed 3-hop BRT2 hub handoff.
 	if !isAllowedLogicalRouteChain(rec.RouteChain) {
@@ -3821,8 +4278,46 @@ func (m *MemoryEdgeLeaseStore) RenewLeaseRecord(_ context.Context, leaseID strin
 	rec.LeaseEpoch++
 	rec.RevSeq = revSeq
 	rec.ExpiresAt = newExpiresAt
-	cp := *rec
-	return &cp, nil
+	return cloneLeaseRecord(rec), nil
+}
+
+func (m *MemoryEdgeLeaseStore) RenewLeaseRecordWithRoute(
+	_ context.Context,
+	leaseID string,
+	expectedEpoch int64,
+	expectedIngressID int64,
+	expectedLandingID int64,
+	newExpiresAt time.Time,
+	revSeq int64,
+	ingressNodeID int64,
+	routeChain []edgeproto.RouteHop,
+) (*WorkSessionLeaseRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.leases[leaseID]
+	if !ok {
+		return nil, ErrEdgeLeaseNotFound
+	}
+	if rec.RevokedAt != nil || (!rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt)) {
+		return nil, ErrEdgeLeaseRevoked
+	}
+	if (expectedIngressID > 0 && rec.IngressNodeID <= 0) || (expectedLandingID > 0 && rec.LandingNodeID <= 0) {
+		return nil, ErrEdgeLeaseRevoked
+	}
+	if (expectedEpoch > 0 && rec.LeaseEpoch != expectedEpoch) ||
+		(expectedIngressID > 0 && rec.IngressNodeID != expectedIngressID) ||
+		(expectedLandingID > 0 && rec.LandingNodeID != expectedLandingID) {
+		return nil, ErrEdgeLeaseConflict
+	}
+	if !isAllowedLogicalRouteChain(routeChain) {
+		return nil, ErrEdgeLeaseRevoked
+	}
+	rec.LeaseEpoch++
+	rec.RevSeq = revSeq
+	rec.ExpiresAt = newExpiresAt
+	rec.IngressNodeID = ingressNodeID
+	rec.RouteChain = append([]edgeproto.RouteHop(nil), routeChain...)
+	return cloneLeaseRecord(rec), nil
 }
 
 func (m *MemoryEdgeLeaseStore) RevokeLeaseRecord(_ context.Context, leaseID string, revokedAt time.Time) (int64, error) {
@@ -3836,8 +4331,7 @@ func (m *MemoryEdgeLeaseStore) RevokeLeaseRecord(_ context.Context, leaseID stri
 		t := revokedAt
 		rec.RevokedAt = &t
 	}
-	*m.revSeqPtr++
-	return *m.revSeqPtr, nil
+	return atomic.AddInt64(m.revSeqPtr, 1), nil
 }
 
 func (m *MemoryEdgeLeaseStore) ListActiveRevokedLeaseIDs(_ context.Context, now time.Time) ([]string, error) {
