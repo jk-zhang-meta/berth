@@ -26,6 +26,8 @@ pub enum WalError {
     GrantExpired,
     #[error("edgeproto: landing grant revoked")]
     GrantRevoked,
+    #[error("edgeproto: landing grant authority unavailable: {0}")]
+    GrantAuthorityUnavailable(String),
     #[error("edgeproto: invalid byte amount")]
     InvalidAmount,
     #[error("edgeproto: wal io error: {0}")]
@@ -464,6 +466,27 @@ impl GrantWal {
         chunk_bytes: i64,
         now_secs: i64,
     ) -> Result<String, WalError> {
+        self.pre_debit_exact_inner(grant_id, chunk_bytes, now_secs, false)
+    }
+
+    /// Tracked exact-size debit variant for callers that need full-frame funding with
+    /// refund tracking (`mark_debit_settled` / `refund_confirmed_unsent`).
+    pub fn pre_debit_tracked(
+        &self,
+        grant_id: i64,
+        chunk_bytes: i64,
+        now_secs: i64,
+    ) -> Result<String, WalError> {
+        self.pre_debit_exact_inner(grant_id, chunk_bytes, now_secs, true)
+    }
+
+    fn pre_debit_exact_inner(
+        &self,
+        grant_id: i64,
+        chunk_bytes: i64,
+        now_secs: i64,
+        track_active: bool,
+    ) -> Result<String, WalError> {
         if grant_id <= 0 || chunk_bytes <= 0 {
             return Err(WalError::InvalidAmount);
         }
@@ -497,9 +520,7 @@ impl GrantWal {
         };
         append_durable(&mut inner.file, &rec)?;
         inner.record_count += 1;
-        // Ordinary pre_debit is never refunded by callers; do NOT populate active_debits
-        // so sustained traffic never causes unbounded map growth.
-        let _ = apply_grant_record(&mut inner, &rec, true);
+        let _ = apply_grant_record(&mut inner, &rec, !track_active);
         self.maybe_compact_locked(&mut inner)?;
         Ok(debit_id)
     }
@@ -704,6 +725,21 @@ impl GrantWal {
         let now = now_unix();
         inner.grants.get(&grant_id).is_some_and(|st| {
             !st.revoked && st.remaining > 0 && st.expires_at_unix > 0 && now >= st.expires_at_unix
+        })
+    }
+
+    /// Returns true if `grant_id` has been locally marked revoked in the WAL.
+    pub fn is_revoked(&self, grant_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.grants.get(&grant_id).is_some_and(|st| st.revoked)
+    }
+
+    /// Returns true if `grant_id` has an expired cached expiry timestamp (regardless of remaining balance).
+    pub fn is_locally_expired(&self, grant_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        inner.grants.get(&grant_id).is_some_and(|st| {
+            !st.revoked && st.expires_at_unix > 0 && now >= st.expires_at_unix
         })
     }
 
@@ -1115,10 +1151,10 @@ impl OutboxWal {
             }
         }
         for id in &inner.order {
-            if !seen.contains(id.as_str()) {
-                if let Some(r) = inner.pending.get(id) {
-                    out.push(r.clone());
-                }
+            if !seen.contains(id.as_str())
+                && let Some(r) = inner.pending.get(id)
+            {
+                out.push(r.clone());
             }
         }
         out
@@ -1149,10 +1185,10 @@ impl OutboxWal {
             if excluded.contains(id) {
                 continue;
             }
-            if let Some(r) = inner.unpersisted.get(id) {
-                if seen.insert(id.as_str()) {
-                    out.push(r.clone());
-                }
+            if let Some(r) = inner.unpersisted.get(id)
+                && seen.insert(id.as_str())
+            {
+                out.push(r.clone());
             }
         }
         for id in &inner.order {

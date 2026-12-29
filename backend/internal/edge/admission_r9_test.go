@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,15 +75,15 @@ func TestAdmissionGate_RecoversStrandedExpiredR6BalanceViaZeroByteSync(t *testin
 }
 
 // Verifies R10 P1 #3 & P2 #3:
-// 1. Restart with BOTH an expired local balance (100 KiB) AND an unacknowledged durable
-//    pending refill operation_id already committed on Central (50 KiB, leaving Central at 0
-//    unreserved bytes) MUST:
-//    - sync expiry via empty operation_id + SyncExpiry WITHOUT clearing the pending operation_id,
-//    - replay that EXACT pending operation_id idempotently to recover the 50 KiB slice once,
-//    - yield total 150 KiB (and never double-credit on subsequent calls).
-// 2. When recovered balance (50 KiB) covers minNeeded (4 KiB) while staying below lowWatermark
-//    (1 MiB) and Central rejects fresh byte allocation as quota-exhausted, the current admission
-//    MUST succeed using the recovered 50 KiB!
+//  1. Restart with BOTH an expired local balance (100 KiB) AND an unacknowledged durable
+//     pending refill operation_id already committed on Central (50 KiB, leaving Central at 0
+//     unreserved bytes) MUST:
+//     - sync expiry via empty operation_id + SyncExpiry WITHOUT clearing the pending operation_id,
+//     - replay that EXACT pending operation_id idempotently to recover the 50 KiB slice once,
+//     - yield total 150 KiB (and never double-credit on subsequent calls).
+//  2. When recovered balance (50 KiB) covers minNeeded (4 KiB) while staying below lowWatermark
+//     (1 MiB) and Central rejects fresh byte allocation as quota-exhausted, the current admission
+//     MUST succeed using the recovered 50 KiB!
 func TestAdmissionGate_ExpirySyncPreservesPendingOpAndAdmitsBelowWatermark(t *testing.T) {
 	t.Run("restart recovers expired balance AND committed pending refill exactly once", func(t *testing.T) {
 		dir := t.TempDir()
@@ -249,6 +250,44 @@ func TestAdmissionGate_ExpirySyncPreservesPendingOpAndAdmitsBelowWatermark(t *te
 			if err != nil || sid == "" || granted < 0 || !exp.IsZero() {
 				t.Fatalf("expected valid unbounded HTTP 200 (%s) to succeed, got sid=%q granted=%d exp=%v err=%v", name, sid, granted, exp, err)
 			}
+		}
+	})
+
+	t.Run("UpdateSnapshot rejects equal tuple with divergent signed KeyID", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		gate := NewAdmissionGate(pub, nil, nil, 0, 0)
+		snap1 := &edgeproto.RevocationSnapshot{
+			Seq:        10,
+			IssuedAt:   now.Unix(),
+			ValidUntil: now.Add(2 * time.Minute).Unix(),
+		}
+		if err := edgeproto.SignRevocationSnapshot(priv, "kid-a", snap1); err != nil {
+			t.Fatalf("sign snap1: %v", err)
+		}
+		if err := gate.UpdateSnapshot(snap1); err != nil {
+			t.Fatalf("initial snapshot failed: %v", err)
+		}
+
+		// Identical canonical payload with same tuple is idempotent.
+		if err := gate.UpdateSnapshot(snap1); err != nil {
+			t.Fatalf("identical snapshot should be idempotent, got %v", err)
+		}
+
+		// Same (Seq, IssuedAt, ValidUntil) with different signed KeyID MUST be rejected!
+		snap2 := &edgeproto.RevocationSnapshot{
+			Seq:        10,
+			IssuedAt:   now.Unix(),
+			ValidUntil: now.Add(2 * time.Minute).Unix(),
+		}
+		if err := edgeproto.SignRevocationSnapshot(priv, "kid-b", snap2); err != nil {
+			t.Fatalf("sign snap2: %v", err)
+		}
+		if err := gate.UpdateSnapshot(snap2); !errors.Is(err, edgeproto.ErrRevocationSnapshotBehind) {
+			t.Fatalf("expected ErrRevocationSnapshotBehind for divergent KeyID, got %v", err)
 		}
 	})
 }

@@ -16,11 +16,13 @@ import (
 )
 
 const (
-	defaultLeaseStatusPositiveTTL    = 5 * time.Minute
-	defaultLeaseStatusNegativeTTL    = 60 * time.Second
-	defaultLeaseStatusMaxStaleAge    = 30 * time.Minute
-	defaultLeaseStatusMinPositiveTTL = 5 * time.Second
-	defaultLeaseStatusFetchTimeout   = 8 * time.Second
+	defaultLeaseStatusPositiveTTL     = 5 * time.Minute
+	defaultLeaseStatusNegativeTTL     = 60 * time.Second
+	defaultLeaseStatusMaxStaleAge     = 30 * time.Minute
+	defaultLeaseStatusMinPositiveTTL  = 5 * time.Second
+	defaultLeaseStatusFetchTimeout    = 8 * time.Second
+	defaultLeaseStatusPruneInterval   = 5 * time.Minute
+	defaultLeaseStatusMaxCacheEntries = 4096
 )
 
 // ErrEdgeLeaseStatusUnavailable is returned when the lease status service is not wired.
@@ -92,15 +94,19 @@ type BerthLeaseStatusService struct {
 	claudeResets leaseStatusClaudeResetProvider
 	openaiQuota  leaseStatusOpenAIQuotaProvider
 
-	positiveTTL  time.Duration
-	negativeTTL  time.Duration
-	maxStaleAge  time.Duration
-	fetchTimeout time.Duration
-	now          func() time.Time
+	positiveTTL     time.Duration
+	negativeTTL     time.Duration
+	maxStaleAge     time.Duration
+	fetchTimeout    time.Duration
+	pruneInterval   time.Duration
+	maxCacheEntries int
+	now             func() time.Time
 
-	cacheMu sync.RWMutex
-	cache   map[int64]*leaseStatusCacheEntry
-	flight  singleflight.Group
+	cacheMu     sync.RWMutex
+	cache       map[int64]*leaseStatusCacheEntry
+	refreshing  map[int64]struct{}
+	lastPruneAt time.Time
+	flight      singleflight.Group
 }
 
 // NewBerthLeaseStatusService constructs a BerthLeaseStatusService wired with
@@ -137,17 +143,20 @@ func newBerthLeaseStatusServiceWithProviders(
 	openaiQuota leaseStatusOpenAIQuotaProvider,
 ) *BerthLeaseStatusService {
 	return &BerthLeaseStatusService{
-		leases:       leases,
-		accounts:     accounts,
-		usage:        usage,
-		claudeResets: claudeResets,
-		openaiQuota:  openaiQuota,
-		positiveTTL:  defaultLeaseStatusPositiveTTL,
-		negativeTTL:  defaultLeaseStatusNegativeTTL,
-		maxStaleAge:  defaultLeaseStatusMaxStaleAge,
-		fetchTimeout: defaultLeaseStatusFetchTimeout,
-		now:          time.Now,
-		cache:        make(map[int64]*leaseStatusCacheEntry),
+		leases:          leases,
+		accounts:        accounts,
+		usage:           usage,
+		claudeResets:    claudeResets,
+		openaiQuota:     openaiQuota,
+		positiveTTL:     defaultLeaseStatusPositiveTTL,
+		negativeTTL:     defaultLeaseStatusNegativeTTL,
+		maxStaleAge:     defaultLeaseStatusMaxStaleAge,
+		fetchTimeout:    defaultLeaseStatusFetchTimeout,
+		pruneInterval:   defaultLeaseStatusPruneInterval,
+		maxCacheEntries: defaultLeaseStatusMaxCacheEntries,
+		now:             time.Now,
+		cache:           make(map[int64]*leaseStatusCacheEntry),
+		refreshing:      make(map[int64]struct{}),
 	}
 }
 
@@ -186,7 +195,15 @@ func (s *BerthLeaseStatusService) GetLeaseStatus(
 	}
 
 	if cached := s.getFreshCached(rec.AccountID, now); cached != nil {
-		return cloneLeaseAccountStatus(cached), nil
+		return cloneAndSanitizeLeaseAccountStatus(cached, now), nil
+	}
+
+	// Instant stale-while-revalidate: when valid stale data within maxStaleAge already
+	// exists, fire ONE coalesced background refresh and return the stale snapshot
+	// immediately instead of blocking the HTTP caller behind slow upstream fetches.
+	if stale := s.getUsableStaleCached(rec.AccountID, now); stale != nil {
+		s.triggerBackgroundRefresh(rec.AccountID, rec.Platform)
+		return cloneAndSanitizeLeaseAccountStatus(stale, now), nil
 	}
 
 	key := strconv.FormatInt(rec.AccountID, 10)
@@ -202,7 +219,7 @@ func (s *BerthLeaseStatusService) GetLeaseStatus(
 			return nil, res.Err
 		}
 		st, _ := res.Val.(*LeaseAccountStatus)
-		return cloneLeaseAccountStatus(st), nil
+		return cloneAndSanitizeLeaseAccountStatus(st, s.now()), nil
 	}
 }
 
@@ -210,10 +227,78 @@ func (s *BerthLeaseStatusService) getFreshCached(accountID int64, now time.Time)
 	s.cacheMu.RLock()
 	entry := s.cache[accountID]
 	s.cacheMu.RUnlock()
-	if entry != nil && entry.status != nil && now.Before(entry.expiresAt) {
-		return entry.status
+	if entry == nil || entry.status == nil || !now.Before(entry.expiresAt) {
+		return nil
 	}
-	return nil
+	if entry.degraded && hasLeaseStatusPayloadData(entry.status) && entry.status.FetchedAt > 0 && s.maxStaleAge > 0 &&
+		now.Sub(time.Unix(entry.status.FetchedAt, 0)) > s.maxStaleAge {
+		return nil
+	}
+	return entry.status
+}
+
+func (s *BerthLeaseStatusService) degradedCacheExpiresAt(st *LeaseAccountStatus, now time.Time) time.Time {
+	exp := now.Add(s.negativeTTL)
+	if st != nil && st.FetchedAt > 0 && s.maxStaleAge > 0 && hasLeaseStatusPayloadData(st) {
+		staleCutoff := time.Unix(st.FetchedAt, 0).Add(s.maxStaleAge)
+		if staleCutoff.Before(exp) {
+			return staleCutoff
+		}
+	}
+	return exp
+}
+
+func hasLeaseStatusPayloadData(st *LeaseAccountStatus) bool {
+	if st == nil {
+		return false
+	}
+	return len(st.Windows) > 0 || len(st.AntigravityQuota) > 0 || (st.Resets != nil && st.Resets.Known)
+}
+
+func (s *BerthLeaseStatusService) getUsableStaleCached(accountID int64, now time.Time) *LeaseAccountStatus {
+	if s.maxStaleAge <= 0 {
+		return nil
+	}
+	s.cacheMu.RLock()
+	entry := s.cache[accountID]
+	s.cacheMu.RUnlock()
+	if entry == nil || entry.status == nil || entry.status.FetchedAt <= 0 {
+		return nil
+	}
+	if now.Sub(time.Unix(entry.status.FetchedAt, 0)) > s.maxStaleAge {
+		return nil
+	}
+	// Do not serve an empty cold-failure placeholder via SWR after its negative TTL
+	// expires; let cold callers synchronously attempt recovery instead.
+	if entry.degraded && !hasLeaseStatusPayloadData(entry.status) {
+		return nil
+	}
+	return entry.status
+}
+
+func (s *BerthLeaseStatusService) triggerBackgroundRefresh(accountID int64, leasePlatform string) {
+	s.cacheMu.Lock()
+	if s.refreshing == nil {
+		s.refreshing = make(map[int64]struct{})
+	}
+	if _, active := s.refreshing[accountID]; active {
+		s.cacheMu.Unlock()
+		return
+	}
+	s.refreshing[accountID] = struct{}{}
+	s.cacheMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.cacheMu.Lock()
+			delete(s.refreshing, accountID)
+			s.cacheMu.Unlock()
+		}()
+		key := strconv.FormatInt(accountID, 10)
+		_, _, _ = s.flight.Do(key, func() (any, error) {
+			return s.loadOrRefreshAccountStatus(context.Background(), accountID, leasePlatform)
+		})
+	}()
 }
 
 func (s *BerthLeaseStatusService) loadOrRefreshAccountStatus(
@@ -242,6 +327,7 @@ func (s *BerthLeaseStatusService) loadOrRefreshAccountStatus(
 	acc, err := s.accounts.GetAccount(fetchCtx, accountID)
 	if err != nil || acc == nil {
 		if errors.Is(err, ErrAccountNotFound) || errors.Is(err, sql.ErrNoRows) {
+			s.evictCache(accountID)
 			return nil, ErrAccountNotFound
 		}
 		fallback := stale
@@ -252,14 +338,14 @@ func (s *BerthLeaseStatusService) loadOrRefreshAccountStatus(
 				FetchedAt: now.Unix(),
 			}
 		}
-		s.storeCache(accountID, fallback, now.Add(s.negativeTTL), true)
+		s.storeCache(accountID, fallback, s.degradedCacheExpiresAt(fallback, now), true)
 		return fallback, nil
 	}
 
 	fresh, fetchErr := s.fetchAccountStatus(fetchCtx, acc, leasePlatform, now)
 	if fetchErr != nil {
 		final := mergeWithStaleStatus(fresh, stale)
-		s.storeCache(accountID, final, now.Add(s.negativeTTL), true)
+		s.storeCache(accountID, final, s.degradedCacheExpiresAt(final, now), true)
 		return final, nil
 	}
 
@@ -287,18 +373,83 @@ func (s *BerthLeaseStatusService) positiveCacheExpiresAt(fresh *LeaseAccountStat
 	return expiresAt
 }
 
+func (s *BerthLeaseStatusService) evictCache(accountID int64) {
+	s.cacheMu.Lock()
+	delete(s.cache, accountID)
+	s.cacheMu.Unlock()
+}
+
 func (s *BerthLeaseStatusService) storeCache(accountID int64, status *LeaseAccountStatus, expiresAt time.Time, degraded bool) {
 	if status == nil {
 		return
 	}
 	stored := cloneLeaseAccountStatus(status)
+	now := s.now()
 	s.cacheMu.Lock()
 	s.cache[accountID] = &leaseStatusCacheEntry{
 		status:    stored,
 		expiresAt: expiresAt,
 		degraded:  degraded,
 	}
+	s.pruneCacheLocked(now, accountID)
 	s.cacheMu.Unlock()
+}
+
+func (s *BerthLeaseStatusService) pruneCacheLocked(now time.Time, keepAccountID int64) {
+	pruneEvery := s.pruneInterval
+	if pruneEvery <= 0 {
+		pruneEvery = defaultLeaseStatusPruneInterval
+	}
+	maxEntries := s.maxCacheEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultLeaseStatusMaxCacheEntries
+	}
+	overCap := len(s.cache) > maxEntries
+	if !overCap && !s.lastPruneAt.IsZero() && now.Sub(s.lastPruneAt) < pruneEvery {
+		return
+	}
+	s.lastPruneAt = now
+	for id, entry := range s.cache {
+		if id == keepAccountID {
+			continue
+		}
+		if entry == nil || entry.status == nil {
+			delete(s.cache, id)
+			continue
+		}
+		if now.Before(entry.expiresAt) {
+			continue
+		}
+		if s.maxStaleAge <= 0 || entry.status.FetchedAt <= 0 ||
+			now.Sub(time.Unix(entry.status.FetchedAt, 0)) > s.maxStaleAge {
+			delete(s.cache, id)
+		}
+	}
+	for len(s.cache) > maxEntries {
+		var (
+			oldestID  int64
+			oldestExp time.Time
+			found     bool
+		)
+		for id, entry := range s.cache {
+			if id == keepAccountID {
+				continue
+			}
+			exp := time.Time{}
+			if entry != nil {
+				exp = entry.expiresAt
+			}
+			if !found || exp.Before(oldestExp) {
+				oldestID = id
+				oldestExp = exp
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(s.cache, oldestID)
+	}
 }
 
 func (s *BerthLeaseStatusService) fetchAccountStatus(
@@ -918,6 +1069,18 @@ func mergeWithStaleStatus(fresh, stale *LeaseAccountStatus) *LeaseAccountStatus 
 		merged.Resets = &r
 	}
 	return merged
+}
+
+func cloneAndSanitizeLeaseAccountStatus(in *LeaseAccountStatus, now time.Time) *LeaseAccountStatus {
+	out := cloneLeaseAccountStatus(in)
+	if out != nil && out.Resets != nil && out.Resets.Known && out.Resets.AvailableCount > 0 && out.Resets.NextExpiresAt > 0 &&
+		!now.Before(time.Unix(out.Resets.NextExpiresAt, 0)) {
+		// Never expose already-expired positive reset credits on fresh, degraded, or SWR cache hits.
+		out.Resets.Known = false
+		out.Resets.AvailableCount = 0
+		out.Resets.NextExpiresAt = 0
+	}
+	return out
 }
 
 func cloneLeaseAccountStatus(in *LeaseAccountStatus) *LeaseAccountStatus {

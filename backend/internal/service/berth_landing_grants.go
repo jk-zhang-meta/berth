@@ -126,6 +126,16 @@ func (g *LandingNodeGrant) computeRemaining() {
 	g.RemainingBytes = rem
 }
 
+// HasUnconsumedQuota reports whether the grant still has unconsumed byte quota
+// (MaxBytes <= 0 for unlimited, or MaxBytes - UsedBytes > 0), including bytes
+// already reserved in a local slice on the grant's bound landing node.
+func (g *LandingNodeGrant) HasUnconsumedQuota() bool {
+	if g == nil || g.MaxBytes <= 0 {
+		return true
+	}
+	return g.MaxBytes-g.UsedBytes > 0
+}
+
 // CreateLandingGrantInput carries admin creation inputs for a landing node grant.
 type CreateLandingGrantInput struct {
 	NodeID           int64      `json:"node_id"`
@@ -212,11 +222,18 @@ func NewBerthLandingGrantServiceWithStore(store BerthLandingGrantStore) *BerthLa
 	return &BerthLandingGrantService{store: store}
 }
 
+type landingGrantNodeLimitsStore interface {
+	ListActiveNodeGrantLimits(ctx context.Context, nodeID int64) ([]LandingGrantRuntimeLimit, error)
+}
+
 // ListActiveNodeGrantLimits returns concurrency/RPM limits for all active grants
 // targeting nodeID so Landing nodes enforce them via AdmissionGate (K-1).
 func (s *BerthLandingGrantService) ListActiveNodeGrantLimits(ctx context.Context, nodeID int64) ([]LandingGrantRuntimeLimit, error) {
 	if s == nil || s.store == nil || nodeID <= 0 {
 		return nil, nil
+	}
+	if fastStore, ok := s.store.(landingGrantNodeLimitsStore); ok {
+		return fastStore.ListActiveNodeGrantLimits(ctx, nodeID)
 	}
 	grants, err := s.store.ListGrants(ctx, 0)
 	if err != nil {
@@ -629,6 +646,9 @@ func (s *sqlLandingGrantStore) CreateGrant(ctx context.Context, in CreateLanding
 	if _, err := tx.ExecContext(ctx, `UPDATE proxies SET grant_id = $1, updated_at = NOW() WHERE id = $2`, grant.ID, proxyID); err != nil {
 		return nil, err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE berth_edge_revocation_state SET rev_seq = rev_seq + 1, updated_at = NOW() WHERE id = 1`); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -743,6 +763,28 @@ func (s *sqlLandingGrantStore) ListGrants(ctx context.Context, userIDFilter int6
 			return nil, err
 		}
 		out = append(out, *g)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlLandingGrantStore) ListActiveNodeGrantLimits(ctx context.Context, nodeID int64) ([]LandingGrantRuntimeLimit, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, max_concurrency, max_rpm
+		FROM berth_landing_node_grants
+		WHERE node_id = $1 AND status = 'active'
+		ORDER BY id DESC`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]LandingGrantRuntimeLimit, 0)
+	for rows.Next() {
+		var lim LandingGrantRuntimeLimit
+		if err := rows.Scan(&lim.GrantID, &lim.MaxConcurrency, &lim.MaxRPM); err != nil {
+			return nil, err
+		}
+		out = append(out, lim)
 	}
 	return out, rows.Err()
 }
@@ -1027,6 +1069,10 @@ func (s *sqlLandingGrantStore) ApproveGrant(ctx context.Context, in ApproveLandi
 		in.GrantID, in.AdminID, proxyID, in.ExpiresAt,
 		maxBytes, maxAccounts, maxRPM, maxConc, notes, in.ReviewNote,
 	); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE berth_edge_revocation_state SET rev_seq = rev_seq + 1, updated_at = NOW() WHERE id = 1`); err != nil {
 		return nil, err
 	}
 
@@ -2004,6 +2050,9 @@ func (m *MemoryLandingGrantStore) CreateGrant(ctx context.Context, in CreateLand
 	}
 	g.computeRemaining()
 	m.grants[gid] = g
+	if m.revSeqPtr != nil {
+		atomic.AddInt64(m.revSeqPtr, 1)
+	}
 	cp := *g
 	return &cp, nil
 }
@@ -2171,6 +2220,9 @@ func (m *MemoryLandingGrantStore) ApproveGrant(ctx context.Context, in ApproveLa
 	g.ProxyID = &pid
 	g.Status = GrantStatusActive
 	g.computeRemaining()
+	if m.revSeqPtr != nil {
+		atomic.AddInt64(m.revSeqPtr, 1)
+	}
 	cp := *g
 	return &cp, nil
 }
@@ -2222,6 +2274,24 @@ func (m *MemoryLandingGrantStore) ListGrants(_ context.Context, userIDFilter int
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out, nil
+}
+
+func (m *MemoryLandingGrantStore) ListActiveNodeGrantLimits(_ context.Context, nodeID int64) ([]LandingGrantRuntimeLimit, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]LandingGrantRuntimeLimit, 0)
+	for _, g := range m.grants {
+		if g.NodeID != nodeID || g.Status != GrantStatusActive {
+			continue
+		}
+		out = append(out, LandingGrantRuntimeLimit{
+			GrantID:        g.ID,
+			MaxConcurrency: g.MaxConcurrency,
+			MaxRPM:         g.MaxRPM,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GrantID > out[j].GrantID })
 	return out, nil
 }
 

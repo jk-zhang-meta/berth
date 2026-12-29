@@ -2,6 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -64,6 +68,73 @@ func formatEdgePermitMember(nodeID int64, operationID string) string {
 	return fmt.Sprintf("edge:%d:%s", nodeID, strings.TrimSpace(operationID))
 }
 
+func isExplicitEdgeBindingDenial(err error) bool {
+	return errors.Is(err, ErrLandingGrantForbidden) ||
+		errors.Is(err, ErrLandingGrantInactive) ||
+		errors.Is(err, ErrLandingGrantExpired) ||
+		errors.Is(err, ErrLandingGrantNotFound) ||
+		errors.Is(err, ErrEdgeLeaseNotFound) ||
+		errors.Is(err, ErrEdgeLeaseForbidden) ||
+		errors.Is(err, ErrEdgeLeaseRevoked) ||
+		errors.Is(err, ErrEdgeCredentialForbidden) ||
+		errors.Is(err, ErrAccountNotFound) ||
+		errors.Is(err, sql.ErrNoRows)
+}
+
+type edgeAccountPermitFencedCache interface {
+	AcquireEdgeAccountPermitFenced(
+		ctx context.Context,
+		accountID int64,
+		maxConcurrency int,
+		parentAccountID int64,
+		parentMaxConcurrency int,
+		permitID string,
+		attemptToken string,
+		ttlSeconds int,
+	) (bool, int, error)
+	ConfirmEdgeAccountPermitFenced(
+		ctx context.Context,
+		accountID int64,
+		parentAccountID int64,
+		permitID string,
+		ttlSeconds int,
+	) (bool, error)
+	ReleaseEdgeAccountPermitFenced(
+		ctx context.Context,
+		accountID int64,
+		parentAccountID int64,
+		permitID string,
+		attemptToken string,
+	) error
+}
+
+func newPermitAttemptToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("tok-%d", time.Now().UnixNano())
+}
+
+func releaseEdgePermitCompensating(
+	ctx context.Context,
+	permits EdgeAccountPermitCache,
+	accountID, parentID int64,
+	member string,
+	attemptToken string,
+) {
+	if permits == nil {
+		return
+	}
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if fenced, ok := permits.(edgeAccountPermitFencedCache); ok && attemptToken != "" {
+		_ = fenced.ReleaseEdgeAccountPermitFenced(relCtx, accountID, parentID, member, attemptToken)
+		return
+	}
+	_ = permits.ReleaseEdgeAccountPermit(relCtx, accountID, parentID, member)
+}
+
 func verifyEdgeLeaseAndBinding(
 	ctx context.Context,
 	leases *BerthEdgeLeaseService,
@@ -83,7 +154,13 @@ func verifyEdgeLeaseAndBinding(
 	}
 	lease, err := leases.GetLeaseRecord(ctx, leaseID)
 	if err != nil {
-		return err
+		if errors.Is(err, ErrEdgeLeaseNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: lease %s not found", ErrEdgeCredentialForbidden, leaseID)
+		}
+		if isExplicitEdgeBindingDenial(err) || errors.Is(err, ErrEdgeLeaseInvalid) {
+			return err
+		}
+		return fmt.Errorf("%w: lease lookup failed: %v", ErrEdgePermitUnavailable, err)
 	}
 	if lease.RevokedAt != nil {
 		return ErrEdgeLeaseRevoked
@@ -97,7 +174,10 @@ func verifyEdgeLeaseAndBinding(
 	if leases.store != nil {
 		if authVerifier, ok := leases.store.(edgeLandingOAuthAuthVerifier); ok {
 			if aErr := authVerifier.VerifyAccountEdgeLandingAuthorization(ctx, accountID, callingNodeID); aErr != nil {
-				return fmt.Errorf("%w: %v", ErrEdgeCredentialForbidden, aErr)
+				if isExplicitEdgeBindingDenial(aErr) {
+					return fmt.Errorf("%w: %v", ErrEdgeCredentialForbidden, aErr)
+				}
+				return fmt.Errorf("%w: landing authorization lookup failed: %v", ErrEdgePermitUnavailable, aErr)
 			}
 		}
 		if cageResolver, ok := leases.store.(edgeLeaseAccountCageResolver); ok {
@@ -144,6 +224,9 @@ func AcquireEdgeAccountPermitForLease(
 
 	acc, err := lookup.GetAccount(ctx, accountID)
 	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: account %d not found", ErrEdgeCredentialForbidden, accountID)
+		}
 		return nil, fmt.Errorf("%w: account lookup failed: %v", ErrEdgePermitUnavailable, err)
 	}
 	if acc == nil || acc.Status != StatusActive {
@@ -160,6 +243,9 @@ func AcquireEdgeAccountPermitForLease(
 	if acc.ParentAccountID != nil && *acc.ParentAccountID > 0 && *acc.ParentAccountID != acc.ID {
 		parent, pErr := lookup.GetAccount(ctx, *acc.ParentAccountID)
 		if pErr != nil {
+			if errors.Is(pErr, ErrAccountNotFound) || errors.Is(pErr, sql.ErrNoRows) {
+				return nil, fmt.Errorf("%w: parent account %d not found", ErrEdgeCredentialForbidden, *acc.ParentAccountID)
+			}
 			return nil, fmt.Errorf("%w: parent account %d lookup failed: %v", ErrEdgePermitUnavailable, *acc.ParentAccountID, pErr)
 		}
 		if parent == nil || parent.Status != StatusActive {
@@ -176,15 +262,31 @@ func AcquireEdgeAccountPermitForLease(
 	}
 
 	member := formatEdgePermitMember(callingNodeID, opID)
-	acquired, current, err := permits.AcquireEdgeAccountPermit(
-		ctx,
-		acc.ID,
-		effectiveConc,
-		parentID,
-		parentConc,
-		member,
-		EdgeAccountPermitTTLSeconds,
-	)
+	attemptToken := newPermitAttemptToken()
+	var acquired bool
+	var current int
+	if fenced, ok := permits.(edgeAccountPermitFencedCache); ok {
+		acquired, current, err = fenced.AcquireEdgeAccountPermitFenced(
+			ctx,
+			acc.ID,
+			effectiveConc,
+			parentID,
+			parentConc,
+			member,
+			attemptToken,
+			EdgeAccountPermitTTLSeconds,
+		)
+	} else {
+		acquired, current, err = permits.AcquireEdgeAccountPermit(
+			ctx,
+			acc.ID,
+			effectiveConc,
+			parentID,
+			parentConc,
+			member,
+			EdgeAccountPermitTTLSeconds,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrEdgePermitUnavailable, err)
 	}
@@ -194,8 +296,11 @@ func AcquireEdgeAccountPermitForLease(
 		// disabled concurrently with acquisition.
 		freshAcc, fErr := lookup.GetAccount(ctx, accountID)
 		if fErr != nil || freshAcc == nil || freshAcc.Status != StatusActive || freshAcc.Concurrency <= 0 {
-			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+			releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
 			if fErr != nil {
+				if errors.Is(fErr, ErrAccountNotFound) || errors.Is(fErr, sql.ErrNoRows) {
+					return nil, fmt.Errorf("%w: account %d no longer exists during permit acquire", ErrEdgeCredentialForbidden, accountID)
+				}
 				return nil, fmt.Errorf("%w: post-acquire account revalidation failed: %v", ErrEdgePermitUnavailable, fErr)
 			}
 			return nil, fmt.Errorf("%w: account %d became inactive or disabled during permit acquire", ErrEdgeCredentialForbidden, accountID)
@@ -205,7 +310,7 @@ func AcquireEdgeAccountPermitForLease(
 		}
 		freshEffectiveConc := DefaultAIMDLimiter().EffectiveLimit(freshAcc.ID, freshAcc.Concurrency)
 		if current > freshEffectiveConc {
-			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+			releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
 			return &EdgeAccountPermitResult{
 				Acquired:           false,
 				AccountID:          freshAcc.ID,
@@ -221,7 +326,7 @@ func AcquireEdgeAccountPermitForLease(
 			freshParentID = *freshAcc.ParentAccountID
 		}
 		if freshParentID != parentID {
-			_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+			releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
 			return &EdgeAccountPermitResult{
 				Acquired:           false,
 				AccountID:          freshAcc.ID,
@@ -235,8 +340,11 @@ func AcquireEdgeAccountPermitForLease(
 		if parentID > 0 {
 			freshParent, fpErr := lookup.GetAccount(ctx, parentID)
 			if fpErr != nil || freshParent == nil || freshParent.Status != StatusActive || freshParent.Concurrency <= 0 {
-				_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+				releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
 				if fpErr != nil {
+					if errors.Is(fpErr, ErrAccountNotFound) || errors.Is(fpErr, sql.ErrNoRows) {
+						return nil, fmt.Errorf("%w: parent account %d no longer exists during permit acquire", ErrEdgeCredentialForbidden, parentID)
+					}
 					return nil, fmt.Errorf("%w: post-acquire parent revalidation failed: %v", ErrEdgePermitUnavailable, fpErr)
 				}
 				return nil, fmt.Errorf("%w: parent account %d became inactive during permit acquire", ErrEdgeCredentialForbidden, parentID)
@@ -247,7 +355,7 @@ func AcquireEdgeAccountPermitForLease(
 			freshParentConc := DefaultAIMDLimiter().EffectiveLimit(freshParent.ID, freshParent.Concurrency)
 			if freshParentConc < parentConc {
 				// Parent cap shrank (Web edit or AIMD throttle) during acquire; fail closed so caller retries.
-				_ = permits.ReleaseEdgeAccountPermit(ctx, acc.ID, parentID, member)
+				releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
 				return &EdgeAccountPermitResult{
 					Acquired:           false,
 					AccountID:          freshAcc.ID,
@@ -257,6 +365,23 @@ func AcquireEdgeAccountPermitForLease(
 					TTLSeconds:         EdgeAccountPermitTTLSeconds,
 					PolicyVersion:      policyVersion,
 				}, nil
+			}
+		}
+		if fenced, ok := permits.(edgeAccountPermitFencedCache); ok {
+			confirmed, cErr := fenced.ConfirmEdgeAccountPermitFenced(
+				ctx,
+				acc.ID,
+				parentID,
+				member,
+				EdgeAccountPermitTTLSeconds,
+			)
+			if cErr != nil {
+				releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
+				return nil, fmt.Errorf("%w: permit confirmation failed: %v", ErrEdgePermitUnavailable, cErr)
+			}
+			if !confirmed {
+				releaseEdgePermitCompensating(ctx, permits, acc.ID, parentID, member, attemptToken)
+				return nil, fmt.Errorf("%w: permit was released before confirmation", ErrEdgePermitUnavailable)
 			}
 		}
 		acc = freshAcc
@@ -301,6 +426,9 @@ func RefreshEdgeAccountPermitForLease(
 
 	acc, err := lookup.GetAccount(ctx, accountID)
 	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: account %d not found during permit refresh", ErrEdgeCredentialForbidden, accountID)
+		}
 		return false, fmt.Errorf("%w: account lookup failed during permit refresh: %v", ErrEdgePermitUnavailable, err)
 	}
 	if acc == nil || acc.Status != StatusActive {
@@ -315,6 +443,9 @@ func RefreshEdgeAccountPermitForLease(
 	if parentID > 0 {
 		parent, pErr := lookup.GetAccount(ctx, parentID)
 		if pErr != nil {
+			if errors.Is(pErr, ErrAccountNotFound) || errors.Is(pErr, sql.ErrNoRows) {
+				return false, fmt.Errorf("%w: parent account %d not found during permit refresh", ErrEdgeCredentialForbidden, parentID)
+			}
 			return false, fmt.Errorf("%w: parent account lookup failed during permit refresh: %v", ErrEdgePermitUnavailable, pErr)
 		}
 		if parent == nil || parent.Status != StatusActive {

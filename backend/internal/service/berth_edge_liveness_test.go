@@ -830,11 +830,11 @@ func TestBerthEdgeLeaseService_ConcurrentConfigSettersAndMintRenewRace(t *testin
 
 type marketplaceFailoverStore struct {
 	*MemoryEdgeLeaseStore
-	candidates      []FailoverCandidate
-	proxyByAcct     map[int64][2]int64 // [proxyID, edgeNodeID]
-	grantByProxy    map[int64]int64
-	grantLookupErr  error
-	cageLookupErr   error
+	candidates     []FailoverCandidate
+	proxyByAcct    map[int64][2]int64 // [proxyID, edgeNodeID]
+	grantByProxy   map[int64]int64
+	grantLookupErr error
+	cageLookupErr  error
 }
 
 func (m *marketplaceFailoverStore) ResolveAuthorizedAccountForLease(_ context.Context, _, _ int64, _ string, _ []string) (int64, error) {
@@ -1938,6 +1938,12 @@ func TestBerthEdgeLeaseService_MintLeaseMultiAccountCandidateFailover(t *testing
 	require.NoError(t, err)
 	_, err = grantSvc.ReserveGrantByteSlice(ctx, gExhausted.ID, nodeHealthy1.ID, 100, now)
 	require.NoError(t, err)
+	// Settle the full 100 bytes so UsedBytes == MaxBytes (truly exhausted, not merely locally reserved).
+	_, err = grantSvc.CommitGrantUsageReceipt(ctx, edgeproto.UsageReceipt{
+		ReceiptID: "rcpt-exhaust-g", GrantID: gExhausted.ID, NodeID: nodeHealthy1.ID,
+		TotalBytes: 100, RequestCount: 1, StatusCode: 200, CreatedAtUnix: now.Unix(),
+	})
+	require.NoError(t, err)
 
 	pxStale := *gStale.ProxyID
 	pxNoGrant := int64(99999)
@@ -2161,14 +2167,16 @@ func TestSQLEdgeLeaseStore_ListAuthorizedAccountsByTier(t *testing.T) {
 			nowFn:             func() time.Time { return now },
 		}
 
-		mock.ExpectQuery(`a\.temp_unschedulable_until > clock_timestamp\(\)[\s\S]*a\.rate_limit_reset_at > clock_timestamp\(\)[\s\S]*a\.overload_until > clock_timestamp\(\)[\s\S]*n\.last_heartbeat_at >= \$4[\s\S]*LIMIT 10`).
+		// Mandatory temp_unschedulable_until cooldown is excluded in ALL selection tiers;
+		// CoolingLive only considers transient rate-limit or overload backoff.
+		mock.ExpectQuery(`a\.temp_unschedulable_until IS NULL OR a\.temp_unschedulable_until <= clock_timestamp\(\)[\s\S]*a\.rate_limit_reset_at > clock_timestamp\(\)[\s\S]*a\.overload_until > clock_timestamp\(\)[\s\S]*n\.last_heartbeat_at >= \$4[\s\S]*LIMIT 10`).
 			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(44)))
 		coolingIDs, err := store.ListAuthorizedAccountsByTier(ctx, 7, 0, "anthropic", nil, authorizedAccountTierCoolingLive, 10)
 		require.NoError(t, err)
 		require.Equal(t, []int64{44}, coolingIDs)
 
-		mock.ExpectQuery(`AND p\.edge_node_id IS NOT NULL[\s\S]*n\.status <> 'active'[\s\S]*n\.last_heartbeat_at < \$4[\s\S]*n\.last_heartbeat_at > \$5[\s\S]*LIMIT 8`).
+		mock.ExpectQuery(`a\.temp_unschedulable_until IS NULL OR a\.temp_unschedulable_until <= clock_timestamp\(\)[\s\S]*AND p\.edge_node_id IS NOT NULL[\s\S]*n\.status <> 'active'[\s\S]*n\.last_heartbeat_at < \$4[\s\S]*n\.last_heartbeat_at > \$5[\s\S]*LIMIT 8`).
 			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(26)))
 		staleIDs, err := store.ListAuthorizedAccountsByTier(ctx, 7, 0, "anthropic", nil, authorizedAccountTierStaleFallback, 8)

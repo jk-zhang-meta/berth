@@ -138,27 +138,27 @@ type WorkSessionLeaseRecord struct {
 
 // MintLeaseInput describes the AGS v2 POST /api/v1/ags/leases request.
 type MintLeaseInput struct {
-	UserID             int64          `json:"-"`
-	APIKeyID           int64          `json:"-"`
-	IsAdmin            bool           `json:"-"`
-	WorkSessionID      int64          `json:"work_session_id"`
-	Agent              string         `json:"agent,omitempty"`
-	Platform           string         `json:"platform"`
-	AccountID          int64          `json:"account_id"`
-	AccountPreference  []string       `json:"account_preference,omitempty"`
-	CageID             int64          `json:"cage_id"`
-	CageEpoch          int64          `json:"cage_epoch"`
-	GrantID            int64          `json:"grant_id"`
-	LandingNodeID      int64          `json:"landing_node_id"`
-	PreferredZoneSlug  string         `json:"preferred_zone_slug"`
-	ZonePreference     string         `json:"zone_preference,omitempty"`
-	EntryRTTMs         map[int64]int  `json:"entry_rtt_ms,omitempty"`
-	CohortHint         string         `json:"cohort_hint,omitempty"`
-	PinnedZoneSlug     string         `json:"-"`
-	PeerCountryCode    string         `json:"peer_country_code"`
-	DNSHintDomain      string         `json:"dns_hint_domain"`
-	DefaultRouteVPN    bool           `json:"default_route_vpn"`
-	LastCleanZoneSlug  string         `json:"last_clean_zone_slug"`
+	UserID                    int64          `json:"-"`
+	APIKeyID                  int64          `json:"-"`
+	IsAdmin                   bool           `json:"-"`
+	WorkSessionID             int64          `json:"work_session_id"`
+	Agent                     string         `json:"agent,omitempty"`
+	Platform                  string         `json:"platform"`
+	AccountID                 int64          `json:"account_id"`
+	AccountPreference         []string       `json:"account_preference,omitempty"`
+	CageID                    int64          `json:"cage_id"`
+	CageEpoch                 int64          `json:"cage_epoch"`
+	GrantID                   int64          `json:"grant_id"`
+	LandingNodeID             int64          `json:"landing_node_id"`
+	PreferredZoneSlug         string         `json:"preferred_zone_slug"`
+	ZonePreference            string         `json:"zone_preference,omitempty"`
+	EntryRTTMs                map[int64]int  `json:"entry_rtt_ms,omitempty"`
+	CohortHint                string         `json:"cohort_hint,omitempty"`
+	PinnedZoneSlug            string         `json:"-"`
+	PeerCountryCode           string         `json:"peer_country_code"`
+	DNSHintDomain             string         `json:"dns_hint_domain"`
+	DefaultRouteVPN           bool           `json:"default_route_vpn"`
+	LastCleanZoneSlug         string         `json:"last_clean_zone_slug"`
 	CohortTimezone            string         `json:"cohort_timezone"`
 	CohortCountryCode         string         `json:"cohort_country_code"`
 	CohortLocale              string         `json:"cohort_locale"`
@@ -288,31 +288,33 @@ const (
 // EdgeOAuthTask represents a Central-dispatched OAuth/refresh/probe task executed
 // strictly by the bound Landing node so Central never contacts AI provider IPs.
 type EdgeOAuthTask struct {
-	TaskID          string              `json:"task_id"`
-	NodeID          int64               `json:"node_id"`
-	AccountID       int64               `json:"account_id"`
-	CageEpoch       int64               `json:"cage_epoch,omitempty"`
-	AcceptLanguage  string              `json:"accept_language,omitempty"`
-	TLSProfile      string              `json:"tls_profile,omitempty"`
-	HeaderOrder     []string            `json:"header_order,omitempty"`
-	TimeoutMs       int64               `json:"timeout_ms,omitempty"`
-	Kind            string              `json:"kind"` // oauth_exchange | token_refresh | health_probe
-	TargetURL       string              `json:"target_url"`
-	Method          string              `json:"method"`
-	Headers         map[string]string   `json:"headers,omitempty"`
-	BodyBase64      string              `json:"body_base64,omitempty"`
-	FollowRedirects bool                `json:"follow_redirects,omitempty"`
-	ClaimID         string              `json:"claim_id,omitempty"`
-	Status          string              `json:"status"` // pending | claimed | completed | failed
-	StatusCode      int                 `json:"status_code,omitempty"`
-	RespHeaders     map[string][]string `json:"resp_headers,omitempty"`
-	RespBody        string              `json:"resp_body,omitempty"`
-	RespBodyBase64  string              `json:"resp_body_base64,omitempty"`
-	Error           string              `json:"error,omitempty"`
-	ErrorPhase      string              `json:"error_phase,omitempty"`
-	CreatedAt       time.Time           `json:"created_at"`
-	ClaimedAt       time.Time           `json:"-"`
-	CompletedAt     time.Time           `json:"-"`
+	TaskID            string              `json:"task_id"`
+	NodeID            int64               `json:"node_id"`
+	AccountID         int64               `json:"account_id"`
+	CageEpoch         int64               `json:"cage_epoch,omitempty"`
+	AcceptLanguage    string              `json:"accept_language,omitempty"`
+	TLSProfile        string              `json:"tls_profile,omitempty"`
+	HeaderOrder       []string            `json:"header_order,omitempty"`
+	TimeoutMs         int64               `json:"timeout_ms,omitempty"`
+	DeadlineUnixMs    int64               `json:"deadline_unix_ms,omitempty"`
+	Kind              string              `json:"kind"` // oauth_exchange | token_refresh | health_probe
+	TargetURL         string              `json:"target_url"`
+	Method            string              `json:"method"`
+	Headers           map[string]string   `json:"headers,omitempty"`
+	BodyBase64        string              `json:"body_base64,omitempty"`
+	FollowRedirects   bool                `json:"follow_redirects,omitempty"`
+	ClaimID           string              `json:"claim_id,omitempty"`
+	Status            string              `json:"status"`                       // pending | claimed | completed | failed
+	CompletionOutcome string              `json:"completion_outcome,omitempty"` // accepted | duplicate | expired_late
+	StatusCode        int                 `json:"status_code,omitempty"`
+	RespHeaders       map[string][]string `json:"resp_headers,omitempty"`
+	RespBody          string              `json:"resp_body,omitempty"`
+	RespBodyBase64    string              `json:"resp_body_base64,omitempty"`
+	Error             string              `json:"error,omitempty"`
+	ErrorPhase        string              `json:"error_phase,omitempty"`
+	CreatedAt         time.Time           `json:"created_at"`
+	ClaimedAt         time.Time           `json:"-"`
+	CompletedAt       time.Time           `json:"-"`
 }
 
 // BerthEdgeLeaseStore abstracts lease & revocation-sequence persistence.
@@ -395,17 +397,25 @@ type BerthEdgeLeaseService struct {
 	failover403Windows map[string]*failover403Window
 	failover403Lineage map[string]failover403LineageEntry
 
-	mu                sync.RWMutex
-	telemetryDB       *sql.DB
-	billingSvc        *BillingService
-	onUsageIngested   func()
-	revokedAPIKeys    map[int64]struct{}
-	cageMinEpochs     map[int64]int64
-	liveRevTunnels    map[int64]bool
-	oauthTasksByNode  map[int64][]*EdgeOAuthTask
-	oauthTaskIndex    map[string]*EdgeOAuthTask
-	oauthWaiters      map[string]chan struct{}
-	oauthNotifyByNode map[int64]chan struct{}
+	mu                       sync.RWMutex
+	telemetryDB              *sql.DB
+	billingSvc               *BillingService
+	onUsageIngested          func()
+	revokedAPIKeys           map[int64]struct{}
+	cageMinEpochs            map[int64]int64
+	liveRevTunnels           map[int64]bool
+	oauthTasksByNode         map[int64][]*EdgeOAuthTask
+	oauthTaskIndex           map[string]*EdgeOAuthTask
+	oauthWaiters             map[string]chan struct{}
+	oauthNotifyByNode        map[int64]chan struct{}
+	oauthCompletedTombstones map[string]oauthCompletionTombstone
+}
+
+type oauthCompletionTombstone struct {
+	nodeID    int64
+	claimID   string
+	outcome   string
+	expiresAt time.Time
 }
 
 // NewBerthEdgeLeaseService constructs a PostgreSQL-backed BerthEdgeLeaseService.
@@ -441,24 +451,25 @@ func NewBerthEdgeLeaseServiceWithStore(
 	}
 	strict := strings.EqualFold(strings.TrimSpace(os.Getenv(EnvEdgeDataPlaneStrict)), "true")
 	return &BerthEdgeLeaseService{
-		store:               store,
-		zones:               zones,
-		grants:              grants,
-		pubKey:              pub,
-		privKey:             priv,
-		keyID:               keyID,
-		leaseTTL:            DefaultEdgeLeaseTTL,
-		snapshotTTL:         DefaultSnapshotTTL,
-		edgeDataPlaneStrict: strict,
-		failover403Windows:  make(map[string]*failover403Window),
-		failover403Lineage:  make(map[string]failover403LineageEntry),
-		revokedAPIKeys:      make(map[int64]struct{}),
-		cageMinEpochs:       make(map[int64]int64),
-		liveRevTunnels:      make(map[int64]bool),
-		oauthTasksByNode:    make(map[int64][]*EdgeOAuthTask),
-		oauthTaskIndex:      make(map[string]*EdgeOAuthTask),
-		oauthWaiters:        make(map[string]chan struct{}),
-		oauthNotifyByNode:   make(map[int64]chan struct{}),
+		store:                    store,
+		zones:                    zones,
+		grants:                   grants,
+		pubKey:                   pub,
+		privKey:                  priv,
+		keyID:                    keyID,
+		leaseTTL:                 DefaultEdgeLeaseTTL,
+		snapshotTTL:              DefaultSnapshotTTL,
+		edgeDataPlaneStrict:      strict,
+		failover403Windows:       make(map[string]*failover403Window),
+		failover403Lineage:       make(map[string]failover403LineageEntry),
+		revokedAPIKeys:           make(map[int64]struct{}),
+		cageMinEpochs:            make(map[int64]int64),
+		liveRevTunnels:           make(map[int64]bool),
+		oauthTasksByNode:         make(map[int64][]*EdgeOAuthTask),
+		oauthTaskIndex:           make(map[string]*EdgeOAuthTask),
+		oauthWaiters:             make(map[string]chan struct{}),
+		oauthNotifyByNode:        make(map[int64]chan struct{}),
+		oauthCompletedTombstones: make(map[string]oauthCompletionTombstone),
 	}
 }
 
@@ -1004,14 +1015,14 @@ func (s *BerthEdgeLeaseService) mintLeaseForResolvedAccount(ctx context.Context,
 				if g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
 					continue
 				}
-				if g.MaxBytes > 0 && g.RemainingBytes <= 0 {
+				if !g.HasUnconsumedQuota() {
 					continue
 				}
 				node, nErr := s.zones.GetNode(ctx, g.NodeID)
 				if nErr != nil || node == nil || node.Status != EdgeNodeStatusActive {
 					continue
 				}
-				if !node.HasRole(EdgeRoleLanding) && !node.HasRole(EdgeRoleCompat) {
+				if !isEligibleLandingNode(node) {
 					continue
 				}
 				if pinnedProxyID > 0 && g.ProxyID != nil && *g.ProxyID == pinnedProxyID {
@@ -1094,7 +1105,7 @@ func (s *BerthEdgeLeaseService) mintLeaseForResolvedAccount(ctx context.Context,
 	if landingNode.Status != EdgeNodeStatusActive {
 		return nil, fmt.Errorf("%w: landing node %s is not active", ErrNoRouteAvailable, landingNode.Name)
 	}
-	if !landingNode.HasRole(EdgeRoleLanding) && !landingNode.HasRole(EdgeRoleCompat) {
+	if !isEligibleLandingNode(landingNode) {
 		return nil, fmt.Errorf("%w: node %s does not have landing role", ErrEdgeLeaseInvalid, landingNode.Name)
 	}
 
@@ -1133,7 +1144,7 @@ func (s *BerthEdgeLeaseService) mintLeaseForResolvedAccount(ctx context.Context,
 			if g.ExpiresAt != nil && !now.Before(*g.ExpiresAt) {
 				continue
 			}
-			if g.MaxBytes > 0 && g.RemainingBytes <= 0 {
+			if !g.HasUnconsumedQuota() {
 				continue
 			}
 			if pinnedProxyID > 0 && g.ProxyID != nil && *g.ProxyID == pinnedProxyID {
@@ -1190,7 +1201,7 @@ func (s *BerthEdgeLeaseService) mintLeaseForResolvedAccount(ctx context.Context,
 			t := *grant.ExpiresAt
 			grantExpiry = &t
 		}
-		if grant.MaxBytes > 0 && grant.RemainingBytes <= 0 {
+		if !grant.HasUnconsumedQuota() {
 			return nil, ErrLandingGrantQuotaExhausted
 		}
 	}
@@ -1674,7 +1685,7 @@ func (s *BerthEdgeLeaseService) renewLeaseWithOptionsOnce(
 		if rec.LandingNodeID > 0 && grant.NodeID != rec.LandingNodeID {
 			return nil, ErrLandingGrantForbidden
 		}
-		if grant.MaxBytes > 0 && grant.RemainingBytes <= 0 {
+		if !grant.HasUnconsumedQuota() {
 			return nil, ErrLandingGrantQuotaExhausted
 		}
 		if grant.ExpiresAt != nil {
@@ -1755,6 +1766,9 @@ func (s *BerthEdgeLeaseService) renewLeaseWithOptionsOnce(
 		}
 		if ln == nil {
 			return nil, ErrEdgeLeaseRevoked
+		}
+		if !isEligibleLandingNode(ln) {
+			return nil, fmt.Errorf("%w: landing node %s no longer has landing/compat role", ErrEdgeLeaseRevoked, ln.Name)
 		}
 		if ln.Status != EdgeNodeStatusActive {
 			return nil, fmt.Errorf("%w: landing node %s is not active", ErrNoRouteAvailable, ln.Name)
@@ -2086,10 +2100,17 @@ func (s *BerthEdgeLeaseService) BumpCageMinEpoch(ctx context.Context, cageID, mi
 	if cageID <= 0 || minEpoch <= 0 {
 		return 0, ErrEdgeLeaseInvalid
 	}
-	s.recordLocalCageMinEpoch(cageID, minEpoch)
 	if durable, ok := s.store.(edgeLeaseDurableRevocationStore); ok {
-		return durable.PersistCageMinEpoch(ctx, cageID, minEpoch)
+		seq, err := durable.PersistCageMinEpoch(ctx, cageID, minEpoch)
+		if err != nil {
+			return 0, err
+		}
+		if _, hasConsistent := s.store.(edgeLeaseConsistentSnapshotReader); !hasConsistent {
+			s.recordLocalCageMinEpoch(cageID, minEpoch)
+		}
+		return seq, nil
 	}
+	s.recordLocalCageMinEpoch(cageID, minEpoch)
 	return s.store.BumpRevSeq(ctx)
 }
 
@@ -2098,13 +2119,34 @@ func (s *BerthEdgeLeaseService) RevokeAPIKey(ctx context.Context, apiKeyID int64
 	if apiKeyID <= 0 {
 		return 0, ErrEdgeLeaseInvalid
 	}
+	if durable, ok := s.store.(edgeLeaseDurableRevocationStore); ok {
+		seq, err := durable.PersistRevokedAPIKey(ctx, apiKeyID, "revoked")
+		if err != nil {
+			return 0, err
+		}
+		if _, hasConsistent := s.store.(edgeLeaseConsistentSnapshotReader); !hasConsistent {
+			s.mu.Lock()
+			s.revokedAPIKeys[apiKeyID] = struct{}{}
+			s.mu.Unlock()
+		}
+		return seq, nil
+	}
 	s.mu.Lock()
 	s.revokedAPIKeys[apiKeyID] = struct{}{}
 	s.mu.Unlock()
-	if durable, ok := s.store.(edgeLeaseDurableRevocationStore); ok {
-		return durable.PersistRevokedAPIKey(ctx, apiKeyID, "revoked")
-	}
 	return s.store.BumpRevSeq(ctx)
+}
+
+type consistentRevocationSnapshotData struct {
+	revSeq           int64
+	revokedLeases    []string
+	revokedGrants    []int64
+	cageMinEpochs    map[int64]int64
+	revokedAPIKeyIDs []int64
+}
+
+type edgeLeaseConsistentSnapshotReader interface {
+	ReadConsistentRevocationSnapshotData(ctx context.Context, now time.Time) (*consistentRevocationSnapshotData, error)
 }
 
 // BuildRevocationSnapshot constructs and Ed25519-signs a fresh monotonic RevocationSnapshot.
@@ -2112,54 +2154,88 @@ func (s *BerthEdgeLeaseService) BuildRevocationSnapshot(ctx context.Context, now
 	if now.IsZero() {
 		now = time.Now()
 	}
-	revSeq, err := s.store.CurrentRevSeq(ctx)
-	if err != nil {
-		return nil, err
-	}
-	revokedLeases, err := s.store.ListActiveRevokedLeaseIDs(ctx, now)
-	if err != nil {
-		return nil, err
-	}
-	var revokedGrants []int64
 	if s.grants != nil {
-		// Sweep due active grants periodically so idle expired grants release reserved_bytes promptly.
+		// Sweep due active grants BEFORE capturing the consistent snapshot view so idle
+		// expired grants release reserved_bytes and bump rev_seq prior to snapshot read.
 		_, _ = s.grants.SweepExpiredGrantsIfDue(ctx, now, 30*time.Second)
-		if latestSeq, seqErr := s.store.CurrentRevSeq(ctx); seqErr == nil && latestSeq > revSeq {
-			revSeq = latestSeq
+	}
+
+	var (
+		revSeq        int64
+		revokedLeases []string
+		revokedGrants []int64
+		err           error
+		usedTxReader  bool
+	)
+	revokedKeySet := make(map[int64]struct{})
+	cageEpochs := make(map[int64]int64)
+
+	if consistent, ok := s.store.(edgeLeaseConsistentSnapshotReader); ok {
+		data, cErr := consistent.ReadConsistentRevocationSnapshotData(ctx, now)
+		if cErr != nil {
+			return nil, cErr
 		}
-		revokedGrants, err = s.grants.ListRevokedGrantIDs(ctx)
+		usedTxReader = true
+		revSeq = data.revSeq
+		revokedLeases = data.revokedLeases
+		if s.grants != nil {
+			revokedGrants = data.revokedGrants
+		}
+		for cid, ep := range data.cageMinEpochs {
+			cageEpochs[cid] = ep
+		}
+		for _, kid := range data.revokedAPIKeyIDs {
+			revokedKeySet[kid] = struct{}{}
+		}
+	} else {
+		revSeq, err = s.store.CurrentRevSeq(ctx)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	revokedKeySet := make(map[int64]struct{})
-	cageEpochs := make(map[int64]int64)
-	if durable, ok := s.store.(edgeLeaseDurableRevocationStore); ok {
-		if dbEpochs, eErr := durable.ListPersistedCageMinEpochs(ctx); eErr == nil {
-			for cid, ep := range dbEpochs {
-				cageEpochs[cid] = ep
-			}
-		} else {
-			return nil, eErr
+		revokedLeases, err = s.store.ListActiveRevokedLeaseIDs(ctx, now)
+		if err != nil {
+			return nil, err
 		}
-		if dbKeys, kErr := durable.ListPersistedRevokedAPIKeys(ctx); kErr == nil {
-			for _, kid := range dbKeys {
-				revokedKeySet[kid] = struct{}{}
+		if s.grants != nil {
+			if latestSeq, seqErr := s.store.CurrentRevSeq(ctx); seqErr == nil && latestSeq > revSeq {
+				revSeq = latestSeq
 			}
-		} else {
-			return nil, kErr
+			revokedGrants, err = s.grants.ListRevokedGrantIDs(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if durable, ok := s.store.(edgeLeaseDurableRevocationStore); ok {
+			if dbEpochs, eErr := durable.ListPersistedCageMinEpochs(ctx); eErr == nil {
+				for cid, ep := range dbEpochs {
+					cageEpochs[cid] = ep
+				}
+			} else {
+				return nil, eErr
+			}
+			if dbKeys, kErr := durable.ListPersistedRevokedAPIKeys(ctx); kErr == nil {
+				for _, kid := range dbKeys {
+					revokedKeySet[kid] = struct{}{}
+				}
+			} else {
+				return nil, kErr
+			}
 		}
 	}
 
 	s.mu.RLock()
 	snapshotTTL := s.snapshotTTL
-	for k := range s.revokedAPIKeys {
-		revokedKeySet[k] = struct{}{}
-	}
-	for cid, ep := range s.cageMinEpochs {
-		if ep > cageEpochs[cid] {
-			cageEpochs[cid] = ep
+	if !usedTxReader {
+		// Only overlay in-process maps for non-transactional stores; SQL-backed stores
+		// use the single REPEATABLE READ READ ONLY transaction exclusively so the signed
+		// payload always matches rev_seq atomically.
+		for k := range s.revokedAPIKeys {
+			revokedKeySet[k] = struct{}{}
+		}
+		for cid, ep := range s.cageMinEpochs {
+			if ep > cageEpochs[cid] {
+				cageEpochs[cid] = ep
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -2612,11 +2688,38 @@ type edgeLeaseUserAdminResolver interface {
 	IsUserAdmin(ctx context.Context, userID int64) (bool, error)
 }
 
+func isEligibleLandingNode(n *EdgeNode) bool {
+	return n != nil && (n.HasRole(EdgeRoleLanding) || n.HasRole(EdgeRoleCompat))
+}
+
 // IngestUsageOutbox idempotently commits a batch of Landing usage receipts and returns ACKed receipt IDs.
 func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID int64, receipts []edgeproto.UsageReceipt) ([]string, error) {
+	acked, _, err := s.IngestUsageOutboxDetailed(ctx, nodeID, receipts)
+	return acked, err
+}
+
+// IngestUsageOutboxDetailed processes every receipt in the batch so one permanently
+// malformed or unauthorized receipt never head-of-line blocks subsequent valid receipts.
+// Returns:
+//   - acked: receipt IDs durably committed (or permanently orphaned-grant ACKed)
+//   - rejected: receipt IDs permanently rejected (malformed or cross-node forbidden)
+//   - err: first per-receipt error encountered (if any)
+func (s *BerthEdgeLeaseService) IngestUsageOutboxDetailed(ctx context.Context, nodeID int64, receipts []edgeproto.UsageReceipt) ([]string, []string, error) {
 	acked := make([]string, 0, len(receipts))
+	rejected := make([]string, 0)
 	anyCommitted := false
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+
 	for _, r := range receipts {
+		if ctx.Err() != nil {
+			recordErr(ctx.Err())
+			break
+		}
 		if r.ReceiptID == "" {
 			continue
 		}
@@ -2624,13 +2727,17 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 			r.NodeID = nodeID
 		}
 		if r.NodeID != nodeID {
+			recordErr(ErrEdgeLeaseForbidden)
+			rejected = append(rejected, r.ReceiptID)
 			continue
 		}
 		// Enforce the EXACT validation parity with CommitGrantUsageReceipt (trimmed ReceiptID,
 		// RequestCount >= 0 && <= MaxInt32, int32 bounds, non-negative IDs/tokens/bytes, no byte
 		// overflow) AND grant ownership BEFORE any telemetry or billing side effects!
 		if err := validateUsageReceipt(r); err != nil {
-			return acked, err
+			recordErr(err)
+			rejected = append(rejected, r.ReceiptID)
+			continue
 		}
 		// Normalize lease ID & event timestamp ONCE so telemetry, settlement, and billing
 		// share the exact canonical trimmed lease_id and pinned event timestamp, while
@@ -2648,10 +2755,13 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 					acked = append(acked, r.ReceiptID)
 					continue
 				}
-				return acked, gErr
+				recordErr(gErr)
+				continue
 			}
 			if grant == nil || grant.NodeID != r.NodeID {
-				return acked, ErrLandingGrantForbidden
+				recordErr(ErrLandingGrantForbidden)
+				rejected = append(rejected, r.ReceiptID)
+				continue
 			}
 		}
 		eventAt := s.prepareEdgeReceiptTelemetry(ctx, &r)
@@ -2665,7 +2775,11 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 					acked = append(acked, r.ReceiptID)
 					continue
 				}
-				return acked, err
+				recordErr(err)
+				if errors.Is(err, ErrLandingGrantInvalid) || errors.Is(err, ErrLandingGrantForbidden) {
+					rejected = append(rejected, r.ReceiptID)
+				}
+				continue
 			}
 			grantSettled = true
 			settledRes = res
@@ -2697,7 +2811,8 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 				}
 			}
 			if err := s.applyEdgeMarketplaceOrderDebit(ctx, &billingReceipt, billingEventAt); err != nil {
-				return acked, err
+				recordErr(err)
+				continue
 			}
 		}
 		acked = append(acked, r.ReceiptID)
@@ -2705,7 +2820,7 @@ func (s *BerthEdgeLeaseService) IngestUsageOutbox(ctx context.Context, nodeID in
 	if anyCommitted || len(acked) > 0 {
 		s.notifyUsageIngested()
 	}
-	return acked, nil
+	return acked, rejected, firstErr
 }
 
 const (
@@ -2868,6 +2983,13 @@ func (s *BerthEdgeLeaseService) ListPendingOAuthTasks(nodeID int64) []EdgeOAuthT
 // live account-to-node binding BEFORE releasing any secret-bearing task body so a
 // mid-queue proxy rebind or revocation NEVER leaks secrets to a former Landing node.
 func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNode(ctx context.Context, nodeID int64) []EdgeOAuthTask {
+	return s.ListPendingOAuthTasksForNodeWithLimit(ctx, nodeID, maxClaimOAuthTaskBatch)
+}
+
+// ListPendingOAuthTasksForNodeWithLimit claims at most maxClaim pending OAuth tasks
+// (clamped to [1, maxClaimOAuthTaskBatch]) so Edge never claims more tasks than its
+// available execution worker slots.
+func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNodeWithLimit(ctx context.Context, nodeID int64, maxClaim int) []EdgeOAuthTask {
 	type claimVerifyTarget struct {
 		task      *EdgeOAuthTask
 		taskID    string
@@ -2875,6 +2997,9 @@ func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNode(ctx context.Context
 		claimID   string
 	}
 
+	if maxClaim <= 0 || maxClaim > maxClaimOAuthTaskBatch {
+		maxClaim = maxClaimOAuthTaskBatch
+	}
 	authVerifier, hasVerifier := s.store.(edgeLandingOAuthAuthVerifier)
 
 	s.mu.Lock()
@@ -2885,15 +3010,15 @@ func (s *BerthEdgeLeaseService) ListPendingOAuthTasksForNode(ctx context.Context
 		s.mu.Unlock()
 		return []EdgeOAuthTask{}
 	}
-	out := make([]EdgeOAuthTask, 0, min(len(list), maxClaimOAuthTaskBatch))
-	toVerify := make([]claimVerifyTarget, 0, min(len(list), maxClaimOAuthTaskBatch))
+	out := make([]EdgeOAuthTask, 0, min(len(list), maxClaim))
+	toVerify := make([]claimVerifyTarget, 0, min(len(list), maxClaim))
 	remaining := make([]*EdgeOAuthTask, 0, len(list))
 	claimedCount := 0
 	for _, t := range list {
 		if t == nil || t.Status != "pending" {
 			continue
 		}
-		if claimedCount < maxClaimOAuthTaskBatch {
+		if claimedCount < maxClaim {
 			t.ClaimID = uuid.NewString()
 			claimedCount++
 			if hasVerifier && t.AccountID > 0 {
@@ -2984,6 +3109,18 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskWithPhase(
 	defer s.mu.Unlock()
 	t, ok := s.oauthTaskIndex[taskID]
 	if !ok || t == nil || t.NodeID != nodeID {
+		if tomb, exists := s.oauthCompletedTombstones[taskID]; exists && tomb.nodeID == nodeID && time.Now().Before(tomb.expiresAt) {
+			if tomb.claimID != "" && claimID != "" && tomb.claimID != claimID {
+				return nil, ErrEdgeLeaseForbidden
+			}
+			return &EdgeOAuthTask{
+				TaskID:            taskID,
+				NodeID:            nodeID,
+				ClaimID:           tomb.claimID,
+				Status:            "completed",
+				CompletionOutcome: tomb.outcome,
+			}, nil
+		}
 		return nil, ErrEdgeLeaseNotFound
 	}
 	if t.ClaimID != "" && claimID != "" && t.ClaimID != claimID {
@@ -2992,9 +3129,17 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskWithPhase(
 	if t.Status == "verifying" {
 		return nil, ErrEdgeLeaseForbidden
 	}
-	// Terminal completion is strictly idempotent: never overwrite the first terminal result.
+	// Terminal completion is strictly idempotent: never overwrite the first terminal result,
+	// and explicitly distinguish duplicate retries from late arrivals after Central timeout!
 	if t.Status == "completed" || t.Status == "failed" {
 		cp := cloneEdgeOAuthTask(t)
+		if t.Status == "failed" && errMsg == "" && statusCode > 0 {
+			cp.CompletionOutcome = "expired_late"
+		} else if t.Status == "failed" && t.StatusCode == 0 && statusCode == 0 && errMsg != "" && errMsg != t.Error {
+			cp.CompletionOutcome = "expired_late"
+		} else {
+			cp.CompletionOutcome = "duplicate"
+		}
 		return &cp, nil
 	}
 	if errMsg != "" {
@@ -3012,6 +3157,7 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskWithPhase(
 		t.Status = "completed"
 		t.ErrorPhase = ""
 	}
+	t.CompletionOutcome = "accepted"
 	t.StatusCode = statusCode
 	t.RespBody = respBody
 	t.RespBodyBase64 = respBodyBase64
@@ -3036,6 +3182,34 @@ func (s *BerthEdgeLeaseService) CompleteOAuthTaskWithPhase(
 	return &cp, nil
 }
 
+func (s *BerthEdgeLeaseService) recordOAuthCompletionTombstoneLocked(taskID string, nodeID int64, claimID, outcome string) {
+	if s.oauthCompletedTombstones == nil {
+		s.oauthCompletedTombstones = make(map[string]oauthCompletionTombstone)
+	}
+	now := time.Now()
+	if len(s.oauthCompletedTombstones) >= 1024 {
+		for k, v := range s.oauthCompletedTombstones {
+			if !now.Before(v.expiresAt) {
+				delete(s.oauthCompletedTombstones, k)
+			}
+		}
+		if len(s.oauthCompletedTombstones) >= 1024 {
+			for k := range s.oauthCompletedTombstones {
+				delete(s.oauthCompletedTombstones, k)
+				if len(s.oauthCompletedTombstones) < 768 {
+					break
+				}
+			}
+		}
+	}
+	s.oauthCompletedTombstones[taskID] = oauthCompletionTombstone{
+		nodeID:    nodeID,
+		claimID:   claimID,
+		outcome:   outcome,
+		expiresAt: now.Add(10 * time.Minute),
+	}
+}
+
 // ConsumeOAuthTask returns the completed task snapshot and immediately purges its payload
 // and secrets from Central memory.
 func (s *BerthEdgeLeaseService) ConsumeOAuthTask(taskID string) (EdgeOAuthTask, bool) {
@@ -3046,6 +3220,7 @@ func (s *BerthEdgeLeaseService) ConsumeOAuthTask(taskID string) (EdgeOAuthTask, 
 		return EdgeOAuthTask{}, false
 	}
 	snap := cloneEdgeOAuthTask(t)
+	s.recordOAuthCompletionTombstoneLocked(taskID, t.NodeID, t.ClaimID, "duplicate")
 	purgeEdgeOAuthTaskSecretsLocked(t)
 	delete(s.oauthTaskIndex, taskID)
 	delete(s.oauthWaiters, taskID)
@@ -3077,6 +3252,7 @@ func (s *BerthEdgeLeaseService) ResolveOrCancelOAuthTask(nodeID int64, taskID, r
 	switch t.Status {
 	case "completed", "failed":
 		snap := cloneEdgeOAuthTask(t)
+		s.recordOAuthCompletionTombstoneLocked(taskID, t.NodeID, t.ClaimID, "duplicate")
 		purgeEdgeOAuthTaskSecretsLocked(t)
 		if ch, exists := s.oauthWaiters[taskID]; exists {
 			close(ch)
@@ -3283,6 +3459,7 @@ func (s *sqlEdgeLeaseStore) listAuthorizedAccountsForTier(ctx context.Context, u
 		LEFT JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL
 		LEFT JOIN berth_edge_nodes n ON n.id = p.edge_node_id
 		WHERE a.deleted_at IS NULL AND a.status = 'active' AND a.schedulable = TRUE
+		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
 		  AND (c.id IS NULL OR c.gate_state = 'open')
 		  AND (a.proxy_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active'))
 		  AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
@@ -3331,13 +3508,11 @@ func (s *sqlEdgeLeaseStore) listAuthorizedAccountsForTier(ctx context.Context, u
 		  )`
 
 	healthyPred := `
-		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
 		  AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
 		  AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())`
 	coolingOnlyPred := `
 		  AND (
-		    a.temp_unschedulable_until > clock_timestamp()
-		    OR a.rate_limit_reset_at > clock_timestamp()
+		    a.rate_limit_reset_at > clock_timestamp()
 		    OR a.overload_until > clock_timestamp()
 		  )`
 	freshLandingPred := `
@@ -3366,7 +3541,7 @@ func (s *sqlEdgeLeaseStore) listAuthorizedAccountsForTier(ctx context.Context, u
 		               SELECT 1 FROM berth_landing_node_grants g3
 		               WHERE g3.status = 'active'
 		                 AND (g3.expires_at IS NULL OR g3.expires_at > clock_timestamp())
-		                 AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes - g3.reserved_bytes) > 0)
+		                 AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes) > 0)
 		                 AND (g3.proxy_id = p.id OR (g3.node_id = n.id AND g3.grantee_user_id = $1))
 		             ) THEN 0
 		           ELSE 1
@@ -3509,6 +3684,8 @@ func (s *sqlEdgeLeaseStore) VerifyAccountAccessForLease(ctx context.Context, use
 			FROM accounts a
 			JOIN users u ON u.id = $1 AND u.deleted_at IS NULL AND u.status = 'active'
 			WHERE a.id = $2 AND a.deleted_at IS NULL AND a.status = 'active'
+			  AND a.schedulable = TRUE
+			  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
 			  AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
 			  AND (
 			    ($3 > 0 AND EXISTS(
@@ -3560,7 +3737,7 @@ func (s *sqlEdgeLeaseStore) ResolveActiveGrantForProxy(ctx context.Context, prox
 		SELECT id FROM berth_landing_node_grants
 		WHERE proxy_id = $1 AND status = 'active'
 		  AND (expires_at IS NULL OR expires_at > clock_timestamp())
-		  AND (max_bytes <= 0 OR (max_bytes - used_bytes - reserved_bytes) > 0)
+		  AND (max_bytes <= 0 OR used_bytes < max_bytes)
 		ORDER BY id DESC
 		LIMIT 1`, proxyID).Scan(&grantID)
 	return grantID, err
@@ -3741,7 +3918,7 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		         SELECT g2.id FROM berth_landing_node_grants g2
 		         WHERE g2.status = 'active'
 		           AND (g2.expires_at IS NULL OR g2.expires_at > clock_timestamp())
-		           AND (g2.max_bytes <= 0 OR (g2.max_bytes - g2.used_bytes - g2.reserved_bytes) > 0)
+		           AND (g2.max_bytes <= 0 OR (g2.max_bytes - g2.used_bytes) > 0)
 		           AND (g2.proxy_id = p.id OR (g2.node_id = n.id AND g2.grantee_user_id = $1))
 		         ORDER BY (g2.proxy_id = p.id) DESC, g2.id DESC
 		         LIMIT 1
@@ -3770,7 +3947,7 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		      SELECT 1 FROM berth_landing_node_grants g3
 		      WHERE g3.status = 'active'
 		        AND (g3.expires_at IS NULL OR g3.expires_at > clock_timestamp())
-		        AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes - g3.reserved_bytes) > 0)
+		        AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes) > 0)
 		        AND (g3.proxy_id = p.id OR (g3.node_id = n.id AND g3.grantee_user_id = $1))
 		    )
 		  )
@@ -3900,7 +4077,7 @@ func (s *sqlEdgeLeaseStore) FindStaleAuthorizedFailoverNode(
 		      SELECT 1 FROM berth_landing_node_grants g3
 		      WHERE g3.status = 'active'
 		        AND (g3.expires_at IS NULL OR g3.expires_at > clock_timestamp())
-		        AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes - g3.reserved_bytes) > 0)
+		        AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes) > 0)
 		        AND (g3.proxy_id = p.id OR (g3.node_id = n.id AND g3.grantee_user_id = $1))
 		    )
 		  )
@@ -4073,6 +4250,109 @@ func (s *sqlEdgeLeaseStore) PersistRevokedAPIKey(ctx context.Context, apiKeyID i
 		return 0, err
 	}
 	return seq, nil
+}
+
+func (s *sqlEdgeLeaseStore) ReadConsistentRevocationSnapshotData(ctx context.Context, now time.Time) (*consistentRevocationSnapshotData, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	out := &consistentRevocationSnapshotData{
+		cageMinEpochs: make(map[int64]int64),
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT rev_seq FROM berth_edge_revocation_state WHERE id = 1`).Scan(&out.revSeq); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		out.revSeq = 1
+	}
+
+	leaseRows, err := tx.QueryContext(ctx, `
+		SELECT lease_id::text
+		FROM berth_work_session_leases
+		WHERE revoked_at IS NOT NULL AND expires_at > $1
+		ORDER BY lease_id ASC`, now)
+	if err != nil {
+		return nil, err
+	}
+	for leaseRows.Next() {
+		var id string
+		if sErr := leaseRows.Scan(&id); sErr != nil {
+			_ = leaseRows.Close()
+			return nil, sErr
+		}
+		out.revokedLeases = append(out.revokedLeases, id)
+	}
+	if err := leaseRows.Err(); err != nil {
+		_ = leaseRows.Close()
+		return nil, err
+	}
+	_ = leaseRows.Close()
+
+	grantRows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM berth_landing_node_grants
+		WHERE status IN ('revoked', 'expired', 'quota_exhausted', 'paused')
+		ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for grantRows.Next() {
+		var gid int64
+		if sErr := grantRows.Scan(&gid); sErr != nil {
+			_ = grantRows.Close()
+			return nil, sErr
+		}
+		out.revokedGrants = append(out.revokedGrants, gid)
+	}
+	if err := grantRows.Err(); err != nil {
+		_ = grantRows.Close()
+		return nil, err
+	}
+	_ = grantRows.Close()
+
+	epochRows, err := tx.QueryContext(ctx, `SELECT cage_id, min_epoch FROM berth_edge_cage_min_epochs`)
+	if err != nil {
+		return nil, err
+	}
+	for epochRows.Next() {
+		var cid, ep int64
+		if sErr := epochRows.Scan(&cid, &ep); sErr != nil {
+			_ = epochRows.Close()
+			return nil, sErr
+		}
+		out.cageMinEpochs[cid] = ep
+	}
+	if err := epochRows.Err(); err != nil {
+		_ = epochRows.Close()
+		return nil, err
+	}
+	_ = epochRows.Close()
+
+	keyRows, err := tx.QueryContext(ctx, `SELECT api_key_id FROM berth_edge_revoked_api_keys ORDER BY api_key_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for keyRows.Next() {
+		var kid int64
+		if sErr := keyRows.Scan(&kid); sErr != nil {
+			_ = keyRows.Close()
+			return nil, sErr
+		}
+		out.revokedAPIKeyIDs = append(out.revokedAPIKeyIDs, kid)
+	}
+	if err := keyRows.Err(); err != nil {
+		_ = keyRows.Close()
+		return nil, err
+	}
+	_ = keyRows.Close()
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *sqlEdgeLeaseStore) ListPersistedCageMinEpochs(ctx context.Context) (map[int64]int64, error) {

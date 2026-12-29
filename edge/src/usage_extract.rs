@@ -38,8 +38,7 @@ impl Write for BoundedTapSink {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let next = self.total.saturating_add(data.len());
         if next > self.limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "decompressed usage tap limit exceeded",
             ));
         }
@@ -198,17 +197,18 @@ pub fn extract_request_meta(url: &str, body: &[u8]) -> RequestMeta {
 
     if !body.is_empty() && body.len() <= MAX_REQ_INSPECT_BYTES {
         let trimmed = trim_ascii_start(body);
-        if trimmed.first() == Some(&b'{') && contains_any_bytes(trimmed, &[b"\"model\"", b"\"stream\""]) {
-            if let Ok(v) = serde_json::from_slice::<Value>(trimmed) {
-                if let Some(m) = v.get("model").and_then(Value::as_str) {
-                    let m = m.trim();
-                    if !m.is_empty() {
-                        meta.model = truncate_model(m);
-                    }
+        if trimmed.first() == Some(&b'{')
+            && contains_any_bytes(trimmed, &[b"\"model\"", b"\"stream\""])
+            && let Ok(v) = serde_json::from_slice::<Value>(trimmed)
+        {
+            if let Some(m) = v.get("model").and_then(Value::as_str) {
+                let m = m.trim();
+                if !m.is_empty() {
+                    meta.model = truncate_model(m);
                 }
-                if let Some(s) = v.get("stream").and_then(Value::as_bool) {
-                    meta.stream = s;
-                }
+            }
+            if let Some(s) = v.get("stream").and_then(Value::as_bool) {
+                meta.stream = s;
             }
         }
     }
@@ -342,16 +342,15 @@ impl UsageStreamSniffer {
         if !contains_any_bytes(payload, &[b"\"model\""]) {
             return;
         }
-        if let Ok(v) = serde_json::from_slice::<Value>(payload) {
-            if let Some(m) = v
+        if let Ok(v) = serde_json::from_slice::<Value>(payload)
+            && let Some(m) = v
                 .get("model")
                 .and_then(Value::as_str)
                 .or_else(|| v.pointer("/response/model").and_then(Value::as_str))
-            {
-                let m = m.trim();
-                if !m.is_empty() {
-                    self.model = truncate_model(m);
-                }
+        {
+            let m = m.trim();
+            if !m.is_empty() {
+                self.model = truncate_model(m);
             }
         }
     }
@@ -389,10 +388,9 @@ impl UsageStreamSniffer {
                 let trimmed = trim_ascii_start(&raw);
                 if trimmed.first() == Some(&b'{')
                     && contains_any_bytes(trimmed, &[b"\"usage\"", b"\"usageMetadata\""])
+                    && let Ok(v) = serde_json::from_slice::<Value>(trimmed)
                 {
-                    if let Ok(v) = serde_json::from_slice::<Value>(trimmed) {
-                        self.apply_json_value(&v, false);
-                    }
+                    self.apply_json_value(&v, false);
                 }
             }
         }
@@ -443,10 +441,10 @@ impl UsageStreamSniffer {
         // 1) Anthropic SSE message_start / message_delta
         if ev_type == "message_start" {
             if let Some(msg) = v.get("message") {
-                if let Some(m) = msg.get("model").and_then(Value::as_str) {
-                    if !m.trim().is_empty() {
-                        self.model = truncate_model(m);
-                    }
+                if let Some(m) = msg.get("model").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    self.model = truncate_model(m);
                 }
                 if let Some(u) = msg.get("usage") {
                     self.apply_anthropic_usage(u);
@@ -467,10 +465,10 @@ impl UsageStreamSniffer {
             "response.completed" | "response.done" | "response.incomplete"
         ) {
             let obj = v.get("response").unwrap_or(v);
-            if let Some(m) = obj.get("model").and_then(Value::as_str) {
-                if !m.trim().is_empty() {
-                    self.model = truncate_model(m);
-                }
+            if let Some(m) = obj.get("model").and_then(Value::as_str)
+                && !m.trim().is_empty()
+            {
+                self.model = truncate_model(m);
             }
             if let Some(u) = obj.get("usage") {
                 self.apply_openai_responses_usage(u, accumulate_ws_turn);
@@ -489,10 +487,9 @@ impl UsageStreamSniffer {
                 .get("modelVersion")
                 .and_then(Value::as_str)
                 .or_else(|| v.get("modelVersion").and_then(Value::as_str))
+                && !m.trim().is_empty()
             {
-                if !m.trim().is_empty() {
-                    self.model = truncate_model(m);
-                }
+                self.model = truncate_model(m);
             }
             if let Some(um) = root.get("usageMetadata") {
                 let prompt = json_i32(um.get("promptTokenCount"));
@@ -507,10 +504,10 @@ impl UsageStreamSniffer {
         }
 
         // 4) Non-streaming JSON responses (Anthropic / OpenAI Responses / OpenAI Chat Completions)
-        if let Some(m) = v.get("model").and_then(Value::as_str) {
-            if !m.trim().is_empty() {
-                self.model = truncate_model(m);
-            }
+        if let Some(m) = v.get("model").and_then(Value::as_str)
+            && !m.trim().is_empty()
+        {
+            self.model = truncate_model(m);
         }
         if let Some(u) = v.get("usage") {
             let is_chat_completions = u.get("prompt_tokens").is_some() || u.get("completion_tokens").is_some();
@@ -533,25 +530,25 @@ impl UsageStreamSniffer {
     }
 
     fn apply_anthropic_usage(&mut self, u: &Value) {
-        if let Some(v) = u.get("input_tokens").and_then(Value::as_i64) {
-            if v > 0 || self.input_tokens == 0 {
-                self.input_tokens = clamp_i32(v);
-            }
+        if let Some(v) = u.get("input_tokens").and_then(Value::as_i64)
+            && (v > 0 || self.input_tokens == 0)
+        {
+            self.input_tokens = clamp_i32(v);
         }
-        if let Some(v) = u.get("output_tokens").and_then(Value::as_i64) {
-            if v > 0 || self.output_tokens == 0 {
-                self.output_tokens = clamp_i32(v);
-            }
+        if let Some(v) = u.get("output_tokens").and_then(Value::as_i64)
+            && (v > 0 || self.output_tokens == 0)
+        {
+            self.output_tokens = clamp_i32(v);
         }
-        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_i64) {
-            if v > 0 || self.cache_creation_tokens == 0 {
-                self.cache_creation_tokens = clamp_i32(v);
-            }
+        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_i64)
+            && (v > 0 || self.cache_creation_tokens == 0)
+        {
+            self.cache_creation_tokens = clamp_i32(v);
         }
-        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_i64) {
-            if v > 0 || self.cache_read_tokens == 0 {
-                self.cache_read_tokens = clamp_i32(v);
-            }
+        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_i64)
+            && (v > 0 || self.cache_read_tokens == 0)
+        {
+            self.cache_read_tokens = clamp_i32(v);
         }
     }
 

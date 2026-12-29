@@ -392,6 +392,208 @@ var (
 		return {1, cur + 1}
 	`)
 
+	// acquireEdgeAccountPermitFencedScript atomically acquires/refreshes an edge permit
+	// and records an ownership token in KEYS[#KEYS-1] and optional parent ID binding in
+	// KEYS[#KEYS] so delayed post-acquire compensation can NEVER delete a slot owned by
+	// a retry AND abandonment cleanup always releases the exact originally-acquired parent.
+	// KEYS = [accReg, accLive, ownerKey, parentBindKey] OR [accReg, accLive, parentReg, parentLive, ownerKey, parentBindKey]
+	// ARGV = [accMax, parentMax, regTTL, liveTTL, permitID, attemptToken, parentIDStr]
+	acquireEdgeAccountPermitFencedScript = redis.NewScript(`
+		redis.replicate_commands()
+		local accReg = KEYS[1]
+		local accLive = KEYS[2]
+		local hasParent = #KEYS >= 6
+		local ownerKey = KEYS[#KEYS - 1]
+		local parentBindKey = KEYS[#KEYS]
+		local accMax = tonumber(ARGV[1])
+		local parentMax = tonumber(ARGV[2])
+		local regTTL = tonumber(ARGV[3])
+		local liveTTL = tonumber(ARGV[4])
+		local permitID = ARGV[5]
+		local attemptToken = ARGV[6]
+		local parentIDStr = ARGV[7]
+
+		local now = tonumber(redis.call('TIME')[1])
+		local regCutoff = now - regTTL
+		local liveCutoff = now - liveTTL
+
+		redis.call('ZREMRANGEBYSCORE', accReg, '-inf', regCutoff)
+		redis.call('ZREMRANGEBYSCORE', accLive, '-inf', liveCutoff)
+		if hasParent then
+			redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', regCutoff)
+			redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', liveCutoff)
+		end
+
+		local cur = redis.call('ZCARD', accReg) + redis.call('ZCARD', accLive)
+		local already = redis.call('ZSCORE', accLive, permitID) ~= false
+		local provisionalOwner = 'p:' .. attemptToken
+		if already then
+			-- If the child already holds permitID under a DIFFERENT parent binding (e.g.
+			-- parent reassigned P1 -> P2 or detached P1 -> none while this attempt stalled),
+			-- fail closed immediately instead of overwriting ownership or stranding P1!
+			if hasParent and (redis.call('ZSCORE', KEYS[4], permitID) == false) then
+				return {0, cur}
+			end
+			local savedParent = redis.call('GET', parentBindKey)
+			if (not hasParent) and savedParent and savedParent ~= '' and savedParent ~= '0' then
+				return {0, cur}
+			end
+			redis.call('ZADD', accLive, now, permitID)
+			redis.call('EXPIRE', accLive, liveTTL)
+			if hasParent then
+				redis.call('ZADD', KEYS[4], now, permitID)
+				redis.call('EXPIRE', KEYS[4], liveTTL)
+				redis.call('SET', parentBindKey, parentIDStr, 'EX', liveTTL)
+			end
+			-- Never allow a late/duplicate attempt to overwrite confirmed ownership.
+			local curOwner = redis.call('GET', ownerKey)
+			if curOwner ~= 'confirmed' then
+				redis.call('SET', ownerKey, provisionalOwner, 'EX', liveTTL)
+			else
+				redis.call('EXPIRE', ownerKey, liveTTL)
+			end
+			return {1, cur}
+		end
+
+		-- Belt-and-suspenders: never overwrite confirmed ownership in any insertion branch.
+		if redis.call('GET', ownerKey) == 'confirmed' then
+			return {0, cur}
+		end
+
+		if accMax <= 0 or cur >= accMax then
+			return {0, cur}
+		end
+		if hasParent then
+			local parentCur = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+			if parentMax <= 0 or parentCur >= parentMax then
+				return {0, cur}
+			end
+		end
+
+		redis.call('ZADD', accLive, now, permitID)
+		redis.call('EXPIRE', accLive, liveTTL)
+		if hasParent then
+			redis.call('ZADD', KEYS[4], now, permitID)
+			redis.call('EXPIRE', KEYS[4], liveTTL)
+			redis.call('SET', parentBindKey, parentIDStr, 'EX', liveTTL)
+		end
+		redis.call('SET', ownerKey, provisionalOwner, 'EX', liveTTL)
+		return {1, cur + 1}
+	`)
+
+	// confirmEdgeAccountPermitFencedScript promotes a provisional permit to confirmed
+	// ONLY if permitID is still live (unexpired) in all required ZSETs, atomically
+	// renewing live membership, parent binding TTL, and confirmed ownership.
+	// KEYS = [ownerKey, parentBindKey, accLive] OR [ownerKey, parentBindKey, accLive, parentLive]
+	// ARGV = [permitID, liveTTL, parentIDStr]
+	confirmEdgeAccountPermitFencedScript = redis.NewScript(`
+		redis.replicate_commands()
+		local ownerKey = KEYS[1]
+		local parentBindKey = KEYS[2]
+		local permitID = ARGV[1]
+		local liveTTL = tonumber(ARGV[2])
+		local parentIDStr = ARGV[3]
+		local now = tonumber(redis.call('TIME')[1])
+		local cutoff = now - liveTTL
+		for i = 3, #KEYS do
+			redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', cutoff)
+			if redis.call('ZSCORE', KEYS[i], permitID) == false then
+				return 0
+			end
+		end
+		for i = 3, #KEYS do
+			redis.call('ZADD', KEYS[i], now, permitID)
+			redis.call('EXPIRE', KEYS[i], liveTTL)
+		end
+		redis.call('SET', ownerKey, 'confirmed', 'EX', liveTTL)
+		if parentIDStr and parentIDStr ~= '' and parentIDStr ~= '0' then
+			redis.call('SET', parentBindKey, parentIDStr, 'EX', liveTTL)
+		end
+		return 1
+	`)
+
+	// refreshEdgeAccountPermitScript atomically prunes expired entries, verifies permitID
+	// is still live in all required ZSETs, renews all live ZSET timestamps/TTLs, AND
+	// renews the confirmed owner + parent binding keys in a single atomic Lua script.
+	// KEYS = [ownerKey, parentBindKey, accLive] OR [ownerKey, parentBindKey, accLive, parentLive]
+	// ARGV = [liveTTL, permitID, parentIDStr]
+	refreshEdgeAccountPermitScript = redis.NewScript(`
+		redis.replicate_commands()
+		local ownerKey = KEYS[1]
+		local parentBindKey = KEYS[2]
+		local liveTTL = tonumber(ARGV[1])
+		local permitID = ARGV[2]
+		local parentIDStr = ARGV[3]
+		local now = tonumber(redis.call('TIME')[1])
+		local cutoff = now - liveTTL
+		for i = 3, #KEYS do
+			redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', cutoff)
+			if redis.call('ZSCORE', KEYS[i], permitID) == false then
+				return 0
+			end
+		end
+		for i = 3, #KEYS do
+			redis.call('ZADD', KEYS[i], now, permitID)
+			redis.call('EXPIRE', KEYS[i], liveTTL)
+		end
+		redis.call('SET', ownerKey, 'confirmed', 'EX', liveTTL)
+		if parentIDStr and parentIDStr ~= '' and parentIDStr ~= '0' then
+			redis.call('SET', parentBindKey, parentIDStr, 'EX', liveTTL)
+		elseif redis.call('EXISTS', parentBindKey) == 1 then
+			redis.call('EXPIRE', parentBindKey, liveTTL)
+		end
+		return 1
+	`)
+
+	// releaseEdgeAccountPermitFencedScript releases permitID ONLY when ownerKey still
+	// holds the compensating attempt's provisional token ('p:' .. attemptToken), preventing
+	// stale or late-arriving compensation from evicting a confirmed or newer attempt's permit.
+	// Also removes any persisted parentBindKey membership atomically on token match.
+	// KEYS = [ownerKey, parentBindKey, accLive] OR [ownerKey, parentBindKey, accLive, parentLive]
+	// ARGV = [permitID, attemptToken, liveAccountSlotKeyPrefix]
+	releaseEdgeAccountPermitFencedScript = redis.NewScript(`
+		local ownerKey = KEYS[1]
+		local parentBindKey = KEYS[2]
+		local permitID = ARGV[1]
+		local attemptToken = ARGV[2]
+		local livePrefix = ARGV[3]
+		if redis.call('GET', ownerKey) ~= ('p:' .. attemptToken) then
+			return 0
+		end
+		local savedParent = redis.call('GET', parentBindKey)
+		redis.call('DEL', ownerKey, parentBindKey)
+		redis.call('ZREM', KEYS[3], permitID)
+		if #KEYS >= 4 then
+			redis.call('ZREM', KEYS[4], permitID)
+		end
+		if savedParent and savedParent ~= '' and savedParent ~= '0' then
+			redis.call('ZREM', livePrefix .. savedParent, permitID)
+		end
+		return 1
+	`)
+
+	// releaseEdgeAccountPermitScript atomically releases permitID from accLive, any
+	// caller-supplied parentLive, AND any originally-acquired parent recorded in
+	// parentBindKey (preventing orphaned parent slots if account parent moved P1 -> P2
+	// or SQL lookup failed between an ambiguous acquire and abandonment cleanup).
+	// KEYS = [ownerKey, parentBindKey, accLive] OR [ownerKey, parentBindKey, accLive, reqParentLive]
+	// ARGV = [permitID, liveAccountSlotKeyPrefix]
+	releaseEdgeAccountPermitScript = redis.NewScript(`
+		local ownerKey = KEYS[1]
+		local parentBindKey = KEYS[2]
+		local permitID = ARGV[1]
+		local livePrefix = ARGV[2]
+		local savedParent = redis.call('GET', parentBindKey)
+		redis.call('DEL', ownerKey, parentBindKey)
+		for i = 3, #KEYS do
+			redis.call('ZREM', KEYS[i], permitID)
+		end
+		if savedParent and savedParent ~= '' and savedParent ~= '0' then
+			redis.call('ZREM', livePrefix .. savedParent, permitID)
+		end
+		return 1
+	`)
+
 	// trackSlotScript 记录 stats-only 槽位，不做并发上限判断。
 	// KEYS[1] = 有序集合键
 	// ARGV[1] = TTL（秒）
@@ -1316,15 +1518,119 @@ func (c *concurrencyCache) RefreshEdgeAccountPermit(
 	if ttlSeconds <= 0 {
 		ttlSeconds = liveLeaseTTLSeconds
 	}
-	keys := []string{liveAccountSlotKey(accountID)}
+	keys := []string{edgePermitOwnerKey(permitID), edgePermitParentKey(permitID), liveAccountSlotKey(accountID)}
+	parentIDStr := ""
 	if parentAccountID > 0 && parentAccountID != accountID {
 		keys = append(keys, liveAccountSlotKey(parentAccountID))
+		parentIDStr = strconv.FormatInt(parentAccountID, 10)
 	}
-	res, err := refreshLiveLeaseScript.Run(ctx, c.rdb, keys, ttlSeconds, permitID).Int()
+	res, err := refreshEdgeAccountPermitScript.Run(ctx, c.rdb, keys, ttlSeconds, permitID, parentIDStr).Int()
 	if err != nil {
 		return false, err
 	}
 	return res == 1, nil
+}
+
+func edgePermitOwnerKey(permitID string) string {
+	return "edge:permit:owner:" + permitID
+}
+
+func edgePermitParentKey(permitID string) string {
+	return "edge:permit:parent:" + permitID
+}
+
+func (c *concurrencyCache) AcquireEdgeAccountPermitFenced(
+	ctx context.Context,
+	accountID int64,
+	maxConcurrency int,
+	parentAccountID int64,
+	parentMaxConcurrency int,
+	permitID string,
+	attemptToken string,
+	ttlSeconds int,
+) (bool, int, error) {
+	if c == nil || c.rdb == nil {
+		return false, 0, errors.New("redis concurrency cache unavailable")
+	}
+	if accountID <= 0 || permitID == "" || attemptToken == "" {
+		return false, 0, nil
+	}
+	if ttlSeconds <= 0 {
+		ttlSeconds = liveLeaseTTLSeconds
+	}
+	keys := []string{accountSlotKey(accountID), liveAccountSlotKey(accountID)}
+	parentIDStr := ""
+	if parentAccountID > 0 && parentAccountID != accountID {
+		keys = append(keys, accountSlotKey(parentAccountID), liveAccountSlotKey(parentAccountID))
+		parentIDStr = strconv.FormatInt(parentAccountID, 10)
+	}
+	keys = append(keys, edgePermitOwnerKey(permitID), edgePermitParentKey(permitID))
+	vals, err := acquireEdgeAccountPermitFencedScript.Run(
+		ctx,
+		c.rdb,
+		keys,
+		maxConcurrency,
+		parentMaxConcurrency,
+		c.slotTTLSeconds,
+		ttlSeconds,
+		permitID,
+		attemptToken,
+		parentIDStr,
+	).Int64Slice()
+	if err != nil {
+		return false, 0, err
+	}
+	if len(vals) < 2 {
+		return false, 0, errors.New("unexpected redis edge permit script result")
+	}
+	return vals[0] == 1, int(vals[1]), nil
+}
+
+func (c *concurrencyCache) ConfirmEdgeAccountPermitFenced(
+	ctx context.Context,
+	accountID int64,
+	parentAccountID int64,
+	permitID string,
+	ttlSeconds int,
+) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("redis concurrency cache unavailable")
+	}
+	if accountID <= 0 || permitID == "" {
+		return false, nil
+	}
+	if ttlSeconds <= 0 {
+		ttlSeconds = liveLeaseTTLSeconds
+	}
+	keys := []string{edgePermitOwnerKey(permitID), edgePermitParentKey(permitID), liveAccountSlotKey(accountID)}
+	parentIDStr := ""
+	if parentAccountID > 0 && parentAccountID != accountID {
+		keys = append(keys, liveAccountSlotKey(parentAccountID))
+		parentIDStr = strconv.FormatInt(parentAccountID, 10)
+	}
+	res, err := confirmEdgeAccountPermitFencedScript.Run(ctx, c.rdb, keys, permitID, ttlSeconds, parentIDStr).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseEdgeAccountPermitFenced(
+	ctx context.Context,
+	accountID int64,
+	parentAccountID int64,
+	permitID string,
+	attemptToken string,
+) error {
+	if c == nil || c.rdb == nil || accountID <= 0 || permitID == "" || attemptToken == "" {
+		return nil
+	}
+	keys := []string{edgePermitOwnerKey(permitID), edgePermitParentKey(permitID), liveAccountSlotKey(accountID)}
+	if parentAccountID > 0 && parentAccountID != accountID {
+		keys = append(keys, liveAccountSlotKey(parentAccountID))
+	}
+	_, err := releaseEdgeAccountPermitFencedScript.Run(ctx, c.rdb, keys, permitID, attemptToken, liveAccountSlotKeyPrefix).Int()
+	return err
 }
 
 func (c *concurrencyCache) ReleaseEdgeAccountPermit(
@@ -1336,12 +1642,11 @@ func (c *concurrencyCache) ReleaseEdgeAccountPermit(
 	if c == nil || c.rdb == nil || accountID <= 0 || permitID == "" {
 		return nil
 	}
-	pipe := c.rdb.TxPipeline()
-	pipe.ZRem(ctx, liveAccountSlotKey(accountID), permitID)
+	keys := []string{edgePermitOwnerKey(permitID), edgePermitParentKey(permitID), liveAccountSlotKey(accountID)}
 	if parentAccountID > 0 && parentAccountID != accountID {
-		pipe.ZRem(ctx, liveAccountSlotKey(parentAccountID), permitID)
+		keys = append(keys, liveAccountSlotKey(parentAccountID))
 	}
-	_, err := pipe.Exec(ctx)
+	_, err := releaseEdgeAccountPermitScript.Run(ctx, c.rdb, keys, permitID, liveAccountSlotKeyPrefix).Int()
 	return err
 }
 

@@ -21,6 +21,9 @@ pub const DEFAULT_GRANT_SLICE_BYTES: i64 = 16 * 1024 * 1024;
 pub const DEFAULT_GRANT_LOW_WATERMARK: i64 = 4 * 1024 * 1024;
 pub const DEFAULT_PRE_DEBIT_CHUNK_SIZE: i64 = 32 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 256;
+pub const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DEFAULT_STREAM_DOWNSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -54,6 +57,12 @@ pub struct Config {
     pub wal_dir: String,
     #[serde(default, deserialize_with = "deserialize_go_duration_opt")]
     pub heartbeat_interval: Option<Duration>,
+    #[serde(default, deserialize_with = "deserialize_go_duration_opt")]
+    pub upstream_response_header_timeout: Option<Duration>,
+    #[serde(default, deserialize_with = "deserialize_go_duration_opt")]
+    pub stream_upstream_idle_timeout: Option<Duration>,
+    #[serde(default, deserialize_with = "deserialize_go_duration_opt")]
+    pub stream_downstream_write_timeout: Option<Duration>,
     #[serde(default)]
     pub grant_slice_bytes: i64,
     #[serde(default)]
@@ -118,6 +127,24 @@ impl Config {
         self.heartbeat_interval
             .filter(|d| !d.is_zero())
             .unwrap_or_else(|| Duration::from_secs(15))
+    }
+
+    pub fn upstream_response_header_timeout(&self) -> Duration {
+        self.upstream_response_header_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT)
+    }
+
+    pub fn stream_upstream_idle_timeout(&self) -> Duration {
+        self.stream_upstream_idle_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_STREAM_UPSTREAM_IDLE_TIMEOUT)
+    }
+
+    pub fn stream_downstream_write_timeout(&self) -> Duration {
+        self.stream_downstream_write_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_STREAM_DOWNSTREAM_WRITE_TIMEOUT)
     }
 
     pub fn has_role(&self, role: &str) -> bool {
@@ -211,15 +238,17 @@ fn decode_flexible_bytes(raw: &str) -> Result<Vec<u8>> {
     if s.is_empty() {
         bail!("empty key material");
     }
-    for dec in [
+    if let Some(bytes) = [
         URL_SAFE_NO_PAD.decode(s),
         URL_SAFE.decode(s),
         STANDARD.decode(s),
         hex::decode(s).map_err(|_| base64::DecodeError::InvalidByte(0, 0)),
-    ] {
-        if let Ok(bytes) = dec {
-            return Ok(bytes);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    {
+        return Ok(bytes);
     }
     Err(anyhow!("unsupported key encoding (expected base64url, base64, or hex)"))
 }

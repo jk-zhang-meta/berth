@@ -2,9 +2,11 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -355,6 +357,14 @@ func (h *BerthEdgeHandler) GetLeaseStatus(c *gin.Context) {
 	}
 	status, err := h.leaseStatus.GetLeaseStatus(c.Request.Context(), userID, apiKeyID, leaseID)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			c.AbortWithStatus(499)
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			response.ErrorWithDetails(c, http.StatusGatewayTimeout, "Lease status request timed out", "EDGE_LEASE_STATUS_TIMEOUT", nil)
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -613,10 +623,12 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 	}
 	osName, archName := service.ParseEdgeArchPair(upd.AgentArch)
 	edgeRelease, _, _ := service.LookupEdgeRelease(service.ResolveEdgeReleaseDir(), osName, archName)
-	probeTargets, _ := h.zones.ProbeTargetsForNode(c.Request.Context(), nodeID)
-	peerPubKeys := make(map[int64]string)
-	peerRoles := make(map[int64][]string)
+	probeTargets, probeErr := h.zones.ProbeTargetsForNode(c.Request.Context(), nodeID)
+	var peerPubKeys map[int64]string
+	var peerRoles map[int64][]string
 	if allNodes, lErr := h.zones.ListNodes(c.Request.Context()); lErr == nil {
+		peerPubKeys = make(map[int64]string, len(allNodes))
+		peerRoles = make(map[int64][]string, len(allNodes))
 		for _, n := range allNodes {
 			if n.Status == service.EdgeNodeStatusSuspended {
 				continue
@@ -630,15 +642,21 @@ func (h *BerthEdgeHandler) EdgeHeartbeat(c *gin.Context) {
 				peerRoles[n.ID] = rolesCopy
 			}
 		}
+	} else {
+		log.Printf("Berth: heartbeat ListNodes failed for node %d (omitting peer topology to preserve live tunnels): %v", nodeID, lErr)
 	}
 	payload := gin.H{
 		"node":                node,
 		"revocation_snapshot": snap,
 		"central_pubkey":      h.leases.PublicKeyBase64(),
-		"probe_targets":       probeTargets,
-		"peer_public_keys":    peerPubKeys,
-		"peer_roles":          peerRoles,
 		"grant_limits":        grantLimits,
+	}
+	if probeErr == nil && peerPubKeys != nil {
+		payload["probe_targets"] = probeTargets
+	}
+	if peerPubKeys != nil {
+		payload["peer_public_keys"] = peerPubKeys
+		payload["peer_roles"] = peerRoles
 	}
 	if edgeRelease != nil {
 		payload["edge_release"] = edgeRelease
@@ -908,12 +926,20 @@ func (h *BerthEdgeHandler) EdgeUsageOutbox(c *gin.Context) {
 		response.BadRequest(c, "Invalid outbox batch")
 		return
 	}
-	acked, err := h.leases.IngestUsageOutbox(c.Request.Context(), nodeID, body.Receipts)
-	if err != nil {
+	acked, rejected, err := h.leases.IngestUsageOutboxDetailed(c.Request.Context(), nodeID, body.Receipts)
+	if len(acked) == 0 && len(rejected) == 0 && err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, gin.H{"acked_receipt_ids": acked})
+	payload := gin.H{"acked_receipt_ids": acked}
+	if len(rejected) > 0 {
+		payload["rejected_receipt_ids"] = rejected
+	}
+	if err != nil {
+		log.Printf("Berth: usage outbox partial ingest failure for node %d (acked=%d rejected=%d): %v", nodeID, len(acked), len(rejected), err)
+		payload["partial_error"] = "usage_outbox_partial_failure"
+	}
+	response.Success(c, payload)
 }
 
 func (h *BerthEdgeHandler) EdgeFailover(c *gin.Context) {
@@ -950,17 +976,23 @@ func (h *BerthEdgeHandler) EdgeListOAuthTasks(c *gin.Context) {
 	if !ok {
 		return
 	}
+	claimLimit := 0
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			claimLimit = n
+		}
+	}
 	if rawWait := strings.TrimSpace(c.Query("wait")); rawWait != "" {
 		if secs, err := strconv.Atoi(rawWait); err == nil && secs > 0 {
 			if secs > 25 {
 				secs = 25
 			}
-			tasks := h.leases.WaitPendingOAuthTasks(c.Request.Context(), nodeID, time.Duration(secs)*time.Second)
+			tasks := h.leases.WaitPendingOAuthTasksWithLimit(c.Request.Context(), nodeID, time.Duration(secs)*time.Second, claimLimit)
 			response.Success(c, gin.H{"tasks": tasks})
 			return
 		}
 	}
-	tasks := h.leases.ListPendingOAuthTasksForNode(c.Request.Context(), nodeID)
+	tasks := h.leases.ListPendingOAuthTasksForNodeWithLimit(c.Request.Context(), nodeID, claimLimit)
 	response.Success(c, gin.H{"tasks": tasks})
 }
 
@@ -997,6 +1029,9 @@ func (h *BerthEdgeHandler) EdgeCompleteOAuthTask(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if task != nil && task.CompletionOutcome == "expired_late" {
+		log.Printf("Berth: late OAuth task completion arrived after timeout node=%d task=%s status=%d (reconciliation may be required)", nodeID, taskID, body.StatusCode)
 	}
 	response.Success(c, task)
 }

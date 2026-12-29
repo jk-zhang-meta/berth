@@ -614,32 +614,32 @@ fn prepare_anthropic_oauth_http(
         .and_then(normalize_arch_stainless);
     if !body.is_empty() && method == Method::POST {
         let mut raw = body.to_vec();
-        if let Some(c) = cage {
-            if !c.claude_device_id.is_empty() || !c.claude_account_uuid.is_empty() {
-                let slot_device_id = derive_slot_claude_device_id(
-                    &c.claude_device_id,
-                    Some(c),
-                    effective_claude_os,
-                    effective_claude_arch,
-                );
-                let (patched, synced_session) = rewrite_claude_metadata_user_id_surgical(
-                    &raw,
-                    &slot_device_id,
-                    &c.claude_account_uuid,
-                    claims.api_key_id,
-                    claims.account_id,
-                )?;
-                if let Some(new_raw) = patched {
-                    raw = new_raw;
+        if let Some(c) = cage
+            && (!c.claude_device_id.is_empty() || !c.claude_account_uuid.is_empty())
+        {
+            let slot_device_id = derive_slot_claude_device_id(
+                &c.claude_device_id,
+                Some(c),
+                effective_claude_os,
+                effective_claude_arch,
+            );
+            let (patched, synced_session) = rewrite_claude_metadata_user_id_surgical(
+                &raw,
+                &slot_device_id,
+                &c.claude_account_uuid,
+                claims.api_key_id,
+                claims.account_id,
+            )?;
+            if let Some(new_raw) = patched {
+                raw = new_raw;
+            }
+            if let Some(sid) = synced_session {
+                if dst.contains_key("x-claude-code-session-id") {
+                    insert_header_str(&mut dst, "x-claude-code-session-id", &sid);
                 }
-                if let Some(sid) = synced_session {
-                    if dst.contains_key("x-claude-code-session-id") {
-                        insert_header_str(&mut dst, "x-claude-code-session-id", &sid);
-                    }
-                } else {
-                    // Never forward an un-isolated client session header when body had no session_id.
-                    dst.remove("x-claude-code-session-id");
-                }
+            } else {
+                // Never forward an un-isolated client session header when body had no session_id.
+                dst.remove("x-claude-code-session-id");
             }
         }
         if let Some(new_raw) = sync_claude_billing_header_surgical(&raw, &effective_ver) {
@@ -956,34 +956,37 @@ fn prepare_openai_codex_oauth_http(
             dst.remove("x-codex-turn-metadata");
         }
     }
-    if fp_mode != "off" {
-        if let Some(ref iid) = slot_install_id {
-            insert_header_str(&mut dst, "x-codex-installation-id", iid);
-            let exec_sandbox = codex_sandbox_for_os(effective_codex_os.unwrap_or(&codex_os));
-            if dst.contains_key("x-codex-turn-metadata") {
-                let rewritten = dst
-                    .get("x-codex-turn-metadata")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|raw_tm| rewrite_codex_turn_metadata_json(raw_tm, iid, exec_sandbox));
-                if let Some(rewritten_tm) = rewritten {
-                    insert_header_str(&mut dst, "x-codex-turn-metadata", &rewritten_tm);
-                } else {
-                    dst.remove("x-codex-turn-metadata");
-                }
+    if fp_mode != "off"
+        && let Some(ref iid) = slot_install_id
+    {
+        insert_header_str(&mut dst, "x-codex-installation-id", iid);
+        let exec_sandbox = codex_sandbox_for_os(effective_codex_os.unwrap_or(&codex_os));
+        if dst.contains_key("x-codex-turn-metadata") {
+            let rewritten = dst
+                .get("x-codex-turn-metadata")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw_tm| rewrite_codex_turn_metadata_json(raw_tm, iid, exec_sandbox));
+            if let Some(rewritten_tm) = rewritten {
+                insert_header_str(&mut dst, "x-codex-turn-metadata", &rewritten_tm);
+            } else {
+                dst.remove("x-codex-turn-metadata");
             }
-            if !body.is_empty() && method == Method::POST {
-                if let Some(patched) =
-                    rewrite_codex_body_client_metadata_surgical(&body, iid, exec_sandbox)?
-                {
-                    body = Bytes::from(patched);
-                }
-            }
+        }
+        if !body.is_empty()
+            && method == Method::POST
+            && let Some(patched) =
+                rewrite_codex_body_client_metadata_surgical(&body, iid, exec_sandbox)?
+        {
+            body = Bytes::from(patched);
         }
     }
-    if !body.is_empty() && method == Method::POST && up_url.contains("/responses") && !is_compact {
-        if let Some(with_store) = ensure_json_store_false_surgical(&body) {
-            body = Bytes::from(with_store);
-        }
+    if !body.is_empty()
+        && method == Method::POST
+        && up_url.contains("/responses")
+        && !is_compact
+        && let Some(with_store) = ensure_json_store_false_surgical(&body)
+    {
+        body = Bytes::from(with_store);
     }
 
     // Apply trusted Central credentials LAST (Authorization, Chatgpt-Account-Id, x-openai-fedramp).
@@ -1071,29 +1074,28 @@ fn prepare_antigravity_oauth_http(
     }
 
     // 2) POST /v1beta/models/<model>:streamGenerateContent or :generateContent
-    if method == Method::POST {
-        if let Some((model, action)) = parse_gemini_model_action(path) {
-            if action == "streamGenerateContent" || action == "generateContent" {
-                let is_stream = action == "streamGenerateContent";
-                let target_url = if is_stream {
-                    format!("{origin}/v1internal:streamGenerateContent?alt=sse")
-                } else {
-                    format!("{origin}/v1internal:generateContent")
-                };
-                let wrapped = wrap_gemini_body_for_v1internal(&body, &model, project_id)?;
-                return Ok(PreparedUpstreamRequest {
-                    method: Method::POST,
-                    url: target_url,
-                    headers: dst,
-                    body: Bytes::from(wrapped),
-                    agy_bridge: if is_stream {
-                        AntigravityBridgeMode::StreamGenerate
-                    } else {
-                        AntigravityBridgeMode::UnaryGenerate
-                    },
-                });
-            }
-        }
+    if method == Method::POST
+        && let Some((model, action)) = parse_gemini_model_action(path)
+        && (action == "streamGenerateContent" || action == "generateContent")
+    {
+        let is_stream = action == "streamGenerateContent";
+        let target_url = if is_stream {
+            format!("{origin}/v1internal:streamGenerateContent?alt=sse")
+        } else {
+            format!("{origin}/v1internal:generateContent")
+        };
+        let wrapped = wrap_gemini_body_for_v1internal(&body, &model, project_id)?;
+        return Ok(PreparedUpstreamRequest {
+            method: Method::POST,
+            url: target_url,
+            headers: dst,
+            body: Bytes::from(wrapped),
+            agy_bridge: if is_stream {
+                AntigravityBridgeMode::StreamGenerate
+            } else {
+                AntigravityBridgeMode::UnaryGenerate
+            },
+        });
     }
 
     // Direct /v1internal:* passthrough with hardened headers & strict JSON object validation.
@@ -1311,14 +1313,12 @@ pub fn transform_v1internal_models_response(raw: &[u8]) -> Vec<u8> {
 
 /// Unwraps unary `/v1internal:generateContent` `{"response": <gemini>}` -> `<gemini>`.
 pub fn unwrap_v1internal_unary_response(raw: &[u8]) -> Vec<u8> {
-    if let Ok(mut val) = serde_json::from_slice::<Value>(raw) {
-        if let Some(inner) = val.get_mut("response").map(Value::take) {
-            if !inner.is_null() {
-                if let Ok(out) = serde_json::to_vec(&inner) {
-                    return out;
-                }
-            }
-        }
+    if let Ok(mut val) = serde_json::from_slice::<Value>(raw)
+        && let Some(inner) = val.get_mut("response").map(Value::take)
+        && !inner.is_null()
+        && let Ok(out) = serde_json::to_vec(&inner)
+    {
+        return out;
     }
     raw.to_vec()
 }
@@ -1359,21 +1359,18 @@ impl AntigravitySseUnwrapper {
             .unwrap_or(line);
         if let Some(rest) = core.strip_prefix(b"data:") {
             let trimmed = rest.trim_ascii();
-            if trimmed.starts_with(b"{") {
-                if let Ok(mut val) = serde_json::from_slice::<Value>(trimmed) {
-                    if let Some(inner) = val.get_mut("response").map(Value::take) {
-                        if !inner.is_null() {
-                            if let Ok(unwrapped) = serde_json::to_vec(&inner) {
-                                out.extend_from_slice(b"data: ");
-                                out.extend_from_slice(&unwrapped);
-                                if ends_lf {
-                                    out.push(b'\n');
-                                }
-                                return;
-                            }
-                        }
-                    }
+            if trimmed.starts_with(b"{")
+                && let Ok(mut val) = serde_json::from_slice::<Value>(trimmed)
+                && let Some(inner) = val.get_mut("response").map(Value::take)
+                && !inner.is_null()
+                && let Ok(unwrapped) = serde_json::to_vec(&inner)
+            {
+                out.extend_from_slice(b"data: ");
+                out.extend_from_slice(&unwrapped);
+                if ends_lf {
+                    out.push(b'\n');
                 }
+                return;
             }
         }
         out.extend_from_slice(core);
@@ -1442,16 +1439,16 @@ fn wrap_gemini_body_for_v1internal(
 fn derive_antigravity_session_id(req_obj: &Map<String, Value>) -> String {
     if let Some(contents) = req_obj.get("contents").and_then(Value::as_array) {
         for item in contents {
-            if item.get("role").and_then(Value::as_str) == Some("user") {
-                if let Some(parts) = item.get("parts").and_then(Value::as_array) {
-                    for p in parts {
-                        if let Some(text) = p.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                let sum = Sha256::digest(text.as_bytes());
-                                let n = u64::from_be_bytes(sum[0..8].try_into().unwrap()) & 0x7FFF_FFFF_FFFF_FFFF;
-                                return format!("-{n}");
-                            }
-                        }
+            if item.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(parts) = item.get("parts").and_then(Value::as_array)
+            {
+                for p in parts {
+                    if let Some(text) = p.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        let sum = Sha256::digest(text.as_bytes());
+                        let n = u64::from_be_bytes(sum[0..8].try_into().unwrap()) & 0x7FFF_FFFF_FFFF_FFFF;
+                        return format!("-{n}");
                     }
                 }
             }
@@ -1708,10 +1705,10 @@ fn extract_first_claude_user_text(body: &[u8]) -> Option<String> {
         }
         if let Some(arr) = msg.get("content").and_then(Value::as_array) {
             for blk in arr {
-                if blk.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(t) = blk.get("text").and_then(Value::as_str) {
-                        return Some(t.to_string());
-                    }
+                if blk.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = blk.get("text").and_then(Value::as_str)
+                {
+                    return Some(t.to_string());
                 }
             }
         }
@@ -2049,10 +2046,10 @@ fn rewrite_codex_turn_metadata_json(
             );
         }
     }
-    if let Some(an) = obj.get("agent_name").and_then(Value::as_str) {
-        if an.starts_with('/') || an.contains('\\') || an.contains(":\\") {
-            obj.remove("agent_name");
-        }
+    if let Some(an) = obj.get("agent_name").and_then(Value::as_str)
+        && (an.starts_with('/') || an.contains('\\') || an.contains(":\\"))
+    {
+        obj.remove("agent_name");
     }
     serde_json::to_string(&Value::Object(obj)).ok()
 }
@@ -2421,10 +2418,10 @@ fn max_semver(candidates: &[&str]) -> String {
     let mut best: Option<((u64, u64, u64), &str)> = None;
     for &raw in candidates {
         let s = raw.trim();
-        if let Some(t) = parse_semver_tuple(s) {
-            if best.map_or(true, |(bt, _)| t > bt) {
-                best = Some((t, s));
-            }
+        if let Some(t) = parse_semver_tuple(s)
+            && best.is_none_or(|(bt, _)| t > bt)
+        {
+            best = Some((t, s));
         }
     }
     best.map(|(_, s)| s.to_string()).unwrap_or_default()

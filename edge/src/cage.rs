@@ -349,6 +349,11 @@ fn build_boring_connector(
 pub enum UpstreamError {
     #[error(transparent)]
     Ssrf(#[from] SsrfError),
+    #[error("landing cage: ws upgrade rejected with status {status}")]
+    WsRejected {
+        status: u16,
+        retry_after: Option<String>,
+    },
     #[error("landing cage: {0}")]
     Http(String),
 }
@@ -762,40 +767,41 @@ impl LandingCageExecutor {
             };
 
             let status = resp.status();
-            if follow_redirects && status.is_redirection() {
-                if let Some(loc) = resp.headers().get(http::header::LOCATION) {
-                    if redirects == max_hops {
-                        return Err(UpstreamError::Http("too many upstream redirects".into()));
-                    }
-                    let loc_str = loc
-                        .to_str()
-                        .map_err(|_| UpstreamError::Http("non-utf8 redirect Location".into()))?;
-                    let next_url = parsed
-                        .join(loc_str)
-                        .map_err(|e| UpstreamError::Http(format!("bad redirect url: {e}")))?;
-                    let (next_host, next_port, _) =
-                        self.guard.validate_http_url(next_url.as_str())?;
-                    let next_origin = (next_url.scheme().to_ascii_lowercase(), next_host, next_port);
-                    if carries_secrets && initial_origin.as_ref() != Some(&next_origin) {
-                        return Err(UpstreamError::Http(format!(
-                            "blocked cross-origin redirect for credential-bearing request to {}:{}",
-                            next_origin.1, next_origin.2
-                        )));
-                    }
-                    cur_url = next_url.to_string();
-                    if matches!(
-                        status,
-                        http::StatusCode::MOVED_PERMANENTLY
-                            | http::StatusCode::FOUND
-                            | http::StatusCode::SEE_OTHER
-                    ) && cur_method != Method::GET
-                        && cur_method != Method::HEAD
-                    {
-                        cur_method = Method::GET;
-                        cur_body = Bytes::new();
-                    }
-                    continue;
+            if follow_redirects
+                && status.is_redirection()
+                && let Some(loc) = resp.headers().get(http::header::LOCATION)
+            {
+                if redirects == max_hops {
+                    return Err(UpstreamError::Http("too many upstream redirects".into()));
                 }
+                let loc_str = loc
+                    .to_str()
+                    .map_err(|_| UpstreamError::Http("non-utf8 redirect Location".into()))?;
+                let next_url = parsed
+                    .join(loc_str)
+                    .map_err(|e| UpstreamError::Http(format!("bad redirect url: {e}")))?;
+                let (next_host, next_port, _) =
+                    self.guard.validate_http_url(next_url.as_str())?;
+                let next_origin = (next_url.scheme().to_ascii_lowercase(), next_host, next_port);
+                if carries_secrets && initial_origin.as_ref() != Some(&next_origin) {
+                    return Err(UpstreamError::Http(format!(
+                        "blocked cross-origin redirect for credential-bearing request to {}:{}",
+                        next_origin.1, next_origin.2
+                    )));
+                }
+                cur_url = next_url.to_string();
+                if matches!(
+                    status,
+                    http::StatusCode::MOVED_PERMANENTLY
+                        | http::StatusCode::FOUND
+                        | http::StatusCode::SEE_OTHER
+                ) && cur_method != Method::GET
+                    && cur_method != Method::HEAD
+                {
+                    cur_method = Method::GET;
+                    cur_body = Bytes::new();
+                }
+                continue;
             }
             return Ok(resp);
         }
@@ -1043,43 +1049,43 @@ impl LandingCageExecutor {
                     send_oauth_http1_owned(tcp, req_h1, header_order, &submitted).await?
                 };
 
-                if follow_redirects && (300..400).contains(&result.status) {
-                    if let Some(loc_str) = result
+                if follow_redirects
+                    && (300..400).contains(&result.status)
+                    && let Some(loc_str) = result
                         .headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                         .and_then(|(_, vals)| vals.first())
-                    {
-                        if redirects == max_hops {
-                            return Err(OAuthHttpError::PostSend(
-                                "too many upstream redirects".into(),
-                            ));
-                        }
-                        let next_url = parsed
-                            .join(loc_str)
-                            .map_err(|e| OAuthHttpError::PostSend(format!("bad redirect url: {e}")))?;
-                        let (next_host, next_port, _) = self
-                            .guard
-                            .validate_http_url(next_url.as_str())
-                            .map_err(|e| OAuthHttpError::PostSend(e.to_string()))?;
-                        let next_origin =
-                            (next_url.scheme().to_ascii_lowercase(), next_host, next_port);
-                        if carries_secrets && initial_origin.as_ref() != Some(&next_origin) {
-                            return Err(OAuthHttpError::PostSend(format!(
-                                "blocked cross-origin redirect for credential-bearing request to {}:{}",
-                                next_origin.1, next_origin.2
-                            )));
-                        }
-                        cur_url = next_url.to_string();
-                        if matches!(result.status, 301 | 302 | 303)
-                            && cur_method != Method::GET
-                            && cur_method != Method::HEAD
-                        {
-                            cur_method = Method::GET;
-                            cur_body = Bytes::new();
-                        }
-                        continue;
+                {
+                    if redirects == max_hops {
+                        return Err(OAuthHttpError::PostSend(
+                            "too many upstream redirects".into(),
+                        ));
                     }
+                    let next_url = parsed
+                        .join(loc_str)
+                        .map_err(|e| OAuthHttpError::PostSend(format!("bad redirect url: {e}")))?;
+                    let (next_host, next_port, _) = self
+                        .guard
+                        .validate_http_url(next_url.as_str())
+                        .map_err(|e| OAuthHttpError::PostSend(e.to_string()))?;
+                    let next_origin =
+                        (next_url.scheme().to_ascii_lowercase(), next_host, next_port);
+                    if carries_secrets && initial_origin.as_ref() != Some(&next_origin) {
+                        return Err(OAuthHttpError::PostSend(format!(
+                            "blocked cross-origin redirect for credential-bearing request to {}:{}",
+                            next_origin.1, next_origin.2
+                        )));
+                    }
+                    cur_url = next_url.to_string();
+                    if matches!(result.status, 301..=303)
+                        && cur_method != Method::GET
+                        && cur_method != Method::HEAD
+                    {
+                        cur_method = Method::GET;
+                        cur_body = Bytes::new();
+                    }
+                    continue;
                 }
                 return Ok(result);
             }
@@ -1175,14 +1181,13 @@ impl LandingCageExecutor {
         }
         for (k, v) in headers {
             let lk = k.as_str().to_ascii_lowercase();
-            if lk == "host"
+            if (lk == "host"
                 || lk == "upgrade"
                 || lk == "connection"
-                || lk.starts_with("sec-websocket-")
+                || lk.starts_with("sec-websocket-"))
+                && lk != "sec-websocket-protocol"
             {
-                if lk != "sec-websocket-protocol" {
-                    continue;
-                }
+                continue;
             }
             if let Ok(vs) = v.to_str() {
                 req.push_str(&format!("{}: {vs}\r\n", k.as_str()));
@@ -1191,7 +1196,7 @@ impl LandingCageExecutor {
         req.push_str("\r\n");
 
         let mut br = BufReader::new(stream);
-        let (status_code, accept_hdr, selected_proto) = tokio::time::timeout(
+        let (status_code, accept_hdr, selected_proto, retry_after) = tokio::time::timeout(
             handshake_timeout,
             async {
                 br.get_mut()
@@ -1215,6 +1220,7 @@ impl LandingCageExecutor {
                     .unwrap_or(0);
                 let mut accept_hdr = String::new();
                 let mut selected_proto: Option<String> = None;
+                let mut retry_after: Option<String> = None;
                 let mut header_count = 0usize;
                 loop {
                     let Some(line) = read_bounded_line(&mut br, MAX_WS_HEADER_LINE_BYTES).await?
@@ -1239,15 +1245,26 @@ impl LandingCageExecutor {
                             if !proto.is_empty() {
                                 selected_proto = Some(proto.to_string());
                             }
+                        } else if kt.eq_ignore_ascii_case("retry-after") {
+                            let ra = v.trim();
+                            if !ra.is_empty() {
+                                retry_after = Some(ra.to_string());
+                            }
                         }
                     }
                 }
-                Ok::<_, UpstreamError>((status_code, accept_hdr, selected_proto))
+                Ok::<_, UpstreamError>((status_code, accept_hdr, selected_proto, retry_after))
             },
         )
         .await
         .map_err(|_| UpstreamError::Http("ws handshake timed out".into()))??;
         if status_code != 101 {
+            if (400..600).contains(&status_code) {
+                return Err(UpstreamError::WsRejected {
+                    status: status_code,
+                    retry_after,
+                });
+            }
             return Err(UpstreamError::Http(format!(
                 "upstream ws upgrade rejected with status {status_code}"
             )));
@@ -1728,28 +1745,26 @@ impl<IO> OrderedH1RequestIo<IO> {
     where
         IO: AsyncWrite + Unpin,
     {
-        loop {
-            match &mut self.state {
-                OrderedH1WriteState::FlushingHead { out, written } => {
-                    while *written < out.len() {
-                        match Pin::new(&mut self.inner).poll_write(cx, &out[*written..]) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Ok(0)) => {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "ordered h1: write zero flushing request head",
-                                )));
-                            }
-                            Poll::Ready(Ok(n)) => *written += n,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        match &mut self.state {
+            OrderedH1WriteState::FlushingHead { out, written } => {
+                while *written < out.len() {
+                    match Pin::new(&mut self.inner).poll_write(cx, &out[*written..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "ordered h1: write zero flushing request head",
+                            )));
                         }
+                        Poll::Ready(Ok(n)) => *written += n,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     }
-                    self.state = OrderedH1WriteState::Passthrough;
-                    return Poll::Ready(Ok(()));
                 }
-                OrderedH1WriteState::Passthrough | OrderedH1WriteState::BufferingHead { .. } => {
-                    return Poll::Ready(Ok(()));
-                }
+                self.state = OrderedH1WriteState::Passthrough;
+                Poll::Ready(Ok(()))
+            }
+            OrderedH1WriteState::Passthrough | OrderedH1WriteState::BufferingHead { .. } => {
+                Poll::Ready(Ok(()))
             }
         }
     }
@@ -2291,22 +2306,22 @@ pub fn apply_credential_headers(dst: &mut HeaderMap, headers: &HashMap<String, S
         let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
             continue;
         };
-        if k.eq_ignore_ascii_case("anthropic-beta") {
-            if let Some(existing) = dst.get(&name).and_then(|hv| hv.to_str().ok()) {
-                let existing = existing.trim();
-                if !existing.is_empty() {
-                    let mut merged: Vec<String> = Vec::new();
-                    for tok in existing.split(',').chain(v.split(',')) {
-                        let t = tok.trim();
-                        if !t.is_empty() && !merged.iter().any(|m| m == t) {
-                            merged.push(t.to_string());
-                        }
+        if k.eq_ignore_ascii_case("anthropic-beta")
+            && let Some(existing) = dst.get(&name).and_then(|hv| hv.to_str().ok())
+        {
+            let existing = existing.trim();
+            if !existing.is_empty() {
+                let mut merged: Vec<String> = Vec::new();
+                for tok in existing.split(',').chain(v.split(',')) {
+                    let t = tok.trim();
+                    if !t.is_empty() && !merged.iter().any(|m| m == t) {
+                        merged.push(t.to_string());
                     }
-                    if let Ok(hv) = HeaderValue::from_str(&merged.join(",")) {
-                        dst.insert(name, hv);
-                    }
-                    continue;
                 }
+                if let Ok(hv) = HeaderValue::from_str(&merged.join(",")) {
+                    dst.insert(name, hv);
+                }
+                continue;
             }
         }
         if let Ok(hv) = HeaderValue::from_str(v) {

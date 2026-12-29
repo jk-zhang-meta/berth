@@ -18,19 +18,19 @@ import (
 )
 
 var (
-	ErrLeaseInvalid               = errors.New("edgeproto: invalid session lease")
-	ErrLeaseSignatureInvalid      = errors.New("edgeproto: invalid lease signature")
-	ErrLeaseExpired               = errors.New("edgeproto: session lease expired")
-	ErrLeaseNotYetValid           = errors.New("edgeproto: session lease not yet valid")
-	ErrLeaseRevoked               = errors.New("edgeproto: session lease revoked")
-	ErrGrantRevoked               = errors.New("edgeproto: landing grant revoked")
-	ErrAPIKeyRevoked              = errors.New("edgeproto: api key revoked")
-	ErrCageEpochStale             = errors.New("edgeproto: cage epoch is stale")
-	ErrRevocationSnapshotMissing  = errors.New("edgeproto: revocation snapshot missing")
-	ErrRevocationSnapshotInvalid  = errors.New("edgeproto: invalid revocation snapshot signature")
-	ErrRevocationSnapshotStale    = errors.New("edgeproto: revocation snapshot stale or expired")
-	ErrRevocationSnapshotBehind   = errors.New("edgeproto: revocation snapshot sequence behind lease")
-	ErrNodeAuthInvalid            = errors.New("edgeproto: invalid edge node request signature")
+	ErrLeaseInvalid              = errors.New("edgeproto: invalid session lease")
+	ErrLeaseSignatureInvalid     = errors.New("edgeproto: invalid lease signature")
+	ErrLeaseExpired              = errors.New("edgeproto: session lease expired")
+	ErrLeaseNotYetValid          = errors.New("edgeproto: session lease not yet valid")
+	ErrLeaseRevoked              = errors.New("edgeproto: session lease revoked")
+	ErrGrantRevoked              = errors.New("edgeproto: landing grant revoked")
+	ErrAPIKeyRevoked             = errors.New("edgeproto: api key revoked")
+	ErrCageEpochStale            = errors.New("edgeproto: cage epoch is stale")
+	ErrRevocationSnapshotMissing = errors.New("edgeproto: revocation snapshot missing")
+	ErrRevocationSnapshotInvalid = errors.New("edgeproto: invalid revocation snapshot signature")
+	ErrRevocationSnapshotStale   = errors.New("edgeproto: revocation snapshot stale or expired")
+	ErrRevocationSnapshotBehind  = errors.New("edgeproto: revocation snapshot sequence behind lease")
+	ErrNodeAuthInvalid           = errors.New("edgeproto: invalid edge node request signature")
 )
 
 const (
@@ -218,6 +218,11 @@ type revocationSnapshotSignable struct {
 	RevokedAPIKeyIDs []int64         `json:"revoked_api_key_ids"`
 	CageMinEpochs    map[int64]int64 `json:"cage_min_epochs"`
 	KeyID            string          `json:"kid,omitempty"`
+}
+
+// CanonicalBytes returns the deterministic JSON signing payload for snap.
+func (s *RevocationSnapshot) CanonicalBytes() ([]byte, error) {
+	return s.canonicalBytes()
 }
 
 func (s *RevocationSnapshot) canonicalBytes() ([]byte, error) {

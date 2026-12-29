@@ -29,19 +29,19 @@ var (
 
 func main() {
 	var (
-		configPath     = flag.String("config", "", "Path to YAML/JSON berth-edge config file")
-		nodeID         = flag.Int64("node-id", 0, "Override edge node ID")
-		nodeName       = flag.String("node-name", "", "Override edge node name")
-		rolesCSV       = flag.String("roles", "", "Comma-separated roles (ingress_relay,transit,landing,compat,mgmt_entry)")
-		listenAddr     = flag.String("listen", "", "HTTP/2 + HTTP/1.1 data-plane listen address")
-		centralURL     = flag.String("central-url", "", "Berth Central base URL")
-		centralPubKey  = flag.String("central-pubkey", "", "Berth Central Ed25519 public key (base64url/hex)")
-		mgmtListen     = flag.String("mgmt-entry-listen", "", "BHE1 management entry TCP listen address (default :18443)")
-		mgmtTarget     = flag.String("mgmt-central-target", "", "Hardcoded Berth Central host:port for BHE1 forwarding")
-		revHubAddr     = flag.String("reverse-tunnel-hub", "", "Reverse tunnel hub listen address (Transit role)")
-		revDialAddr    = flag.String("reverse-tunnel-dial", "", "Reverse tunnel hub dial address (NAT Landing role)")
-		walDir         = flag.String("wal-dir", "", "Directory for GrantWAL and OutboxWAL files")
-		showVersion    = flag.Bool("version", false, "Print version and exit")
+		configPath    = flag.String("config", "", "Path to YAML/JSON berth-edge config file")
+		nodeID        = flag.Int64("node-id", 0, "Override edge node ID")
+		nodeName      = flag.String("node-name", "", "Override edge node name")
+		rolesCSV      = flag.String("roles", "", "Comma-separated roles (ingress_relay,transit,landing,compat,mgmt_entry)")
+		listenAddr    = flag.String("listen", "", "HTTP/2 + HTTP/1.1 data-plane listen address")
+		centralURL    = flag.String("central-url", "", "Berth Central base URL")
+		centralPubKey = flag.String("central-pubkey", "", "Berth Central Ed25519 public key (base64url/hex)")
+		mgmtListen    = flag.String("mgmt-entry-listen", "", "BHE1 management entry TCP listen address (default :18443)")
+		mgmtTarget    = flag.String("mgmt-central-target", "", "Hardcoded Berth Central host:port for BHE1 forwarding")
+		revHubAddr    = flag.String("reverse-tunnel-hub", "", "Reverse tunnel hub listen address (Transit role)")
+		revDialAddr   = flag.String("reverse-tunnel-dial", "", "Reverse tunnel hub dial address (NAT Landing role)")
+		walDir        = flag.String("wal-dir", "", "Directory for GrantWAL and OutboxWAL files")
+		showVersion   = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
 
@@ -176,14 +176,13 @@ func main() {
 		log.Fatalf("init edge server: %v", err)
 	}
 
-	exePath, selfSHA256, selfErr := edge.ComputeSelfSHA256()
+	_, selfSHA256, selfErr := edge.ComputeSelfSHA256()
 	if selfErr != nil {
-		log.Printf("berth-edge[%s] warning: compute self sha256 failed (auto-update disabled): %v", cfg.NodeName, selfErr)
+		log.Printf("berth-edge[%s] warning: compute self sha256 failed: %v", cfg.NodeName, selfErr)
 	}
+	// Automatic binary replacement is disabled to honor Berth's manual-update contract;
+	// advertised releases are logged as read-only operational notices only.
 	var updater *edge.SelfUpdater
-	if exePath != "" && selfSHA256 != "" && !strings.EqualFold(os.Getenv("BERTH_EDGE_DISABLE_AUTO_UPDATE"), "true") {
-		updater = edge.NewSelfUpdater(exePath, selfSHA256)
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -313,26 +312,27 @@ func runHeartbeatLoop(
 			LiveReverseTunnels: liveRev,
 		}
 		if res, err := client.HeartbeatFull(ctx, report); err == nil {
-			_ = srv.Gate().UpdateSnapshot(res.RevocationSnapshot)
-			if res.GrantLimits != nil {
-				srv.Gate().ReplaceGrantLimits(res.GrantLimits)
-			}
-			if res.ProbeTargets != nil {
-				prober.UpdateTargets(res.ProbeTargets)
-			}
-			if res.NodeRoles != nil {
-				prev := srv.Roles()
-				if srv.ApplyRuntimeRoles(res.NodeRoles) {
-					log.Printf("berth-edge[%s] runtime roles hot-updated: %v -> %v", cfg.NodeName, prev, srv.Roles())
+			if snapErr := srv.Gate().UpdateSnapshot(res.RevocationSnapshot); snapErr != nil {
+				log.Printf("berth-edge[%s] rejected heartbeat revocation snapshot: %v (skipping config/topology mutations)", cfg.NodeName, snapErr)
+			} else {
+				if res.GrantLimits != nil {
+					srv.Gate().ReplaceGrantLimits(res.GrantLimits)
+				}
+				if res.ProbeTargets != nil {
+					prober.UpdateTargets(res.ProbeTargets)
+				}
+				if res.NodeRoles != nil {
+					prev := srv.Roles()
+					if srv.ApplyRuntimeRoles(res.NodeRoles) {
+						log.Printf("berth-edge[%s] runtime roles hot-updated: %v -> %v", cfg.NodeName, prev, srv.Roles())
+					}
+				}
+				if res.EdgeRelease != nil && selfSHA256 != "" && res.EdgeRelease.SHA256 != "" && !strings.EqualFold(res.EdgeRelease.SHA256, selfSHA256) {
+					log.Printf("berth-edge[%s] newer release available version=%s sha256=%s (auto-update disabled; manual rollout required)", cfg.NodeName, res.EdgeRelease.Version, res.EdgeRelease.SHA256)
 				}
 			}
-			if updater != nil && res.EdgeRelease != nil {
-				if updated, uErr := updater.MaybeUpdate(ctx, res.EdgeRelease, client.DownloadBinary, triggerRestart); uErr != nil {
-					log.Printf("berth-edge[%s] auto-update failed (will retry with backoff): %v", cfg.NodeName, uErr)
-				} else if updated {
-					return
-				}
-			}
+			_ = updater
+			_ = triggerRestart
 		}
 		if srv.HasRole(edge.RoleLanding) || srv.HasRole(edge.RoleCompat) {
 			_, _ = srv.ExecutePendingOAuthTasks(ctx)

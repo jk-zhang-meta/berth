@@ -329,7 +329,13 @@ func (rt *edgeLandingRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 // WaitPendingOAuthTasks returns any pending OAuth tasks for nodeID immediately, or
 // waits up to maxWait until a new task is enqueued for nodeID (long-poll wakeup).
 func (s *BerthEdgeLeaseService) WaitPendingOAuthTasks(ctx context.Context, nodeID int64, maxWait time.Duration) []EdgeOAuthTask {
-	if tasks := s.ListPendingOAuthTasksForNode(ctx, nodeID); len(tasks) > 0 || maxWait <= 0 {
+	return s.WaitPendingOAuthTasksWithLimit(ctx, nodeID, maxWait, maxClaimOAuthTaskBatch)
+}
+
+// WaitPendingOAuthTasksWithLimit is identical to WaitPendingOAuthTasks while bounding
+// the number of claimed tasks to maxClaim (clamped to [1, maxClaimOAuthTaskBatch]).
+func (s *BerthEdgeLeaseService) WaitPendingOAuthTasksWithLimit(ctx context.Context, nodeID int64, maxWait time.Duration, maxClaim int) []EdgeOAuthTask {
+	if tasks := s.ListPendingOAuthTasksForNodeWithLimit(ctx, nodeID, maxClaim); len(tasks) > 0 || maxWait <= 0 {
 		return tasks
 	}
 
@@ -344,7 +350,7 @@ func (s *BerthEdgeLeaseService) WaitPendingOAuthTasks(ctx context.Context, nodeI
 	}
 	s.mu.Unlock()
 
-	if tasks := s.ListPendingOAuthTasksForNode(ctx, nodeID); len(tasks) > 0 {
+	if tasks := s.ListPendingOAuthTasksForNodeWithLimit(ctx, nodeID, maxClaim); len(tasks) > 0 {
 		return tasks
 	}
 
@@ -352,9 +358,9 @@ func (s *BerthEdgeLeaseService) WaitPendingOAuthTasks(ctx context.Context, nodeI
 	defer timer.Stop()
 	select {
 	case <-ch:
-		return s.ListPendingOAuthTasksForNode(ctx, nodeID)
+		return s.ListPendingOAuthTasksForNodeWithLimit(ctx, nodeID, maxClaim)
 	case <-timer.C:
-		return s.ListPendingOAuthTasksForNode(ctx, nodeID)
+		return s.ListPendingOAuthTasksForNodeWithLimit(ctx, nodeID, maxClaim)
 	case <-ctx.Done():
 		return nil
 	}
@@ -489,6 +495,10 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		}
 	}
 	timeoutMs := deriveEdgeOAuthTaskTimeoutMs(deadlineCtx)
+	deadlineUnixMs := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond).UnixMilli()
+	if dl, ok := deadlineCtx.Deadline(); ok {
+		deadlineUnixMs = dl.UnixMilli()
+	}
 
 	task := s.EnqueueOAuthTask(EdgeOAuthTask{
 		NodeID:          targetNode.ID,
@@ -498,6 +508,7 @@ func (s *BerthEdgeLeaseService) ExecuteOAuthTaskSyncForAccount(ctx context.Conte
 		TLSProfile:      tlsProfile,
 		HeaderOrder:     headerOrder,
 		TimeoutMs:       timeoutMs,
+		DeadlineUnixMs:  deadlineUnixMs,
 		Kind:            "oauth_exchange",
 		TargetURL:       req.URL.String(),
 		Method:          req.Method,

@@ -18,7 +18,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use rand::RngCore;
+use rand::{Rng as _, RngCore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -30,7 +30,8 @@ use crate::cage::{
     rewrite_url_for_credential_base_with_mode,
 };
 use crate::central::{
-    CentralClient, CredentialError, HeartbeatResult, PermitError, UpstreamCredentialDto,
+    CentralClient, CredentialError, HeartbeatResult, OAuthCompletionOutcome, PermitError,
+    UpstreamCredentialDto,
 };
 use crate::config::{
     Config, ROLE_COMPAT, ROLE_INGRESS_RELAY, ROLE_LANDING, normalize_listen_addr,
@@ -62,7 +63,7 @@ use crate::proto::{
 };
 use crate::prober::PeerProber;
 use crate::reverse_tunnel::{
-    EdgeBody, ReverseTunnelClient, ReverseTunnelHub, derive_allowed_hub_node_ids,
+    EdgeBody, EdgeBodyError, ReverseTunnelClient, ReverseTunnelHub, derive_allowed_hub_node_ids,
 };
 use crate::ssrf::CompatSsrfGuard;
 use crate::usage_extract::{
@@ -71,19 +72,65 @@ use crate::usage_extract::{
 use crate::wal::OutboxWal;
 
 struct MpscFrameStream {
-    rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
+    rx: mpsc::Receiver<Result<Frame<Bytes>, EdgeBodyError>>,
+    terminal_err: Option<Arc<Mutex<Option<EdgeBodyError>>>>,
 }
 
 impl Stream for MpscFrameStream {
-    type Item = Result<Frame<Bytes>, hyper::Error>;
+    type Item = Result<Frame<Bytes>, EdgeBodyError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+            Poll::Ready(None) => {
+                if let Some(ref slot) = self.terminal_err
+                    && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-fn channel_body(rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>) -> EdgeBody {
-    StreamBody::new(MpscFrameStream { rx }).boxed()
+fn channel_body(rx: mpsc::Receiver<Result<Frame<Bytes>, EdgeBodyError>>) -> EdgeBody {
+    StreamBody::new(MpscFrameStream {
+        rx,
+        terminal_err: None,
+    })
+    .boxed()
+}
+
+fn channel_body_with_error_slot(
+    rx: mpsc::Receiver<Result<Frame<Bytes>, EdgeBodyError>>,
+    terminal_err: Arc<Mutex<Option<EdgeBodyError>>>,
+) -> EdgeBody {
+    StreamBody::new(MpscFrameStream {
+        rx,
+        terminal_err: Some(terminal_err),
+    })
+    .boxed()
+}
+
+fn set_terminal_body_error(slot: &Arc<Mutex<Option<EdgeBodyError>>>, err: EdgeBodyError) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(err);
+    }
+}
+
+fn stream_io_body_error(kind: std::io::ErrorKind, msg: impl Into<String>) -> EdgeBodyError {
+    Box::new(std::io::Error::new(kind, msg.into()))
+}
+
+fn incoming_to_edge_body(body: Incoming) -> EdgeBody {
+    body.map_err(|e| Box::new(e) as EdgeBodyError).boxed()
+}
+
+fn stream_timeout_body_error(msg: &'static str) -> EdgeBodyError {
+    Box::new(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))
 }
 
 fn full_body(bytes: impl Into<Bytes>) -> EdgeBody {
@@ -111,15 +158,33 @@ fn json_response(status: u16, val: &serde_json::Value) -> Response<EdgeBody> {
 
 fn admission_error_response(err: &AdmissionError) -> Response<EdgeBody> {
     let (status, code) = err.http_status_and_code();
-    json_response(
+    let public_message = match err {
+        AdmissionError::Wal(crate::wal::WalError::GrantAuthorityUnavailable(_)) => {
+            warn!("landing grant authority unavailable: {err}");
+            "landing grant authority temporarily unavailable".to_string()
+        }
+        AdmissionError::Wal(crate::wal::WalError::Io(_)) => {
+            warn!("landing grant WAL I/O failure: {err}");
+            "landing grant persistence temporarily unavailable".to_string()
+        }
+        _ => err.to_string(),
+    };
+    let mut resp = json_response(
         status,
         &serde_json::json!({
             "error": {
                 "code": code,
-                "message": err.to_string(),
+                "message": public_message,
             }
         }),
-    )
+    );
+    if status == 429 {
+        // Mark local grant concurrency/RPM limits so ingress NEVER triggers cross-account
+        // provider failover on local throttling.
+        resp.headers_mut()
+            .insert(HEADER_LOCAL_LIMIT, HeaderValue::from_static("true"));
+    }
+    resp
 }
 
 const HEADER_LOCAL_LIMIT: &str = "x-berth-local-limit";
@@ -149,12 +214,14 @@ struct ActiveAccountPermit {
     account_id: i64,
     parent_account_id: i64,
     operation_id: String,
+    policy_version: i64,
     stop_tx: watch::Sender<bool>,
     lost_rx: watch::Receiver<bool>,
     released: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ActiveAccountPermit {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         central: Arc<CentralClient>,
         lease_id: String,
@@ -162,6 +229,7 @@ impl ActiveAccountPermit {
         parent_account_id: i64,
         operation_id: String,
         ttl_seconds: u64,
+        policy_version: i64,
         acquired_at: tokio::time::Instant,
     ) -> Self {
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -248,10 +316,15 @@ impl ActiveAccountPermit {
             account_id,
             parent_account_id,
             operation_id,
+            policy_version,
             stop_tx,
             lost_rx,
             released,
         }
+    }
+
+    fn policy_version(&self) -> i64 {
+        self.policy_version
     }
 
     fn lost_receiver(&self) -> watch::Receiver<bool> {
@@ -399,10 +472,10 @@ fn ws_server_observe_event(payload: &[u8], st: &mut WsTurnState) -> bool {
             | "response.cancelled"
             | "response.canceled",
         ) => {
-            if let Some(ref active) = st.active_response_id {
-                if evt_resp_id.as_deref() != Some(active.as_str()) {
-                    return false;
-                }
+            if let Some(ref active) = st.active_response_id
+                && evt_resp_id.as_deref() != Some(active.as_str())
+            {
+                return false;
             }
             st.response_started = false;
             st.active_response_id = None;
@@ -414,10 +487,10 @@ fn ws_server_observe_event(payload: &[u8], st: &mut WsTurnState) -> bool {
             if st.response_started {
                 return false;
             }
-            if let Some(ref active) = st.active_response_id {
-                if evt_resp_id.as_deref() != Some(active.as_str()) {
-                    return false;
-                }
+            if let Some(ref active) = st.active_response_id
+                && evt_resp_id.as_deref() != Some(active.as_str())
+            {
+                return false;
             }
             st.active_response_id = None;
             true
@@ -641,6 +714,72 @@ fn strict_loopback_target_for_listener(bound_addr: SocketAddr) -> Option<SocketA
     }
 }
 
+type CredFetchOutcome = Result<Option<UpstreamCredentialDto>, CredentialError>;
+
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum CredFlightMsg {
+    Result(CredFetchOutcome),
+    Superseded,
+}
+
+struct InflightCredFlight {
+    flight_id: u64,
+    tx: watch::Sender<Option<CredFlightMsg>>,
+    rx: watch::Receiver<Option<CredFlightMsg>>,
+}
+
+#[derive(Default)]
+struct CredCacheState {
+    entries: HashMap<String, CachedCred>,
+    next_flight_id: u64,
+    inflight: HashMap<String, InflightCredFlight>,
+}
+
+fn compute_credential_cache_base_ttl(
+    expires_at_unix: i64,
+    now_secs: i64,
+) -> Result<Duration, CredentialError> {
+    if expires_at_unix > 0 {
+        let rem = expires_at_unix - now_secs;
+        if rem <= 15 {
+            // Fail closed on expired or near-expiry (<= 15s) envelopes without
+            // any negative signed-to-unsigned conversion or caching.
+            return Err(CredentialError::Unavailable(
+                "upstream credential envelope expired or near expiry".into(),
+            ));
+        }
+        // Derive soft TTL with refresh headroom so Central's 120s credential
+        // envelopes revalidate around 50-55s while ~65s hard validity remains
+        // (making bounded SWR reachable during transient Central outages!).
+        let soft_secs = if rem > 45 {
+            ((rem / 2) as u64).clamp(30, 55)
+        } else {
+            ((rem - 15) as u64).max(1)
+        };
+        Ok(Duration::from_secs(soft_secs))
+    } else {
+        Ok(Duration::from_secs(55))
+    }
+}
+
+fn apply_credential_ttl_jitter(base: Duration, jitter_secs: u64) -> Duration {
+    if base > Duration::from_secs(30) {
+        base.saturating_sub(Duration::from_secs(jitter_secs.min(5)))
+    } else {
+        base
+    }
+}
+
+fn compute_credential_cache_ttl(
+    expires_at_unix: i64,
+    now_secs: i64,
+) -> Result<Duration, CredentialError> {
+    let base = compute_credential_cache_base_ttl(expires_at_unix, now_secs)?;
+    let jitter_secs = rand::thread_rng().gen_range(0..=5u64);
+    Ok(apply_credential_ttl_jitter(base, jitter_secs))
+}
+
 pub struct EdgeServer {
     cfg: Config,
     central: Option<Arc<CentralClient>>,
@@ -653,10 +792,11 @@ pub struct EdgeServer {
     h2c_pools: Arc<tokio::sync::Mutex<HashMap<H2cPoolKey, PooledH2cEntry>>>,
     h2c_pool_gen: AtomicU64,
     roles: RwLock<Vec<String>>,
-    creds: RwLock<HashMap<String, CachedCred>>,
+    cred_state: Arc<Mutex<CredCacheState>>,
     account_queues: Mutex<HashMap<i64, Arc<AccountWaitQueue>>>,
     conn_sem: Arc<Semaphore>,
     oauth_sem: Arc<Semaphore>,
+    oauth_delivery_sem: Arc<Semaphore>,
     oauth_inflight: Mutex<HashSet<String>>,
     probe_sem: Arc<Semaphore>,
     probe_jti_uses: Mutex<HashMap<String, (u8, Instant)>>,
@@ -709,10 +849,11 @@ impl EdgeServer {
             h2c_pools: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             h2c_pool_gen: AtomicU64::new(1),
             roles: RwLock::new(initial_roles),
-            creds: RwLock::new(HashMap::new()),
+            cred_state: Arc::new(Mutex::new(CredCacheState::default())),
             account_queues: Mutex::new(HashMap::new()),
             conn_sem: Arc::new(Semaphore::new(conn_limit)),
             oauth_sem: Arc::new(Semaphore::new(8)),
+            oauth_delivery_sem: Arc::new(Semaphore::new(64)),
             oauth_inflight: Mutex::new(HashSet::new()),
             probe_sem: Arc::new(Semaphore::new(16)),
             probe_jti_uses: Mutex::new(HashMap::new()),
@@ -1466,7 +1607,9 @@ impl EdgeServer {
             Ok(Err(CollectCappedError::Read(e))) => {
                 return text_response(400, format!("failed reading request body: {e}"));
             }
-            Err(_) => return text_response(408, "request body read timed out"),
+            Ok(Err(CollectCappedError::IdleTimeout)) | Err(_) => {
+                return text_response(408, "request body read timed out");
+            }
         };
 
         let mut cur_lease_token = lease_token;
@@ -1496,31 +1639,29 @@ impl EdgeServer {
                     && matches!(resp.status().as_u16(), 429 | 529)
                     && !resp.headers().contains_key(HEADER_LOCAL_LIMIT)
                     && self.central.is_some()
-                {
-                    if let Some(alt) = self
+                    && let Some(alt) = self
                         .try_precommit_failover(&cur_claims, resp.status().as_u16(), None)
                         .await
-                    {
-                        match alt {
-                            FailoverAction::Switched { token, route, claims } => {
-                                drop(resp);
-                                // Re-admit switched lease so revocation & cage-epoch monitoring tracks the NEW lease!
-                                let next_admitted = match self.gate.admit(&token, 0).await {
-                                    Ok(a) => a,
-                                    Err(e) => return admission_error_response(&e),
-                                };
-                                cur_admitted = next_admitted;
-                                cur_lease_token = token;
-                                cur_route = route;
-                                if let Some(c) = claims {
-                                    cur_claims = c;
-                                }
-                                // Strip account-scoped Codex turn state before retrying on a different account.
-                                cur_headers.remove("x-codex-turn-state");
-                                continue;
+                {
+                    match alt {
+                        FailoverAction::Switched { token, route, claims } => {
+                            drop(resp);
+                            // Re-admit switched lease so revocation & cage-epoch monitoring tracks the NEW lease!
+                            let next_admitted = match self.gate.admit(&token, 0).await {
+                                Ok(a) => a,
+                                Err(e) => return admission_error_response(&e),
+                            };
+                            cur_admitted = next_admitted;
+                            cur_lease_token = token;
+                            cur_route = route;
+                            if let Some(c) = claims {
+                                cur_claims = c;
                             }
-                            FailoverAction::RebindRequired(rebind_resp) => return rebind_resp,
+                            // Strip account-scoped Codex turn state before retrying on a different account.
+                            cur_headers.remove("x-codex-turn-state");
+                            continue;
                         }
+                        FailoverAction::RebindRequired(rebind_resp) => return rebind_resp,
                     }
                 }
                 if attempt == 0
@@ -1529,7 +1670,14 @@ impl EdgeServer {
                     && resp_account_matches_claim(resp.headers(), cur_claims.account_id)
                     && self.central.is_some()
                 {
-                    match inspect_403_for_failover(resp, Some(cur_admitted)).await {
+                    match inspect_403_for_failover_with_timeouts(
+                        resp,
+                        Some(cur_admitted),
+                        self.cfg.stream_upstream_idle_timeout(),
+                        self.cfg.stream_downstream_write_timeout(),
+                    )
+                    .await
+                    {
                         Inspected403::Eligible {
                             snippet,
                             passthrough,
@@ -1560,7 +1708,7 @@ impl EdgeServer {
                                     }
                                 }
                             }
-                            return passthrough;
+                            return passthrough.into_response();
                         }
                         Inspected403::NotEligible(passthrough) => return passthrough,
                     }
@@ -1594,6 +1742,17 @@ impl EdgeServer {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("berth-edge[{}] tunnel dispatch failed: {e:#}", self.cfg.node_name);
+                    if is_relay_timeout_error(&e) {
+                        return json_response(
+                            504,
+                            &serde_json::json!({
+                                "error": {
+                                    "code": "relay_response_header_timeout",
+                                    "message": "tunnel dispatch timed out waiting for landing response headers",
+                                }
+                            }),
+                        );
+                    }
                     return text_response(502, "tunnel dispatch failed");
                 }
             };
@@ -1632,7 +1791,7 @@ impl EdgeServer {
                     }
                 }
                 // Failover unavailable: preserve real provider 429/529 response (including Retry-After!).
-                return stream_incoming_with_revocation(resp, cur_admitted);
+                return self.stream_incoming_with_revocation(resp, cur_admitted);
             }
 
             if attempt == 0
@@ -1641,7 +1800,14 @@ impl EdgeServer {
                 && resp_account_matches_claim(resp.headers(), cur_claims.account_id)
                 && self.central.is_some()
             {
-                match inspect_403_for_failover(resp, Some(cur_admitted)).await {
+                match inspect_403_for_failover_with_timeouts(
+                    resp,
+                    Some(cur_admitted),
+                    self.cfg.stream_upstream_idle_timeout(),
+                    self.cfg.stream_downstream_write_timeout(),
+                )
+                .await
+                {
                     Inspected403::Eligible {
                         snippet,
                         passthrough,
@@ -1672,13 +1838,13 @@ impl EdgeServer {
                                 }
                             }
                         }
-                        return passthrough;
+                        return passthrough.into_response();
                     }
                     Inspected403::NotEligible(passthrough) => return passthrough,
                 }
             }
 
-            return stream_incoming_with_revocation(resp, cur_admitted);
+            return self.stream_incoming_with_revocation(resp, cur_admitted);
         }
         text_response(502, "tunnel dispatch exhausted retries")
     }
@@ -1719,20 +1885,19 @@ impl EdgeServer {
             return None;
         }
         let res = fo_res?;
-        if res.action == "switched" {
-            if let Some(ref lease) = res.lease {
-                if !lease.token.is_empty() {
-                    let next_claims = self
-                        .gate
-                        .central_pub_key()
-                        .and_then(|pk| verify_lease(pk, &lease.token, now_unix()).ok());
-                    return Some(FailoverAction::Switched {
-                        token: lease.token.clone(),
-                        route: lease.route_chain.clone(),
-                        claims: next_claims,
-                    });
-                }
-            }
+        if res.action == "switched"
+            && let Some(ref lease) = res.lease
+            && !lease.token.is_empty()
+        {
+            let next_claims = self
+                .gate
+                .central_pub_key()
+                .and_then(|pk| verify_lease(pk, &lease.token, now_unix()).ok());
+            return Some(FailoverAction::Switched {
+                token: lease.token.clone(),
+                route: lease.route_chain.clone(),
+                claims: next_claims,
+            });
         }
         if fo_code == 409 || res.action == "cage_rebind_required" {
             return build_rebind_failover_action(&res);
@@ -1817,7 +1982,7 @@ impl EdgeServer {
         }
         let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
             .then(|| admitted.claims().service_tag.clone());
-        let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+        let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
         let bridge_resp = match self
             .next_hop_dispatch(
                 &route,
@@ -1841,10 +2006,20 @@ impl EdgeServer {
 
         if bridge_resp.status() != StatusCode::OK {
             let status = bridge_resp.status().as_u16();
+            let retry_after = bridge_resp.headers().get(http::header::RETRY_AFTER).cloned();
+            let local_limit = bridge_resp.headers().get(HEADER_LOCAL_LIMIT).cloned();
             let err_body = collect_capped(bridge_resp.into_body(), 4096)
                 .await
                 .unwrap_or_default();
-            return text_response(status, String::from_utf8_lossy(&err_body).into_owned());
+            let mut resp = text_response(status, String::from_utf8_lossy(&err_body).into_owned());
+            if let Some(ra) = retry_after {
+                resp.headers_mut().insert(http::header::RETRY_AFTER, ra);
+            }
+            if let Some(ll) = local_limit {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static(HEADER_LOCAL_LIMIT), ll);
+            }
+            return resp;
         }
 
         tokio::spawn(async move {
@@ -1886,15 +2061,15 @@ impl EdgeServer {
                         exit = SpliceDirExit::Abort;
                         break;
                     };
-                    if let Some(data) = frame.data_ref() {
-                        if !data.is_empty() {
-                            act_u2c.touch();
-                            if client_w.write_all(data).await.is_err() {
-                                exit = SpliceDirExit::Abort;
-                                break;
-                            }
-                            act_u2c.touch();
+                    if let Some(data) = frame.data_ref()
+                        && !data.is_empty()
+                    {
+                        act_u2c.touch();
+                        if client_w.write_all(data).await.is_err() {
+                            exit = SpliceDirExit::Abort;
+                            break;
                         }
+                        act_u2c.touch();
                     }
                 }
                 let _ = client_w.shutdown().await;
@@ -2010,6 +2185,25 @@ impl EdgeServer {
                 .await
             {
                 Ok(s) => s,
+                Err(crate::cage::UpstreamError::WsRejected {
+                    status,
+                    retry_after,
+                }) => {
+                    if status == 401 {
+                        self.evict_upstream_credential(&claims.lease_id, claims.account_id);
+                    }
+                    self.record_receipt(&claims, 0, 0, status, 0, start.elapsed());
+                    let mut resp = text_response(
+                        status,
+                        format!("upstream ws upgrade rejected with status {status}"),
+                    );
+                    if let Some(ra) = retry_after
+                        && let Ok(val) = HeaderValue::from_str(&ra)
+                    {
+                        resp.headers_mut().insert(http::header::RETRY_AFTER, val);
+                    }
+                    return resp;
+                }
                 Err(e) => {
                     let sc = match &e {
                         crate::cage::UpstreamError::Ssrf(se) if se.is_policy_forbidden() => 403,
@@ -2089,26 +2283,26 @@ impl EdgeServer {
                                 continue;
                             }
                             frag_msg_buf = None;
-                        } else if opcode == 0 {
-                            if let Some((orig_op, mut buf)) = frag_msg_buf.take() {
-                                if buf.len().saturating_add(out_payload.len())
-                                    > DEFAULT_MAX_WS_FRAME_BYTES
-                                {
-                                    turn_gen.fetch_add(1, Ordering::AcqRel);
-                                    let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
-                                    if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                        let _ = tx.send(());
-                                    }
-                                    break;
+                        } else if opcode == 0
+                            && let Some((orig_op, mut buf)) = frag_msg_buf.take()
+                        {
+                            if buf.len().saturating_add(out_payload.len())
+                                > DEFAULT_MAX_WS_FRAME_BYTES
+                            {
+                                turn_gen.fetch_add(1, Ordering::AcqRel);
+                                let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                if let Some(tx) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                    let _ = tx.send(());
                                 }
-                                buf.extend_from_slice(&out_payload);
-                                if !is_fin {
-                                    frag_msg_buf = Some((orig_op, buf));
-                                    continue;
-                                }
-                                out_op = 0x80 | orig_op;
-                                out_payload = buf;
+                                break;
                             }
+                            buf.extend_from_slice(&out_payload);
+                            if !is_fin {
+                                frag_msg_buf = Some((orig_op, buf));
+                                continue;
+                            }
+                            out_op = 0x80 | orig_op;
+                            out_payload = buf;
                         }
                         if matches!(out_op & 0x0F, 1 | 2) && !out_payload.is_empty() {
                             if let Some(ref ws_ctx) = ws_frame_ctx {
@@ -2251,7 +2445,7 @@ impl EdgeServer {
                         }
                         // Reassemble BOTH fragmented text (1) AND binary (2) upstream JSON messages
                         // even when the final continuation frame is empty; fail closed on oversize.
-                        if matches!(u_opcode, 0 | 1 | 2) {
+                        if matches!(u_opcode, 0..=2) {
                             let mut complete_msg: Option<Vec<u8>> = None;
                             if u_opcode == 1 || u_opcode == 2 {
                                 if u_is_fin {
@@ -2373,7 +2567,7 @@ impl EdgeServer {
         }
         let service_tag_override = (!admitted.claims().service_tag.trim().is_empty())
             .then(|| admitted.claims().service_tag.clone());
-        let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+        let (up_tx, up_rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
         let bridge_resp = match self
             .next_hop_dispatch(
                 &route,
@@ -2396,10 +2590,20 @@ impl EdgeServer {
         };
         if bridge_resp.status() != StatusCode::OK {
             let status = bridge_resp.status().as_u16();
+            let retry_after = bridge_resp.headers().get(http::header::RETRY_AFTER).cloned();
+            let local_limit = bridge_resp.headers().get(HEADER_LOCAL_LIMIT).cloned();
             let err_body = collect_capped(bridge_resp.into_body(), 4096)
                 .await
                 .unwrap_or_default();
-            return text_response(status, String::from_utf8_lossy(&err_body).into_owned());
+            let mut resp = text_response(status, String::from_utf8_lossy(&err_body).into_owned());
+            if let Some(ra) = retry_after {
+                resp.headers_mut().insert(http::header::RETRY_AFTER, ra);
+            }
+            if let Some(ll) = local_limit {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static(HEADER_LOCAL_LIMIT), ll);
+            }
+            return resp;
         }
         let selected_subproto = header_str(bridge_resp.headers(), HEADER_WS_SUBPROTOCOL)
             .filter(|s| !s.is_empty());
@@ -2534,7 +2738,10 @@ impl EdgeServer {
         };
 
         if let Some((mut sender, generation)) = cached {
-            if sender.ready().await.is_ok() {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(10), sender.ready()).await,
+                Ok(Ok(()))
+            ) {
                 // Request is transmitted once; NEVER replay non-idempotent requests on error.
                 return match sender.send_request(req).await {
                     Ok(resp) => Ok(resp),
@@ -2789,15 +2996,28 @@ impl EdgeServer {
         }
 
         let fwd_req = builder.body(body)?;
-        if cur_hop_idx == 1 || next_hop.link_class == "reverse_tunnel" {
-            let hub = self
-                .rev_hub
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("reverse tunnel hub unavailable"))?;
-            Ok(hub.round_trip(next_hop.node_id, fwd_req).await?)
+        let header_budget = if path == TUNNEL_EXECUTE_PATH {
+            Some(self.cfg.upstream_response_header_timeout() + Duration::from_secs(15))
         } else {
-            self.send_h2c_request_pooled(next_hop, &uri, fwd_req, service_tag_override)
+            Some(Duration::from_secs(30))
+        };
+        let dispatch_fut = async {
+            if cur_hop_idx == 1 || next_hop.link_class == "reverse_tunnel" {
+                let hub = self
+                    .rev_hub
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("reverse tunnel hub unavailable"))?;
+                Ok::<_, anyhow::Error>(hub.round_trip(next_hop.node_id, fwd_req).await?)
+            } else {
+                self.send_h2c_request_pooled(next_hop, &uri, fwd_req, service_tag_override)
+                    .await
+            }
+        };
+        match header_budget {
+            Some(limit) => tokio::time::timeout(limit, dispatch_fut)
                 .await
+                .map_err(|_| anyhow::anyhow!("{RELAY_RESPONSE_HEADER_TIMEOUT_MARKER} ({limit:?})"))?,
+            None => dispatch_fut.await,
         }
     }
 
@@ -2885,14 +3105,25 @@ impl EdgeServer {
                     &up_method,
                     &up_url,
                     &headers,
-                    req.into_body().boxed(),
+                    incoming_to_edge_body(req.into_body()),
                     service_tag_override.as_deref(),
                 )
                 .await
             {
-                Ok(resp) => stream_incoming_with_revocation(resp, admitted),
+                Ok(resp) => self.stream_incoming_with_revocation(resp, admitted),
                 Err(e) => {
                     warn!("berth-edge[{}] brt2 hub handoff execute failed: {e:#}", self.cfg.node_name);
+                    if is_relay_timeout_error(&e) {
+                        return json_response(
+                            504,
+                            &serde_json::json!({
+                                "error": {
+                                    "code": "relay_response_header_timeout",
+                                    "message": "brt2 hub handoff timed out waiting for landing response headers",
+                                }
+                            }),
+                        );
+                    }
                     text_response(502, "brt2 hub handoff execute failed")
                 }
             };
@@ -2930,7 +3161,9 @@ impl EdgeServer {
             Ok(Err(CollectCappedError::Read(e))) => {
                 return text_response(400, format!("failed reading request stream: {e}"));
             }
-            Err(_) => return text_response(408, "request stream read timed out"),
+            Ok(Err(CollectCappedError::IdleTimeout)) | Err(_) => {
+                return text_response(408, "request stream read timed out");
+            }
         };
         self.execute_landing_http_admitted(admitted, &up_method, &up_url, &headers, body_bytes, false)
             .await
@@ -2976,28 +3209,71 @@ impl EdgeServer {
         is_failover_retry: bool,
     ) -> Response<EdgeBody> {
         let start = Instant::now();
+        let header_timeout = self.cfg.upstream_response_header_timeout();
+        let header_deadline = start + header_timeout;
         let claims = admitted.claims().clone();
 
+        let header_timeout_resp = |ingress_b: i64| {
+            self.record_receipt(&claims, ingress_b, 0, 504, 0, start.elapsed());
+            json_response(
+                504,
+                &serde_json::json!({
+                    "error": {
+                        "code": "upstream_response_header_timeout",
+                        "message": "request exceeded response header deadline before upstream headers arrived",
+                    }
+                }),
+            )
+        };
+
         // Pre-debit ingress bytes BEFORE contacting upstream (and fail closed on 0-byte GETs if grant is exhausted)!
+        // Preserve AdmissionError classification (503 landing_grant_authority_unavailable vs 403)
+        // on failed grant waits; reserve 504 upstream_response_header_timeout for upstream dispatch!
         let mut ingress_bytes = 0i64;
-        if body_bytes.is_empty() {
-            if let Err(e) = admitted.ensure_grant_capacity().await {
-                self.record_receipt(&claims, 0, 0, 403, 0, start.elapsed());
-                return admission_error_response(&e);
-            }
+        if body_bytes.is_empty()
+            && let Err(e) = admitted.ensure_grant_capacity_until(header_deadline).await
+        {
+            self.record_receipt(
+                &claims,
+                0,
+                0,
+                e.http_status_and_code().0,
+                0,
+                start.elapsed(),
+            );
+            return admission_error_response(&e);
         }
         let chunk_sz = (self.cfg.pre_debit_chunk_size.min(32 * 1024) as usize).max(1024);
         for chunk in body_bytes.chunks(chunk_sz) {
-            if let Err(e) = admitted.pre_debit(chunk.len() as i64).await {
-                self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
+            if let Err(e) = admitted
+                .pre_debit_until(chunk.len() as i64, header_deadline)
+                .await
+            {
+                self.record_receipt(
+                    &claims,
+                    ingress_bytes,
+                    0,
+                    e.http_status_and_code().0,
+                    0,
+                    start.elapsed(),
+                );
                 return admission_error_response(&e);
             }
             ingress_bytes += chunk.len() as i64;
         }
 
-        let cred = match self.resolve_upstream_credential(&claims).await {
+        if Instant::now() >= header_deadline {
+            return header_timeout_resp(ingress_bytes);
+        }
+        let mut cred = match self
+            .resolve_upstream_credential_until(&claims, Some(header_deadline))
+            .await
+        {
             Ok(c) => c,
             Err(e) => {
+                if Instant::now() >= header_deadline {
+                    return header_timeout_resp(ingress_bytes);
+                }
                 let (sc, code, client_msg) = match e {
                     CredentialError::Forbidden(_) => (403, "upstream_credential_forbidden", "upstream credential forbidden"),
                     CredentialError::Unavailable(_) => (502, "upstream_credential_unavailable", "upstream credential unavailable"),
@@ -3014,51 +3290,79 @@ impl EdgeServer {
             }
         };
 
-        let mut up_url = raw_up_url.to_string();
-        if let Some(ref c) = cred {
-            if !c.headers.is_empty() && c.base_url.trim().is_empty() {
-                self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
-                return text_response(403, "upstream credential missing authoritative base_url");
-            }
-            if !c.base_url.is_empty() {
-                match rewrite_url_for_credential_base_with_mode(&up_url, &c.base_url, &c.auth_mode) {
-                    Ok(rewritten) => up_url = rewritten,
-                    Err(e) => {
-                        self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
-                        return text_response(403, format!("invalid upstream credential base_url: {e}"));
+        let raw_method = Method::from_bytes(up_method_str.as_bytes()).unwrap_or(Method::POST);
+        let raw_body_for_reprepare = body_bytes.clone();
+        let build_prepared = |active_cred: Option<&UpstreamCredentialDto>,
+                              req_body: Bytes|
+         -> Result<(String, crate::identity::PreparedUpstreamRequest), Response<EdgeBody>> {
+            let mut up_url = raw_up_url.to_string();
+            if let Some(c) = active_cred {
+                if !c.headers.is_empty() && c.base_url.trim().is_empty() {
+                    return Err(text_response(
+                        403,
+                        "upstream credential missing authoritative base_url",
+                    ));
+                }
+                if !c.base_url.is_empty() {
+                    match rewrite_url_for_credential_base_with_mode(
+                        &up_url,
+                        &c.base_url,
+                        &c.auth_mode,
+                    ) {
+                        Ok(rewritten) => up_url = rewritten,
+                        Err(e) => {
+                            return Err(text_response(
+                                403,
+                                format!("invalid upstream credential base_url: {e}"),
+                            ));
+                        }
                     }
                 }
             }
-        }
-
-        let raw_method = Method::from_bytes(up_method_str.as_bytes()).unwrap_or(Method::POST);
-        let prepared = match prepare_landing_http_request(
-            raw_method,
-            &up_url,
-            orig_headers,
-            body_bytes,
-            &claims,
-            cred.as_ref(),
-            is_failover_retry,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                let sc = e.status_code();
-                self.record_receipt(&claims, ingress_bytes, 0, sc, 0, start.elapsed());
-                return json_response(
-                    sc,
-                    &serde_json::json!({ "error": { "code": e.code(), "message": e.to_string() } }),
-                );
+            match prepare_landing_http_request(
+                raw_method.clone(),
+                &up_url,
+                orig_headers,
+                req_body,
+                &claims,
+                active_cred,
+                is_failover_retry,
+            ) {
+                Ok(p) => Ok((up_url, p)),
+                Err(e) => {
+                    let sc = e.status_code();
+                    Err(json_response(
+                        sc,
+                        &serde_json::json!({ "error": { "code": e.code(), "message": e.to_string() } }),
+                    ))
+                }
             }
         };
-        let req_meta = extract_request_meta(&up_url, &prepared.body);
-        let agy_bridge = prepared.agy_bridge;
+
+        let (mut up_url, mut prepared) = match build_prepared(cred.as_ref(), body_bytes) {
+            Ok(v) => v,
+            Err(err_resp) => {
+                self.record_receipt(
+                    &claims,
+                    ingress_bytes,
+                    0,
+                    err_resp.status().as_u16(),
+                    0,
+                    start.elapsed(),
+                );
+                return err_resp;
+            }
+        };
 
         // Reserve authoritative per-account concurrency permit from Central immediately BEFORE
         // dispatching to the upstream provider (shared atomically with Central gateway slots!).
         let mut pre_dispatch_cancel = admitted.cancel_receiver();
         let account_permit = match self
-            .acquire_account_permit_with_wait(&claims, &mut pre_dispatch_cancel)
+            .acquire_account_permit_with_wait_until(
+                &claims,
+                &mut pre_dispatch_cancel,
+                Some(header_deadline),
+            )
             .await
         {
             Ok(p) => p,
@@ -3075,6 +3379,124 @@ impl EdgeServer {
             }
         };
 
+        // Revalidate cached credential freshness & policy_version AFTER permit queuing so a
+        // credential nearing expiry or superseded while waiting in queue is refreshed before dial!
+        let cred_stale_against_permit = |cand: Option<&UpstreamCredentialDto>| -> bool {
+            cand.is_some_and(|c| {
+                let expiring_soon = c.expires_at_unix > 0 && c.expires_at_unix - now_unix() <= 15;
+                let policy_changed = account_permit.as_ref().is_some_and(|p| {
+                    p.policy_version() > 0
+                        && c.policy_version > 0
+                        && p.policy_version() != c.policy_version
+                });
+                expiring_soon || policy_changed
+            })
+        };
+        if cred_stale_against_permit(cred.as_ref()) {
+            let mut refreshed_ok = false;
+            for _ in 0..2 {
+                if Instant::now() >= header_deadline {
+                    drop(account_permit);
+                    return header_timeout_resp(ingress_bytes);
+                }
+                self.evict_upstream_credential(&claims.lease_id, claims.account_id);
+                match self
+                    .resolve_upstream_credential_until(&claims, Some(header_deadline))
+                    .await
+                {
+                    Ok(fresh_cred) => {
+                        if cred_stale_against_permit(fresh_cred.as_ref()) {
+                            continue;
+                        }
+                        cred = fresh_cred;
+                        refreshed_ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        drop(account_permit);
+                        if Instant::now() >= header_deadline {
+                            return header_timeout_resp(ingress_bytes);
+                        }
+                        let (sc, code, client_msg) = match e {
+                            CredentialError::Forbidden(_) => (
+                                403,
+                                "upstream_credential_forbidden",
+                                "upstream credential forbidden",
+                            ),
+                            CredentialError::Unavailable(_) => (
+                                502,
+                                "upstream_credential_unavailable",
+                                "upstream credential unavailable",
+                            ),
+                        };
+                        self.record_receipt(&claims, ingress_bytes, 0, sc, 0, start.elapsed());
+                        return json_response(
+                            sc,
+                            &serde_json::json!({ "error": { "code": code, "message": client_msg } }),
+                        );
+                    }
+                }
+            }
+            if !refreshed_ok {
+                drop(account_permit);
+                self.record_receipt(&claims, ingress_bytes, 0, 503, 0, start.elapsed());
+                return json_response(
+                    503,
+                    &serde_json::json!({
+                        "error": {
+                            "code": "upstream_credential_stale",
+                            "message": "refreshed upstream credential remained superseded or near expiry",
+                        }
+                    }),
+                );
+            }
+            match build_prepared(cred.as_ref(), raw_body_for_reprepare) {
+                Ok((new_url, new_prep)) => {
+                    up_url = new_url;
+                    prepared = new_prep;
+                }
+                Err(err_resp) => {
+                    drop(account_permit);
+                    self.record_receipt(
+                        &claims,
+                        ingress_bytes,
+                        0,
+                        err_resp.status().as_u16(),
+                        0,
+                        start.elapsed(),
+                    );
+                    return err_resp;
+                }
+            }
+        }
+
+        let req_meta = extract_request_meta(&up_url, &prepared.body);
+        let agy_bridge = prepared.agy_bridge;
+
+        // Enforce final deadline & revocation check BEFORE constructing or polling upstream dispatch
+        // so an expired request can NEVER submit a POST on a ready pooled sender!
+        if pre_dispatch_cancel.borrow().is_some() {
+            drop(account_permit);
+            self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
+            return json_response(403, &serde_json::json!({
+                "error": { "code": "lease_revoked", "message": "lease revoked before upstream dispatch" }
+            }));
+        }
+        if header_deadline.saturating_duration_since(Instant::now()).is_zero() {
+            drop(account_permit);
+            warn!(
+                "berth-edge[{}] upstream response header deadline ({:?}) exceeded prior to dispatch account={}",
+                self.cfg.node_name, header_timeout, claims.account_id
+            );
+            self.record_receipt(&claims, ingress_bytes, 0, 504, 0, start.elapsed());
+            return json_response(504, &serde_json::json!({
+                "error": {
+                    "code": "upstream_response_header_timeout",
+                    "message": "upstream provider did not return response headers within deadline",
+                }
+            }));
+        }
+
         let mut pre_permit_lost = account_permit.as_ref().map(|p| p.lost_receiver());
         let up_resp = {
             let do_http_fut = self.upstream.do_http(
@@ -3085,6 +3507,21 @@ impl EdgeServer {
                 Some(&claims),
             );
             tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(header_deadline)) => {
+                    drop(account_permit);
+                    warn!(
+                        "berth-edge[{}] upstream response header deadline ({:?}) exceeded account={}",
+                        self.cfg.node_name, header_timeout, claims.account_id
+                    );
+                    self.record_receipt(&claims, ingress_bytes, 0, 504, 0, start.elapsed());
+                    return json_response(504, &serde_json::json!({
+                        "error": {
+                            "code": "upstream_response_header_timeout",
+                            "message": "upstream provider did not return response headers within deadline",
+                        }
+                    }));
+                }
                 _ = wait_revoked(&mut pre_dispatch_cancel) => {
                     drop(account_permit);
                     self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
@@ -3149,45 +3586,85 @@ impl EdgeServer {
                 AntigravityBridgeMode::ModelsList | AntigravityBridgeMode::UnaryGenerate
             )
         {
-            let raw_body = tokio::select! {
-                _ = wait_revoked(&mut pre_dispatch_cancel) => {
+            let idle_timeout = self.cfg.stream_upstream_idle_timeout();
+            let raw_body = match collect_agy_unary_body(
+                up_resp.into_body(),
+                16 * 1024 * 1024,
+                idle_timeout,
+                &mut pre_dispatch_cancel,
+                pre_permit_lost.as_mut(),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(AgyUnaryError::Revoked) => {
                     drop(account_permit);
                     self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
                     return json_response(403, &serde_json::json!({
                         "error": { "code": "lease_revoked", "message": "lease revoked while collecting upstream response" }
                     }));
                 }
-                _ = async {
-                    if let Some(ref mut prx) = pre_permit_lost {
-                        wait_permit_lost(prx).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                Err(AgyUnaryError::PermitLost) => {
                     drop(account_permit);
                     self.record_receipt(&claims, ingress_bytes, 0, 503, 0, start.elapsed());
                     return json_response(503, &serde_json::json!({
                         "error": { "code": "account_permit_lost", "message": "account permit expired while collecting upstream response" }
                     }));
                 }
-                res = collect_capped(up_resp.into_body(), 16 * 1024 * 1024) => match res {
-                    Ok(b) => b,
-                    Err(e) => {
-                        drop(account_permit);
-                        self.record_receipt(&claims, ingress_bytes, 0, 502, 0, start.elapsed());
-                        return text_response(502, format!("read upstream response failed: {e}"));
-                    }
+                Err(AgyUnaryError::IdleTimeout) => {
+                    drop(account_permit);
+                    self.record_receipt(&claims, ingress_bytes, 0, 504, 0, start.elapsed());
+                    return json_response(504, &serde_json::json!({
+                        "error": {
+                            "code": "upstream_stream_idle_timeout",
+                            "message": "upstream timed out while streaming unary response body",
+                        }
+                    }));
+                }
+                Err(AgyUnaryError::Read(msg)) => {
+                    drop(account_permit);
+                    self.record_receipt(&claims, ingress_bytes, 0, 502, 0, start.elapsed());
+                    return text_response(502, format!("read upstream response failed: {msg}"));
                 }
             };
-            drop(account_permit);
             let transformed = match agy_bridge {
                 AntigravityBridgeMode::ModelsList => transform_v1internal_models_response(&raw_body),
                 AntigravityBridgeMode::UnaryGenerate => unwrap_v1internal_unary_response(&raw_body),
                 _ => raw_body.to_vec(),
             };
-            if let Err(e) = admitted.pre_debit(transformed.len() as i64).await {
-                self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
-                return admission_error_response(&e);
+            let debit_res = debit_agy_unary_body(
+                &admitted,
+                transformed.len() as i64,
+                &mut pre_dispatch_cancel,
+                pre_permit_lost.as_mut(),
+            )
+            .await;
+            drop(account_permit);
+            match debit_res {
+                Ok(()) => {}
+                Err(AgyUnaryDebitError::Revoked) => {
+                    self.record_receipt(&claims, ingress_bytes, 0, 403, 0, start.elapsed());
+                    return json_response(403, &serde_json::json!({
+                        "error": { "code": "lease_revoked", "message": "lease revoked before delivering upstream response" }
+                    }));
+                }
+                Err(AgyUnaryDebitError::PermitLost) => {
+                    self.record_receipt(&claims, ingress_bytes, 0, 503, 0, start.elapsed());
+                    return json_response(503, &serde_json::json!({
+                        "error": { "code": "account_permit_lost", "message": "account permit expired before delivering upstream response" }
+                    }));
+                }
+                Err(AgyUnaryDebitError::Admission(e)) => {
+                    self.record_receipt(
+                        &claims,
+                        ingress_bytes,
+                        0,
+                        e.http_status_and_code().0,
+                        0,
+                        start.elapsed(),
+                    );
+                    return admission_error_response(&e);
+                }
             }
             let mut sniffer = UsageStreamSniffer::new_http(req_meta, false, None);
             sniffer.feed_http_chunk(&transformed);
@@ -3239,15 +3716,29 @@ impl EdgeServer {
         let unwrap_agy_sse =
             status.is_success() && !is_compressed && agy_bridge == AntigravityBridgeMode::StreamGenerate;
 
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
+        let term_err: Arc<Mutex<Option<EdgeBodyError>>> = Arc::new(Mutex::new(None));
+        let term_err_bg = Arc::clone(&term_err);
+        let upstream_idle_timeout = self.cfg.stream_upstream_idle_timeout();
+        let downstream_write_timeout = self.cfg.stream_downstream_write_timeout();
         let me = Arc::clone(&self);
         tokio::spawn(async move {
+            #[derive(Clone, Copy)]
+            enum SendOutcome {
+                Sent,
+                Closed,
+                Revoked,
+                PermitLost,
+                WriteStall,
+            }
+
             let mut admitted = admitted;
             let mut permit_guard = account_permit;
             let mut permit_lost_rx = permit_guard.as_ref().map(|p| p.lost_receiver());
             let mut body_opt = Some(up_resp.into_body());
             let mut egress_bytes = 0i64;
             let mut ttft_ms = 0i64;
+            let mut terminal_status = status.as_u16();
             let mut cancel_rx = admitted.cancel_receiver();
             let mut sniffer =
                 UsageStreamSniffer::new_http(req_meta, is_sse, content_encoding.as_deref());
@@ -3258,19 +3749,31 @@ impl EdgeServer {
                 let frame_opt = {
                     let body = body_opt.as_mut().expect("body active in streaming loop");
                     tokio::select! {
+                        biased;
                         _ = tx.closed() => {
                             // Downstream disconnected even on a quiet stream: abort upstream and release permit immediately!
+                            if terminal_status < 400 {
+                                terminal_status = 499;
+                            }
                             break;
                         }
                         _ = wait_revoked(&mut cancel_rx) => {
                             // Drop upstream body & release permit BEFORE best-effort non-blocking SSE notice!
                             drop(body_opt.take());
                             drop(permit_guard.take());
+                            admitted.release_grant_slot();
+                            if terminal_status < 400 {
+                                terminal_status = 403;
+                            }
                             if is_sse && !is_compressed {
                                 let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
                                     b"event: error\ndata: {\"code\":\"cage_rebind_required\",\"reason\":\"stream_revoked\"}\n\n"
                                 ))));
                             }
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                            );
                             break;
                         }
                         _ = async {
@@ -3282,11 +3785,41 @@ impl EdgeServer {
                         } => {
                             drop(body_opt.take());
                             drop(permit_guard.take());
+                            admitted.release_grant_slot();
+                            if terminal_status < 400 {
+                                terminal_status = 503;
+                            }
                             if is_sse && !is_compressed {
                                 let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
                                     b"event: error\ndata: {\"code\":\"account_permit_lost\",\"reason\":\"permit_lost\"}\n\n"
                                 ))));
                             }
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                            );
+                            break;
+                        }
+                        _ = tokio::time::sleep(upstream_idle_timeout) => {
+                            drop(body_opt.take());
+                            drop(permit_guard.take());
+                            admitted.release_grant_slot();
+                            if terminal_status < 400 {
+                                terminal_status = 504;
+                            }
+                            warn!(
+                                "berth-edge[{}] upstream stream idle timeout ({:?}) account={} orig_status={}",
+                                me.cfg.node_name, upstream_idle_timeout, claims.account_id, status.as_u16()
+                            );
+                            if is_sse && !is_compressed {
+                                let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
+                                    b"event: error\ndata: {\"code\":\"upstream_stream_idle_timeout\"}\n\n"
+                                ))));
+                            }
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_timeout_body_error("upstream stream idle timeout"),
+                            );
                             break;
                         }
                         f = body.frame() => f,
@@ -3313,15 +3846,39 @@ impl EdgeServer {
                             sniffer.feed_http_chunk(&out_chunk);
                             // Fence grant refill inside cancellation/permit-loss select so slow refill never holds permit past expiry!
                             let debit_res = tokio::select! {
-                                _ = tx.closed() => None,
-                                _ = wait_revoked(&mut cancel_rx) => None,
+                                biased;
+                                _ = tx.closed() => {
+                                    if terminal_status < 400 {
+                                        terminal_status = 499;
+                                    }
+                                    None
+                                }
+                                _ = wait_revoked(&mut cancel_rx) => {
+                                    if terminal_status < 400 {
+                                        terminal_status = 403;
+                                    }
+                                    set_terminal_body_error(
+                                        &term_err_bg,
+                                        stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                    );
+                                    None
+                                }
                                 _ = async {
                                     if let Some(ref mut prx) = permit_lost_rx {
                                         wait_permit_lost(prx).await;
                                     } else {
                                         std::future::pending::<()>().await;
                                     }
-                                } => None,
+                                } => {
+                                    if terminal_status < 400 {
+                                        terminal_status = 503;
+                                    }
+                                    set_terminal_body_error(
+                                        &term_err_bg,
+                                        stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                                    );
+                                    None
+                                }
                                 res = admitted.pre_debit_up_to_tracked(out_chunk.len() as i64) => Some(res),
                             };
                             let Some(debit_res) = debit_res else {
@@ -3340,53 +3897,109 @@ impl EdgeServer {
                                         admitted.release_grant_slot();
                                     }
                                     if n > 0 {
-                                        // Preserve already-funded delivery under healthy backpressure (no
-                                        // arbitrary 2s timeout!). If client closes or stream is revoked
-                                        // before enqueue, refund the confirmed-unsent debit in WAL!
-                                        let send_ok = if exhausted {
-                                            tokio::select! {
-                                                _ = tx.closed() => false,
-                                                _ = wait_revoked(&mut cancel_rx) => false,
-                                                res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => res.is_ok(),
-                                            }
-                                        } else {
-                                            tokio::select! {
-                                                _ = tx.closed() => false,
-                                                _ = wait_revoked(&mut cancel_rx) => false,
-                                                _ = async {
-                                                    if let Some(ref mut prx) = permit_lost_rx {
-                                                        wait_permit_lost(prx).await;
-                                                    } else {
-                                                        std::future::pending::<()>().await;
-                                                    }
-                                                } => false,
-                                                res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => res.is_ok(),
+                                        // Bound downstream send stall so a connected but non-reading client
+                                        // releases upstream, permits, and grant slots cleanly while refunding
+                                        // any confirmed-unsent WAL debit. Always check permit_lost_rx even
+                                        // after early release so already-signaled permit loss cannot be bypassed.
+                                        let send_outcome = tokio::select! {
+                                            biased;
+                                            _ = tx.closed() => SendOutcome::Closed,
+                                            _ = wait_revoked(&mut cancel_rx) => SendOutcome::Revoked,
+                                            _ = async {
+                                                if let Some(ref mut prx) = permit_lost_rx {
+                                                    wait_permit_lost(prx).await;
+                                                } else {
+                                                    std::future::pending::<()>().await;
+                                                }
+                                            } => SendOutcome::PermitLost,
+                                            _ = tokio::time::sleep(downstream_write_timeout) => SendOutcome::WriteStall,
+                                            res = tx.send(Ok(Frame::data(out_chunk.slice(..n)))) => {
+                                                if res.is_ok() { SendOutcome::Sent } else { SendOutcome::Closed }
                                             }
                                         };
-                                        if !send_ok {
-                                            admitted.refund_confirmed_unsent(&debit_id, n as i64);
-                                            break;
+                                        match send_outcome {
+                                            SendOutcome::Sent => {
+                                                admitted.mark_debit_settled(&debit_id);
+                                                egress_bytes += n as i64;
+                                            }
+                                            other => {
+                                                admitted.refund_confirmed_unsent(&debit_id, n as i64);
+                                                drop(body_opt.take());
+                                                drop(permit_guard.take());
+                                                admitted.release_grant_slot();
+                                                match other {
+                                                    SendOutcome::Closed => {
+                                                        if terminal_status < 400 {
+                                                            terminal_status = 499;
+                                                        }
+                                                    }
+                                                    SendOutcome::WriteStall => {
+                                                        if terminal_status < 400 {
+                                                            terminal_status = 504;
+                                                        }
+                                                        set_terminal_body_error(
+                                                            &term_err_bg,
+                                                            stream_timeout_body_error("downstream write stall timeout"),
+                                                        );
+                                                    }
+                                                    SendOutcome::Revoked => {
+                                                        if terminal_status < 400 {
+                                                            terminal_status = 403;
+                                                        }
+                                                        set_terminal_body_error(
+                                                            &term_err_bg,
+                                                            stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                                        );
+                                                    }
+                                                    SendOutcome::PermitLost => {
+                                                        if terminal_status < 400 {
+                                                            terminal_status = 503;
+                                                        }
+                                                        set_terminal_body_error(
+                                                            &term_err_bg,
+                                                            stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                                                        );
+                                                    }
+                                                    SendOutcome::Sent => {}
+                                                }
+                                                break;
+                                            }
                                         }
-                                        admitted.mark_debit_settled(&debit_id);
-                                        egress_bytes += n as i64;
                                     }
                                     if exhausted {
+                                        if terminal_status < 400 {
+                                            terminal_status = 403;
+                                        }
                                         if is_sse && !is_compressed {
                                             let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
                                                 b"event: error\ndata: {\"code\":\"landing_grant_exhausted\"}\n\n"
                                             ))));
                                         }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_io_body_error(std::io::ErrorKind::PermissionDenied, "landing_grant_exhausted"),
+                                        );
                                         break;
                                     }
                                 }
-                                Err(_) => {
+                                Err(err) => {
                                     drop(body_opt.take());
                                     drop(permit_guard.take());
-                                    if is_sse && !is_compressed {
-                                        let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
-                                            b"event: error\ndata: {\"code\":\"landing_grant_exhausted\"}\n\n"
-                                        ))));
+                                    admitted.release_grant_slot();
+                                    let (err_status, err_code) = err.http_status_and_code();
+                                    if terminal_status < 400 {
+                                        terminal_status = err_status;
                                     }
+                                    if is_sse && !is_compressed {
+                                        let notice = format!(
+                                            "event: error\ndata: {{\"code\":\"{err_code}\"}}\n\n"
+                                        );
+                                        let _ = tx.try_send(Ok(Frame::data(Bytes::from(notice))));
+                                    }
+                                    set_terminal_body_error(
+                                        &term_err_bg,
+                                        stream_io_body_error(std::io::ErrorKind::Other, err_code),
+                                    );
                                     break;
                                 }
                             }
@@ -3396,13 +4009,65 @@ impl EdgeServer {
                                 // is flushed at EOF so frame ordering (DATA before TRAILERS) holds.
                                 deferred_trailers.push(frame);
                             } else {
-                                let send_ok = tokio::select! {
-                                    _ = tx.closed() => false,
-                                    _ = wait_revoked(&mut cancel_rx) => false,
-                                    res = tx.send(Ok(frame)) => res.is_ok(),
+                                let send_outcome = tokio::select! {
+                                    biased;
+                                    _ = tx.closed() => SendOutcome::Closed,
+                                    _ = wait_revoked(&mut cancel_rx) => SendOutcome::Revoked,
+                                    _ = async {
+                                        if let Some(ref mut prx) = permit_lost_rx {
+                                            wait_permit_lost(prx).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => SendOutcome::PermitLost,
+                                    _ = tokio::time::sleep(downstream_write_timeout) => SendOutcome::WriteStall,
+                                    res = tx.send(Ok(frame)) => {
+                                        if res.is_ok() { SendOutcome::Sent } else { SendOutcome::Closed }
+                                    }
                                 };
-                                if !send_ok {
-                                    break;
+                                match send_outcome {
+                                    SendOutcome::Sent => {}
+                                    other => {
+                                        drop(body_opt.take());
+                                        drop(permit_guard.take());
+                                        admitted.release_grant_slot();
+                                        match other {
+                                            SendOutcome::Closed => {
+                                                if terminal_status < 400 {
+                                                    terminal_status = 499;
+                                                }
+                                            }
+                                            SendOutcome::WriteStall => {
+                                                if terminal_status < 400 {
+                                                    terminal_status = 504;
+                                                }
+                                                set_terminal_body_error(
+                                                    &term_err_bg,
+                                                    stream_timeout_body_error("downstream write stall timeout"),
+                                                );
+                                            }
+                                            SendOutcome::Revoked => {
+                                                if terminal_status < 400 {
+                                                    terminal_status = 403;
+                                                }
+                                                set_terminal_body_error(
+                                                    &term_err_bg,
+                                                    stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                                );
+                                            }
+                                            SendOutcome::PermitLost => {
+                                                if terminal_status < 400 {
+                                                    terminal_status = 503;
+                                                }
+                                                set_terminal_body_error(
+                                                    &term_err_bg,
+                                                    stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                                                );
+                                            }
+                                            SendOutcome::Sent => {}
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -3411,7 +4076,19 @@ impl EdgeServer {
                         drop(body_opt.take());
                         drop(permit_guard.take());
                         admitted.release_grant_slot();
-                        let _ = tx.send(Err(err)).await;
+                        if terminal_status < 400 {
+                            terminal_status = 502;
+                        }
+                        warn!(
+                            "berth-edge[{}] upstream body stream error account={} orig_status={}: {err}",
+                            me.cfg.node_name, claims.account_id, status.as_u16()
+                        );
+                        if is_sse && !is_compressed {
+                            let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
+                                b"event: error\ndata: {\"code\":\"upstream_stream_error\"}\n\n"
+                            ))));
+                        }
+                        set_terminal_body_error(&term_err_bg, Box::new(err) as EdgeBodyError);
                         break;
                     }
                     None => {
@@ -3420,41 +4097,222 @@ impl EdgeServer {
                         drop(body_opt.take());
                         drop(permit_guard.take());
                         admitted.release_grant_slot();
+                        // Check already-signaled permit loss or revocation before flushing EOF tails/trailers.
+                        if permit_lost_rx.as_ref().is_some_and(|prx| *prx.borrow()) {
+                            if terminal_status < 400 {
+                                terminal_status = 503;
+                            }
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                            );
+                            break;
+                        }
+                        let mut tail_aborted = false;
                         if let Some(ref mut unwrapper) = agy_unwrapper {
                             let tail = unwrapper.finish();
                             if !tail.is_empty() {
                                 sniffer.feed_http_chunk(&tail);
                                 let debit_res = tokio::select! {
-                                    _ = tx.closed() => None,
-                                    _ = wait_revoked(&mut cancel_rx) => None,
+                                    biased;
+                                    _ = tx.closed() => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 499;
+                                        }
+                                        tail_aborted = true;
+                                        None
+                                    }
+                                    _ = wait_revoked(&mut cancel_rx) => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 403;
+                                        }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                        );
+                                        tail_aborted = true;
+                                        None
+                                    }
+                                    _ = async {
+                                        if let Some(ref mut prx) = permit_lost_rx {
+                                            wait_permit_lost(prx).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 503;
+                                        }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                                        );
+                                        tail_aborted = true;
+                                        None
+                                    }
                                     res = admitted.pre_debit_up_to_tracked(tail.len() as i64) => Some(res),
                                 };
-                                if let Some(Ok((allowed, debit_id))) = debit_res {
-                                    let n = (allowed as usize).min(tail.len());
-                                    if n > 0 {
-                                        let sent = tokio::select! {
-                                            _ = tx.closed() => false,
-                                            _ = wait_revoked(&mut cancel_rx) => false,
-                                            res = tx.send(Ok(Frame::data(Bytes::from(tail[..n].to_vec())))) => res.is_ok(),
-                                        };
-                                        if sent {
-                                            admitted.mark_debit_settled(&debit_id);
-                                            egress_bytes += n as i64;
-                                        } else {
-                                            admitted.refund_confirmed_unsent(&debit_id, n as i64);
+                                match debit_res {
+                                    Some(Ok((allowed, debit_id))) => {
+                                        let n = (allowed as usize).min(tail.len());
+                                        let partial = n < tail.len();
+                                        if n > 0 {
+                                            let send_outcome = tokio::select! {
+                                                biased;
+                                                _ = tx.closed() => SendOutcome::Closed,
+                                                _ = wait_revoked(&mut cancel_rx) => SendOutcome::Revoked,
+                                                _ = async {
+                                                    if let Some(ref mut prx) = permit_lost_rx {
+                                                        wait_permit_lost(prx).await;
+                                                    } else {
+                                                        std::future::pending::<()>().await;
+                                                    }
+                                                } => SendOutcome::PermitLost,
+                                                _ = tokio::time::sleep(downstream_write_timeout) => SendOutcome::WriteStall,
+                                                res = tx.send(Ok(Frame::data(Bytes::from(tail[..n].to_vec())))) => {
+                                                    if res.is_ok() { SendOutcome::Sent } else { SendOutcome::Closed }
+                                                }
+                                            };
+                                            match send_outcome {
+                                                SendOutcome::Sent => {
+                                                    admitted.mark_debit_settled(&debit_id);
+                                                    egress_bytes += n as i64;
+                                                }
+                                                other => {
+                                                    admitted.refund_confirmed_unsent(&debit_id, n as i64);
+                                                    tail_aborted = true;
+                                                    match other {
+                                                        SendOutcome::Closed => {
+                                                            if terminal_status < 400 {
+                                                                terminal_status = 499;
+                                                            }
+                                                        }
+                                                        SendOutcome::WriteStall => {
+                                                            if terminal_status < 400 {
+                                                                terminal_status = 504;
+                                                            }
+                                                            set_terminal_body_error(
+                                                                &term_err_bg,
+                                                                stream_timeout_body_error("downstream write stall timeout"),
+                                                            );
+                                                        }
+                                                        SendOutcome::Revoked => {
+                                                            if terminal_status < 400 {
+                                                                terminal_status = 403;
+                                                            }
+                                                            set_terminal_body_error(
+                                                                &term_err_bg,
+                                                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                                            );
+                                                        }
+                                                        SendOutcome::PermitLost => {
+                                                            if terminal_status < 400 {
+                                                                terminal_status = 503;
+                                                            }
+                                                            set_terminal_body_error(
+                                                                &term_err_bg,
+                                                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                                                            );
+                                                        }
+                                                        SendOutcome::Sent => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !tail_aborted && partial {
+                                            tail_aborted = true;
+                                            if terminal_status < 400 {
+                                                terminal_status = 403;
+                                            }
+                                            if is_sse && !is_compressed {
+                                                let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
+                                                    b"event: error\ndata: {\"code\":\"landing_grant_exhausted\"}\n\n"
+                                                ))));
+                                            }
+                                            set_terminal_body_error(
+                                                &term_err_bg,
+                                                stream_io_body_error(std::io::ErrorKind::PermissionDenied, "landing_grant_exhausted"),
+                                            );
                                         }
                                     }
+                                    Some(Err(err)) => {
+                                        tail_aborted = true;
+                                        let (err_status, err_code) = err.http_status_and_code();
+                                        if terminal_status < 400 {
+                                            terminal_status = err_status;
+                                        }
+                                        if is_sse && !is_compressed {
+                                            let notice = format!(
+                                                "event: error\ndata: {{\"code\":\"{err_code}\"}}\n\n"
+                                            );
+                                            let _ = tx.try_send(Ok(Frame::data(Bytes::from(notice))));
+                                        }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_io_body_error(std::io::ErrorKind::Other, err_code),
+                                        );
+                                    }
+                                    None => {}
                                 }
                             }
                         }
-                        for trailer_frame in deferred_trailers.drain(..) {
-                            let sent = tokio::select! {
-                                _ = tx.closed() => false,
-                                _ = wait_revoked(&mut cancel_rx) => false,
-                                res = tx.send(Ok(trailer_frame)) => res.is_ok(),
-                            };
-                            if !sent {
-                                break;
+                        if !tail_aborted {
+                            for trailer_frame in deferred_trailers.drain(..) {
+                                let send_outcome = tokio::select! {
+                                    biased;
+                                    _ = tx.closed() => SendOutcome::Closed,
+                                    _ = wait_revoked(&mut cancel_rx) => SendOutcome::Revoked,
+                                    _ = async {
+                                        if let Some(ref mut prx) = permit_lost_rx {
+                                            wait_permit_lost(prx).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => SendOutcome::PermitLost,
+                                    _ = tokio::time::sleep(downstream_write_timeout) => SendOutcome::WriteStall,
+                                    res = tx.send(Ok(trailer_frame)) => {
+                                        if res.is_ok() { SendOutcome::Sent } else { SendOutcome::Closed }
+                                    }
+                                };
+                                match send_outcome {
+                                    SendOutcome::Sent => {}
+                                    SendOutcome::Closed => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 499;
+                                        }
+                                        break;
+                                    }
+                                    SendOutcome::WriteStall => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 504;
+                                        }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_timeout_body_error("downstream write stall timeout"),
+                                        );
+                                        break;
+                                    }
+                                    SendOutcome::Revoked => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 403;
+                                        }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                        );
+                                        break;
+                                    }
+                                    SendOutcome::PermitLost => {
+                                        if terminal_status < 400 {
+                                            terminal_status = 503;
+                                        }
+                                        set_terminal_body_error(
+                                            &term_err_bg,
+                                            stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "account permit lost"),
+                                        );
+                                        break;
+                                    }
+                                }
                             }
                         }
                         break;
@@ -3463,12 +4321,13 @@ impl EdgeServer {
             }
             drop(body_opt.take());
             drop(permit_guard.take());
+            drop(tx);
             let extracted = sniffer.finish();
             me.record_receipt_with_usage(
                 &claims,
                 ingress_bytes,
                 egress_bytes,
-                status.as_u16(),
+                terminal_status,
                 ttft_ms,
                 start.elapsed(),
                 Some(extracted),
@@ -3476,7 +4335,9 @@ impl EdgeServer {
             drop(admitted);
         });
 
-        resp_builder.body(channel_body(rx)).unwrap()
+        resp_builder
+            .body(channel_body_with_error_slot(rx, term_err))
+            .unwrap()
     }
 
     // ---------- /edge/v1/connect (Landing + Signed BRT2 Hub Handoff; transit retired) ----------
@@ -3508,12 +4369,16 @@ impl EdgeServer {
                     "CONNECT",
                     &connect_target,
                     &headers,
-                    req.into_body().boxed(),
+                    incoming_to_edge_body(req.into_body()),
                     service_tag_override.as_deref(),
                 )
                 .await
             {
-                Ok(resp) => stream_incoming_with_revocation(resp, admitted),
+                Ok(resp) => self.stream_incoming_with_revocation_mode(
+                    resp,
+                    admitted,
+                    RelayStreamMode::ConnectTunnel,
+                ),
                 Err(e) => {
                     warn!("berth-edge[{}] brt2 hub handoff connect failed: {e:#}", self.cfg.node_name);
                     text_response(502, "brt2 hub handoff connect failed")
@@ -3529,7 +4394,14 @@ impl EdgeServer {
         let start = Instant::now();
         let claims = admitted.claims().clone();
         if let Err(e) = admitted.ensure_grant_capacity().await {
-            self.record_receipt(&claims, 0, 0, 403, 0, start.elapsed());
+            self.record_receipt(
+                &claims,
+                0,
+                0,
+                e.http_status_and_code().0,
+                0,
+                start.elapsed(),
+            );
             return admission_error_response(&e);
         }
 
@@ -3548,7 +4420,7 @@ impl EdgeServer {
         let target_conn = target_dialed.stream;
         let _target_lease = target_dialed.stream_lease;
 
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
         let me = Arc::clone(&self);
         let mut req_body = req.into_body();
         let chunk_sz = (self.cfg.pre_debit_chunk_size.min(32 * 1024) as usize).max(4096);
@@ -3680,12 +4552,16 @@ impl EdgeServer {
                     "GET",
                     &up_url,
                     &headers,
-                    req.into_body().boxed(),
+                    incoming_to_edge_body(req.into_body()),
                     service_tag_override.as_deref(),
                 )
                 .await
             {
-                Ok(resp) => stream_incoming_with_revocation_mode(resp, admitted, true),
+                Ok(resp) => self.stream_incoming_with_revocation_mode(
+                    resp,
+                    admitted,
+                    RelayStreamMode::WsBridge,
+                ),
                 Err(e) => {
                     warn!("berth-edge[{}] brt2 hub handoff ws-bridge failed: {e:#}", self.cfg.node_name);
                     text_response(502, "brt2 hub handoff ws-bridge failed")
@@ -3701,7 +4577,14 @@ impl EdgeServer {
         let start = Instant::now();
         let claims = admitted.claims().clone();
         if let Err(e) = admitted.ensure_grant_capacity().await {
-            self.record_receipt(&claims, 0, 0, 403, 0, start.elapsed());
+            self.record_receipt(
+                &claims,
+                0,
+                0,
+                e.http_status_and_code().0,
+                0,
+                start.elapsed(),
+            );
             return admission_error_response(&e);
         }
 
@@ -3754,6 +4637,25 @@ impl EdgeServer {
             .await
         {
             Ok(s) => s,
+            Err(crate::cage::UpstreamError::WsRejected {
+                status,
+                retry_after,
+            }) => {
+                if status == 401 {
+                    self.evict_upstream_credential(&claims.lease_id, claims.account_id);
+                }
+                self.record_receipt(&claims, 0, 0, status, 0, start.elapsed());
+                let mut resp = text_response(
+                    status,
+                    format!("upstream ws upgrade rejected with status {status}"),
+                );
+                if let Some(ra) = retry_after
+                    && let Ok(val) = HeaderValue::from_str(&ra)
+                {
+                    resp.headers_mut().insert(http::header::RETRY_AFTER, val);
+                }
+                return resp;
+            }
             Err(e) => {
                 let sc = match &e {
                     crate::cage::UpstreamError::Ssrf(se) if se.is_policy_forbidden() => 403,
@@ -3764,7 +4666,7 @@ impl EdgeServer {
             }
         };
 
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
         let me = Arc::clone(&self);
         let mut in_reader = IncomingFrameReader::new(req.into_body());
 
@@ -3825,26 +4727,26 @@ impl EdgeServer {
                             continue;
                         }
                         frag_msg_buf = None;
-                    } else if opcode == 0 {
-                        if let Some((orig_op, mut buf)) = frag_msg_buf.take() {
-                            if buf.len().saturating_add(out_payload.len())
-                                > DEFAULT_MAX_WS_FRAME_BYTES
-                            {
-                                turn_gen.fetch_add(1, Ordering::AcqRel);
-                                let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
-                                if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                    let _ = t.send(());
-                                }
-                                break;
+                    } else if opcode == 0
+                        && let Some((orig_op, mut buf)) = frag_msg_buf.take()
+                    {
+                        if buf.len().saturating_add(out_payload.len())
+                            > DEFAULT_MAX_WS_FRAME_BYTES
+                        {
+                            turn_gen.fetch_add(1, Ordering::AcqRel);
+                            let _ = active_turn_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            if let Some(t) = pa_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                let _ = t.send(());
                             }
-                            buf.extend_from_slice(&out_payload);
-                            if !is_fin {
-                                frag_msg_buf = Some((orig_op, buf));
-                                continue;
-                            }
-                            out_op = 0x80 | orig_op;
-                            out_payload = buf;
+                            break;
                         }
+                        buf.extend_from_slice(&out_payload);
+                        if !is_fin {
+                            frag_msg_buf = Some((orig_op, buf));
+                            continue;
+                        }
+                        out_op = 0x80 | orig_op;
+                        out_payload = buf;
                     }
                     if matches!(out_op & 0x0F, 1 | 2) && !out_payload.is_empty() {
                         if let Some(ref ws_ctx) = ws_frame_ctx {
@@ -4000,7 +4902,7 @@ impl EdgeServer {
                     }
                     // Reassemble BOTH fragmented text (1) AND binary (2) upstream JSON messages
                     // even when the final continuation frame is empty; fail closed on oversize.
-                    if matches!(u_opcode, 0 | 1 | 2) {
+                    if matches!(u_opcode, 0..=2) {
                         let mut complete_msg: Option<Vec<u8>> = None;
                         if u_opcode == 1 || u_opcode == 2 {
                             if u_is_fin {
@@ -4137,9 +5039,42 @@ impl EdgeServer {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                 }
             }
+            // Never claim more OAuth tasks than available execution slots: if all slots
+            // are occupied, wait for at least one execution slot to free before polling!
+            if self.oauth_sem.available_permits() == 0 {
+                let freed = tokio::select! {
+                    _ = shutdown.changed() => return,
+                    res = self.oauth_sem.acquire() => res,
+                };
+                let Ok(probe_permit) = freed else {
+                    return;
+                };
+                drop(probe_permit);
+            }
+            // Apply bounded backpressure when either execution OR completion-delivery capacity
+            // is saturated so stalled /complete RPCs can NEVER accumulate an unbounded queue!
+            let avail_exec = self.oauth_sem.available_permits();
+            let avail_del = self.oauth_delivery_sem.available_permits();
+            if avail_exec == 0 || avail_del == 0 {
+                let wait_sem = if avail_del == 0 {
+                    Arc::clone(&self.oauth_delivery_sem)
+                } else {
+                    Arc::clone(&self.oauth_sem)
+                };
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    permit_res = wait_sem.acquire_owned() => {
+                        if permit_res.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            let claim_limit = avail_exec.min(avail_del).clamp(1, 8);
             let poll_res = tokio::select! {
                 _ = shutdown.changed() => return,
-                r = central.poll_oauth_tasks(15) => r,
+                r = central.poll_oauth_tasks_with_limit(15, claim_limit) => r,
             };
             match poll_res {
                 Ok(tasks) => {
@@ -4152,19 +5087,43 @@ impl EdgeServer {
                                 continue;
                             }
                         }
-                        let Ok(permit) = Arc::clone(&self.oauth_sem).acquire_owned().await else {
-                            self.oauth_inflight
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&task.task_id);
-                            continue;
+                        // Reserve BOTH execution and completion-delivery permits UPFRONT so
+                        // completion retries never accumulate unbounded tasks while still
+                        // releasing execution capacity the instant provider I/O completes!
+                        let delivery_permit = match Arc::clone(&self.oauth_delivery_sem)
+                            .acquire_owned()
+                            .await
+                        {
+                            Ok(p) => p,
+                            Err(_) => {
+                                self.oauth_inflight
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&task.task_id);
+                                continue;
+                            }
+                        };
+                        let exec_permit = match Arc::clone(&self.oauth_sem).acquire_owned().await {
+                            Ok(p) => p,
+                            Err(_) => {
+                                drop(delivery_permit);
+                                self.oauth_inflight
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&task.task_id);
+                                continue;
+                            }
                         };
                         let me = Arc::clone(&self);
                         let central_c = Arc::clone(&central);
                         tokio::spawn(async move {
-                            let _permit = permit;
                             let tid = task.task_id.clone();
-                            me.execute_single_oauth_task(&central_c, task).await;
+                            let completion = me.execute_single_oauth_task_only(task).await;
+                            // Release execution semaphore IMMEDIATELY after provider execution so
+                            // completion delivery retries NEVER occupy OAuth execution capacity!
+                            drop(exec_permit);
+                            let _delivery_permit = delivery_permit;
+                            me.report_oauth_completion(&central_c, &completion).await;
                             me.oauth_inflight
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -4185,39 +5144,39 @@ impl EdgeServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn report_oauth_completion(
         &self,
         central: &CentralClient,
-        task_id: &str,
-        claim_id: &str,
-        status_code: u16,
-        resp_headers: &HashMap<String, Vec<String>>,
-        resp_body_b64: &str,
-        resp_body: &str,
-        err_msg: &str,
-        error_phase: Option<&str>,
+        completion: &OAuthCompletionPayload,
     ) {
         // Retry delivery of the already-computed result without ever re-executing the provider POST!
         for attempt in 0..3 {
             match central
                 .complete_oauth_task(
-                    task_id,
-                    claim_id,
-                    status_code,
-                    resp_headers,
-                    resp_body_b64,
-                    resp_body,
-                    err_msg,
-                    error_phase,
+                    &completion.task_id,
+                    &completion.claim_id,
+                    completion.status_code,
+                    &completion.resp_headers,
+                    &completion.resp_body_b64,
+                    &completion.resp_body,
+                    &completion.err_msg,
+                    completion.error_phase,
                 )
                 .await
             {
-                Ok(()) => return,
+                Ok(OAuthCompletionOutcome::Accepted | OAuthCompletionOutcome::Duplicate) => return,
+                Ok(OAuthCompletionOutcome::ExpiredLate) => {
+                    warn!(
+                        "berth-edge[{}] OAuth task {} completion arrived after Central timeout (status={}); skipping retries",
+                        self.cfg.node_name, completion.task_id, completion.status_code
+                    );
+                    return;
+                }
                 Err(e) => {
                     warn!(
-                        "berth-edge[{}] complete_oauth_task {task_id} attempt {} failed: {e:#}",
+                        "berth-edge[{}] complete_oauth_task {} attempt {} failed: {e:#}",
                         self.cfg.node_name,
+                        completion.task_id,
                         attempt + 1
                     );
                     if attempt < 2 {
@@ -4228,26 +5187,19 @@ impl EdgeServer {
         }
     }
 
-    async fn execute_single_oauth_task(
+    async fn execute_single_oauth_task_only(
         &self,
-        central: &CentralClient,
         task: crate::central::OAuthTaskDto,
-    ) {
-        let empty_hdrs: HashMap<String, Vec<String>> = HashMap::new();
+    ) -> OAuthCompletionPayload {
         if task.kind == "health_probe" {
-            self.report_oauth_completion(
-                central,
-                &task.task_id,
-                &task.claim_id,
+            return OAuthCompletionPayload::ok(
+                task.task_id,
+                task.claim_id,
                 200,
-                &empty_hdrs,
-                "",
-                "ok",
-                "",
-                None,
-            )
-            .await;
-            return;
+                HashMap::new(),
+                String::new(),
+                "ok".into(),
+            );
         }
         if let Err(e) = self.ssrf_guard.validate_http_url(&task.target_url) {
             let sanitized_target = task.target_url.split('?').next().unwrap_or("");
@@ -4255,19 +5207,13 @@ impl EdgeServer {
                 "berth-edge[{}] blocked OAuth task {} target {}: {e}",
                 self.cfg.node_name, task.task_id, sanitized_target
             );
-            self.report_oauth_completion(
-                central,
-                &task.task_id,
-                &task.claim_id,
+            return OAuthCompletionPayload::err(
+                task.task_id,
+                task.claim_id,
                 403,
-                &empty_hdrs,
-                "",
-                "",
-                &e.to_string(),
+                e.to_string(),
                 Some("pre_send"),
-            )
-            .await;
-            return;
+            );
         }
         let body = if task.body_base64.is_empty() {
             Bytes::new()
@@ -4275,19 +5221,13 @@ impl EdgeServer {
             match STANDARD.decode(task.body_base64.trim()) {
                 Ok(b) => Bytes::from(b),
                 Err(e) => {
-                    self.report_oauth_completion(
-                        central,
-                        &task.task_id,
-                        &task.claim_id,
+                    return OAuthCompletionPayload::err(
+                        task.task_id,
+                        task.claim_id,
                         0,
-                        &empty_hdrs,
-                        "",
-                        "",
-                        &format!("invalid base64: {e}"),
+                        format!("invalid base64: {e}"),
                         Some("pre_send"),
-                    )
-                    .await;
-                    return;
+                    );
                 }
             }
         };
@@ -4305,8 +5245,29 @@ impl EdgeServer {
                 headers.insert(hn, hv);
             }
         }
+        const OAUTH_DEADLINE_DELIVERY_MARGIN_MS: i64 = 250;
         let tls_profile = TlsProfile::for_oauth(&task.tls_profile);
-        let timeout = resolve_oauth_timeout(task.timeout_ms);
+        let mut timeout = resolve_oauth_timeout(task.timeout_ms);
+        if task.deadline_unix_ms > 0 {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let rem_ms = task.deadline_unix_ms - now_ms;
+            if rem_ms <= OAUTH_DEADLINE_DELIVERY_MARGIN_MS {
+                warn!(
+                    "berth-edge[{}] rejecting OAuth task {} with insufficient remaining deadline ({rem_ms}ms <= {OAUTH_DEADLINE_DELIVERY_MARGIN_MS}ms margin)",
+                    self.cfg.node_name, task.task_id
+                );
+                return OAuthCompletionPayload::err(
+                    task.task_id,
+                    task.claim_id,
+                    0,
+                    "oauth task expired before provider dispatch".into(),
+                    Some("pre_send"),
+                );
+            }
+            timeout = timeout.min(Duration::from_millis(
+                (rem_ms - OAUTH_DEADLINE_DELIVERY_MARGIN_MS) as u64,
+            ));
+        }
         match self
             .upstream
             .do_oauth_http_with_timeout(
@@ -4333,18 +5294,14 @@ impl EdgeServer {
                     res.body.len()
                 );
                 let b64 = STANDARD.encode(&res.body);
-                self.report_oauth_completion(
-                    central,
-                    &task.task_id,
-                    &task.claim_id,
+                OAuthCompletionPayload::ok(
+                    task.task_id,
+                    task.claim_id,
                     res.status,
-                    &res.headers,
-                    &b64,
-                    "",
-                    "",
-                    None,
+                    res.headers,
+                    b64,
+                    String::new(),
                 )
-                .await;
             }
             Err(e) => {
                 let phase = e.phase();
@@ -4352,18 +5309,13 @@ impl EdgeServer {
                     "berth-edge[{}] OAuth task {} failed (phase={phase}): {e}",
                     self.cfg.node_name, task.task_id
                 );
-                self.report_oauth_completion(
-                    central,
-                    &task.task_id,
-                    &task.claim_id,
+                OAuthCompletionPayload::err(
+                    task.task_id,
+                    task.claim_id,
                     0,
-                    &empty_hdrs,
-                    "",
-                    "",
-                    &e.to_string(),
+                    e.to_string(),
                     Some(phase),
                 )
-                .await;
             }
         }
     }
@@ -4385,6 +5337,16 @@ impl EdgeServer {
         claims: &SessionLeaseClaims,
         cancel_rx: &mut watch::Receiver<Option<String>>,
     ) -> Result<Option<ActiveAccountPermit>, Response<EdgeBody>> {
+        self.acquire_account_permit_with_wait_until(claims, cancel_rx, None)
+            .await
+    }
+
+    async fn acquire_account_permit_with_wait_until(
+        &self,
+        claims: &SessionLeaseClaims,
+        cancel_rx: &mut watch::Receiver<Option<String>>,
+        outer_deadline: Option<Instant>,
+    ) -> Result<Option<ActiveAccountPermit>, Response<EdgeBody>> {
         let Some(central) = self.central.clone() else {
             return Ok(None);
         };
@@ -4395,226 +5357,710 @@ impl EdgeServer {
         rand::rngs::OsRng.fill_bytes(&mut rb);
         let op_id = format!("op-{}", hex::encode(rb));
 
-        // Fast path: try immediate atomic reservation against Central/Redis, anchoring deadline BEFORE RPC!
-        let fast_started = tokio::time::Instant::now();
-        match central
-            .acquire_account_permit(&claims.lease_id, claims.account_id, &op_id)
-            .await
+        // Start overall wait deadline BEFORE the first acquire RPC so a slow initial RPC
+        // cannot silently double the configured wait budget.
+        let mut deadline = Instant::now() + ACCOUNT_WAIT_MAX;
+        if let Some(outer) = outer_deadline
+            && outer < deadline
         {
-            Ok(Some(dto)) => {
-                return Ok(Some(ActiveAccountPermit::start(
-                    central,
-                    claims.lease_id.clone(),
-                    dto.account_id,
-                    dto.parent_account_id,
-                    op_id,
-                    dto.ttl_seconds,
-                    fast_started,
-                )));
+            deadline = outer;
+        }
+        // RAII cleanup guard armed BEFORE polling any acquire RPC so lease cancellation,
+        // timeout, or future drop (client disconnect mid-RPC) ALWAYS releases any slot
+        // that Central may have committed for `op_id`.
+        struct PermitAcquireAbandonGuard {
+            central: Arc<CentralClient>,
+            account_id: i64,
+            op_id: String,
+            armed: bool,
+            /// Set once any attempt with `op_id` encountered an ambiguous outcome (transport
+            /// error / timeout / 5xx). A subsequent definitive 403/429 rejection on a retry
+            /// MUST NOT disarm compensation owed to that earlier ambiguous attempt!
+            had_ambiguous: bool,
+        }
+        impl PermitAcquireAbandonGuard {
+            fn arm(&mut self) {
+                self.armed = true;
             }
-            Ok(None) => return Ok(None),
-            Err(PermitError::Forbidden(sc, msg)) => {
-                warn!(
-                    "berth-edge[{}] account permit forbidden account={} status={}: {msg}",
-                    self.cfg.node_name, claims.account_id, sc
-                );
-                Err(json_response(
-                    sc,
-                    &serde_json::json!({
-                        "error": {
-                            "code": "account_permit_forbidden",
-                            "message": "account concurrency permit forbidden",
-                        }
-                    }),
-                ))
+            fn mark_ambiguous(&mut self) {
+                self.had_ambiguous = true;
+                self.armed = true;
             }
-            Err(PermitError::Unavailable(msg)) => {
-                warn!(
-                    "berth-edge[{}] account permit authority unavailable account={}: {msg}",
-                    self.cfg.node_name, claims.account_id
-                );
-                Err(json_response(
+            fn disarm_acquired(&mut self) {
+                self.armed = false;
+                self.had_ambiguous = false;
+            }
+            fn disarm_definitive_non_acquire(&mut self) {
+                if !self.had_ambiguous {
+                    self.armed = false;
+                }
+            }
+        }
+        impl Drop for PermitAcquireAbandonGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let c = Arc::clone(&self.central);
+                    let account_id = self.account_id;
+                    let op_s = self.op_id.clone();
+                    tokio::spawn(async move {
+                        let _ = c.release_account_permit(account_id, 0, &op_s).await;
+                    });
+                }
+            }
+        }
+        let mut abandon_guard = PermitAcquireAbandonGuard {
+            central: Arc::clone(&central),
+            account_id: claims.account_id,
+            op_id: op_id.clone(),
+            armed: false,
+            had_ambiguous: false,
+        };
+
+        // Initial attempt (with bounded transient transport retry using the SAME idempotent op_id!).
+        let mut transient_retries = 0u32;
+        let (sat_max, sat_cur, sat_retry_after) = loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(json_response(
                     503,
                     &serde_json::json!({
                         "error": {
                             "code": "account_permit_unavailable",
-                            "message": "account concurrency permit authority unavailable",
+                            "message": "account concurrency permit authority timed out",
                         }
                     }),
-                ))
+                ));
             }
-            Err(PermitError::Saturated { max, current }) => {
-                // Bounded FIFO wait (at most ACCOUNT_WAIT_QUEUE_MAX waiters, max ACCOUNT_WAIT_MAX total wait).
-                let queue = self.account_queue(claims.account_id);
-                let Ok(_wait_slot) = Arc::clone(&queue.wait_slots).try_acquire_owned() else {
-                    return Err(account_concurrency_limited_response(max, current));
-                };
-                let deadline = Instant::now() + ACCOUNT_WAIT_MAX;
-                let _fifo_guard = tokio::select! {
-                    _ = wait_revoked(cancel_rx) => {
+            let attempt_started = tokio::time::Instant::now();
+            // Arm BEFORE polling the acquire RPC so mid-RPC cancellation/drop releases!
+            abandon_guard.arm();
+            let rpc_res = tokio::select! {
+                _ = wait_revoked(cancel_rx) => {
+                    return Err(json_response(
+                        403,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "lease_revoked",
+                                "message": "lease revoked while acquiring account concurrency slot",
+                            }
+                        }),
+                    ));
+                }
+                r = tokio::time::timeout(
+                    rem,
+                    central.acquire_account_permit(&claims.lease_id, claims.account_id, &op_id),
+                ) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => {
                         return Err(json_response(
-                            403,
+                            503,
                             &serde_json::json!({
                                 "error": {
-                                    "code": "lease_revoked",
-                                    "message": "lease revoked while waiting for account concurrency slot",
+                                    "code": "account_permit_unavailable",
+                                    "message": "account concurrency permit authority timed out",
                                 }
                             }),
                         ));
                     }
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        return Err(account_concurrency_limited_response(max, current));
-                    }
-                    g = queue.fifo_turn.lock() => g,
-                };
-                let mut last_max = max;
-                let mut last_cur = current;
-                loop {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(account_concurrency_limited_response(last_max, last_cur));
-                    }
-                    let sleep_dur = ACCOUNT_WAIT_POLL.min(deadline.saturating_duration_since(now));
-                    tokio::select! {
-                        _ = wait_revoked(cancel_rx) => {
-                            return Err(json_response(
-                                403,
-                                &serde_json::json!({
-                                    "error": {
-                                        "code": "lease_revoked",
-                                        "message": "lease revoked while waiting for account concurrency slot",
-                                    }
-                                }),
-                            ));
+                }
+            };
+            match rpc_res {
+                Ok(Some(dto)) => {
+                    abandon_guard.disarm_acquired();
+                    return Ok(Some(ActiveAccountPermit::start(
+                        central,
+                        claims.lease_id.clone(),
+                        dto.account_id,
+                        dto.parent_account_id,
+                        op_id,
+                        dto.ttl_seconds,
+                        dto.policy_version,
+                        attempt_started,
+                    )));
+                }
+                Ok(None) => {
+                    abandon_guard.disarm_acquired();
+                    return Ok(None);
+                }
+                Err(PermitError::Forbidden(sc, msg)) => {
+                    abandon_guard.disarm_definitive_non_acquire();
+                    warn!(
+                        "berth-edge[{}] account permit forbidden account={} status={}: {msg}",
+                        self.cfg.node_name, claims.account_id, sc
+                    );
+                    return Err(json_response(
+                        sc,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "account_permit_forbidden",
+                                "message": "account concurrency permit forbidden",
+                            }
+                        }),
+                    ));
+                }
+                Err(PermitError::Unavailable(msg)) => {
+                    // Preserve compensation obligation across subsequent attempts!
+                    abandon_guard.mark_ambiguous();
+                    warn!(
+                        "berth-edge[{}] account permit authority unavailable account={} attempt={}: {msg}",
+                        self.cfg.node_name,
+                        claims.account_id,
+                        transient_retries + 1
+                    );
+                    let rem_after = deadline.saturating_duration_since(Instant::now());
+                    if transient_retries < 2 && rem_after > Duration::from_millis(300) {
+                        transient_retries += 1;
+                        let base_ms = 250u64.saturating_mul(1u64 << (transient_retries - 1));
+                        let jitter_ms = rand::thread_rng().gen_range(0..=150u64);
+                        let backoff = Duration::from_millis(base_ms + jitter_ms).min(rem_after);
+                        tokio::select! {
+                            _ = wait_revoked(cancel_rx) => {
+                                return Err(json_response(
+                                    403,
+                                    &serde_json::json!({
+                                        "error": {
+                                            "code": "lease_revoked",
+                                            "message": "lease revoked while retrying account permit",
+                                        }
+                                    }),
+                                ));
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
                         }
-                        _ = tokio::time::sleep(sleep_dur) => {}
+                        continue;
                     }
-                    let rpc_rem = deadline.saturating_duration_since(Instant::now());
-                    if rpc_rem.is_zero() {
-                        return Err(account_concurrency_limited_response(last_max, last_cur));
+                    return Err(json_response(
+                        503,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "account_permit_unavailable",
+                                "message": "account concurrency permit authority unavailable",
+                            }
+                        }),
+                    ));
+                }
+                Err(PermitError::Saturated {
+                    max,
+                    current,
+                    retry_after,
+                }) => {
+                    // Only disarm if no earlier attempt had an ambiguous outcome.
+                    abandon_guard.disarm_definitive_non_acquire();
+                    break (max, current, retry_after);
+                }
+            }
+        };
+
+        // Bounded FIFO wait (at most ACCOUNT_WAIT_QUEUE_MAX waiters, bounded by overall `deadline`).
+        let queue = self.account_queue(claims.account_id);
+        let Ok(_wait_slot) = Arc::clone(&queue.wait_slots).try_acquire_owned() else {
+            return Err(account_concurrency_limited_response_with_retry_after(
+                sat_max,
+                sat_cur,
+                sat_retry_after,
+            ));
+        };
+        let _fifo_guard = tokio::select! {
+            _ = wait_revoked(cancel_rx) => {
+                return Err(json_response(
+                    403,
+                    &serde_json::json!({
+                        "error": {
+                            "code": "lease_revoked",
+                            "message": "lease revoked while waiting for account concurrency slot",
+                        }
+                    }),
+                ));
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                return Err(account_concurrency_limited_response_with_retry_after(
+                    sat_max,
+                    sat_cur,
+                    sat_retry_after,
+                ));
+            }
+            g = queue.fifo_turn.lock() => g,
+        };
+        let mut last_max = sat_max;
+        let mut last_cur = sat_cur;
+        let mut last_retry_after = sat_retry_after;
+        let mut next_poll_wait = compute_permit_retry_delay(sat_retry_after);
+        let mut wait_transient_retries = 0u32;
+        loop {
+            let now = Instant::now();
+            let rem_budget = deadline.saturating_duration_since(now);
+            if rem_budget.is_zero() {
+                return Err(account_concurrency_limited_response_with_retry_after(
+                    last_max,
+                    last_cur,
+                    last_retry_after,
+                ));
+            }
+            // Honor Central's explicit Retry-After minimum: if it exceeds remaining wait budget,
+            // return 429 immediately rather than retrying before Central's requested floor!
+            if let Some(min_ra) = last_retry_after
+                && min_ra >= rem_budget
+            {
+                return Err(account_concurrency_limited_response_with_retry_after(
+                    last_max,
+                    last_cur,
+                    Some(min_ra),
+                ));
+            }
+            let sleep_dur = next_poll_wait.min(rem_budget);
+            tokio::select! {
+                _ = wait_revoked(cancel_rx) => {
+                    return Err(json_response(
+                        403,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "lease_revoked",
+                                "message": "lease revoked while waiting for account concurrency slot",
+                            }
+                        }),
+                    ));
+                }
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+            let rpc_rem = deadline.saturating_duration_since(Instant::now());
+            if rpc_rem.is_zero() {
+                return Err(account_concurrency_limited_response_with_retry_after(
+                    last_max,
+                    last_cur,
+                    last_retry_after,
+                ));
+            }
+            let retry_started = tokio::time::Instant::now();
+            abandon_guard.arm();
+            let rpc_res = tokio::select! {
+                _ = wait_revoked(cancel_rx) => {
+                    return Err(json_response(
+                        403,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "lease_revoked",
+                                "message": "lease revoked while acquiring account concurrency slot",
+                            }
+                        }),
+                    ));
+                }
+                r = tokio::time::timeout(
+                    rpc_rem,
+                    central.acquire_account_permit(&claims.lease_id, claims.account_id, &op_id),
+                ) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        return Err(account_concurrency_limited_response_with_retry_after(
+                            last_max,
+                            last_cur,
+                            last_retry_after,
+                        ));
                     }
-                    let retry_started = tokio::time::Instant::now();
-                    let rpc_res = match tokio::time::timeout(
-                        rpc_rem,
-                        central.acquire_account_permit(&claims.lease_id, claims.account_id, &op_id),
-                    )
-                    .await
+                }
+            };
+            match rpc_res {
+                Ok(Some(dto)) => {
+                    abandon_guard.disarm_acquired();
+                    return Ok(Some(ActiveAccountPermit::start(
+                        central,
+                        claims.lease_id.clone(),
+                        dto.account_id,
+                        dto.parent_account_id,
+                        op_id,
+                        dto.ttl_seconds,
+                        dto.policy_version,
+                        retry_started,
+                    )));
+                }
+                Ok(None) => {
+                    abandon_guard.disarm_acquired();
+                    return Ok(None);
+                }
+                Err(PermitError::Saturated {
+                    max: m,
+                    current: c,
+                    retry_after,
+                }) => {
+                    abandon_guard.disarm_definitive_non_acquire();
+                    last_max = m;
+                    last_cur = c;
+                    last_retry_after = retry_after;
+                    next_poll_wait = compute_permit_retry_delay(retry_after);
+                }
+                Err(PermitError::Forbidden(sc, msg)) => {
+                    abandon_guard.disarm_definitive_non_acquire();
+                    warn!(
+                        "berth-edge[{}] account permit forbidden after wait account={} status={}: {msg}",
+                        self.cfg.node_name, claims.account_id, sc
+                    );
+                    return Err(json_response(
+                        sc,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "account_permit_forbidden",
+                                "message": "account concurrency permit forbidden",
+                            }
+                        }),
+                    ));
+                }
+                Err(PermitError::Unavailable(msg)) => {
+                    // Preserve compensation obligation across subsequent attempts!
+                    abandon_guard.mark_ambiguous();
+                    warn!(
+                        "berth-edge[{}] account permit authority unavailable after wait account={}: {msg}",
+                        self.cfg.node_name, claims.account_id
+                    );
+                    if wait_transient_retries < 2
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(300)
                     {
-                        Ok(r) => r,
-                        Err(_) => return Err(account_concurrency_limited_response(last_max, last_cur)),
-                    };
-                    match rpc_res {
-                        Ok(Some(dto)) => {
-                            return Ok(Some(ActiveAccountPermit::start(
-                                central,
-                                claims.lease_id.clone(),
-                                dto.account_id,
-                                dto.parent_account_id,
-                                op_id,
-                                dto.ttl_seconds,
-                                retry_started,
-                            )));
-                        }
-                        Ok(None) => return Ok(None),
-                        Err(PermitError::Saturated { max: m, current: c }) => {
-                            last_max = m;
-                            last_cur = c;
-                        }
-                        Err(PermitError::Forbidden(sc, msg)) => {
-                            warn!(
-                                "berth-edge[{}] account permit forbidden after wait account={} status={}: {msg}",
-                                self.cfg.node_name, claims.account_id, sc
-                            );
-                            return Err(json_response(
-                                sc,
-                                &serde_json::json!({
-                                    "error": {
-                                        "code": "account_permit_forbidden",
-                                        "message": "account concurrency permit forbidden",
-                                    }
-                                }),
-                            ));
-                        }
-                        Err(PermitError::Unavailable(msg)) => {
-                            warn!(
-                                "berth-edge[{}] account permit authority unavailable after wait account={}: {msg}",
-                                self.cfg.node_name, claims.account_id
-                            );
-                            return Err(json_response(
-                                503,
-                                &serde_json::json!({
-                                    "error": {
-                                        "code": "account_permit_unavailable",
-                                        "message": "account concurrency permit authority unavailable",
-                                    }
-                                }),
-                            ));
-                        }
+                        wait_transient_retries += 1;
+                        last_retry_after = None;
+                        next_poll_wait = Duration::from_millis(
+                            250u64.saturating_mul(1u64 << (wait_transient_retries - 1))
+                                + rand::thread_rng().gen_range(0..=150u64),
+                        );
+                        continue;
                     }
+                    return Err(json_response(
+                        503,
+                        &serde_json::json!({
+                            "error": {
+                                "code": "account_permit_unavailable",
+                                "message": "account concurrency permit authority unavailable",
+                            }
+                        }),
+                    ));
                 }
             }
         }
     }
 
-    // ---------- Ephemeral RAM-only Upstream Credential Cache ----------
+    // ---------- Ephemeral RAM-only Upstream Credential Cache (Generation-Aware Singleflight + Bounded SWR) ----------
 
     async fn resolve_upstream_credential(
         &self,
         claims: &SessionLeaseClaims,
     ) -> Result<Option<UpstreamCredentialDto>, CredentialError> {
-        let Some(central) = &self.central else {
+        self.resolve_upstream_credential_until(claims, None).await
+    }
+
+    async fn resolve_upstream_credential_until(
+        &self,
+        claims: &SessionLeaseClaims,
+        deadline: Option<Instant>,
+    ) -> Result<Option<UpstreamCredentialDto>, CredentialError> {
+        let Some(central) = self.central.clone() else {
             return Ok(None);
         };
         if claims.lease_id.is_empty() || claims.account_id <= 0 {
             return Ok(None);
         }
         let key = format!("{}:{}", claims.lease_id, claims.account_id);
-        let now = Instant::now();
-        {
-            let map = self.creds.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get(&key) {
-                if now < entry.expires_at {
-                    return Ok(Some(entry.cred.clone()));
+        let remaining_budget = || -> Duration {
+            match deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()),
+                None => Duration::from_secs(15),
+            }
+        };
+
+        // Loop at most twice: if an eviction supersedes an in-flight fetch on round 0, immediately
+        // discard the superseded credential and issue ONE fresh fetch with a brand-new flight_id!
+        for _round in 0..2 {
+            let now = Instant::now();
+            let now_u = now_unix();
+            let (flight_id, stale_grace_candidate, mut rx, is_leader) = {
+                let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stale_cand = None;
+                if let Some(entry) = st.entries.get(&key) {
+                    let hard_rem = if entry.cred.expires_at_unix > 0 {
+                        entry.cred.expires_at_unix - now_u
+                    } else {
+                        i64::MAX
+                    };
+                    if now < entry.expires_at && hard_rem > 15 {
+                        return Ok(Some(entry.cred.clone()));
+                    }
+                    // Require an explicit positive hard expiry with > 30s headroom for bounded SWR grace!
+                    if entry.cred.expires_at_unix > 0 && hard_rem > 30 {
+                        stale_cand = Some(entry.cred.clone());
+                    }
+                }
+                if let Some(existing) = st.inflight.get(&key) {
+                    (existing.flight_id, stale_cand, existing.rx.clone(), false)
+                } else {
+                    st.next_flight_id = st.next_flight_id.saturating_add(1);
+                    let fid = st.next_flight_id;
+                    let (tx, rx) = watch::channel(None);
+                    st.inflight.insert(
+                        key.clone(),
+                        InflightCredFlight {
+                            flight_id: fid,
+                            tx,
+                            rx: rx.clone(),
+                        },
+                    );
+                    (fid, stale_cand, rx, true)
+                }
+            };
+
+            if !is_leader {
+                let waited = if let Some(msg) = rx.borrow().clone() {
+                    Some(msg)
+                } else {
+                    let wait_budget = remaining_budget();
+                    if wait_budget.is_zero() {
+                        return Err(CredentialError::Unavailable(
+                            "credential singleflight deadline exceeded".into(),
+                        ));
+                    }
+                    tokio::time::timeout(wait_budget, async {
+                        while rx.changed().await.is_ok() {
+                            if let Some(msg) = rx.borrow().clone() {
+                                return Some(msg);
+                            }
+                        }
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                match waited {
+                    Some(CredFlightMsg::Superseded) => continue,
+                    Some(CredFlightMsg::Result(res)) => return res,
+                    None => {
+                        let still_same_flight = {
+                            let st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.inflight
+                                .get(&key)
+                                .is_some_and(|f| f.flight_id == flight_id)
+                        };
+                        if still_same_flight
+                            && deadline.is_none_or(|dl| Instant::now() < dl)
+                            && let Some(stale) = stale_grace_candidate
+                            && stale.expires_at_unix > 0
+                            && stale.expires_at_unix - now_unix() > 30
+                        {
+                            return Ok(Some(stale));
+                        }
+                        return Err(CredentialError::Unavailable(
+                            "credential singleflight waiter timed out".into(),
+                        ));
+                    }
                 }
             }
-        }
-        let cred = central
-            .fetch_upstream_credential(&claims.lease_id, claims.account_id)
-            .await?;
-        let Some(cred) = cred else {
-            return Ok(None);
-        };
-        let mut ttl = Duration::from_secs(90);
-        if cred.expires_at_unix > 0 {
-            let rem = cred.expires_at_unix - now_unix();
-            if rem <= 0 {
-                // Fail closed: NEVER dial upstream with an already-expired credential envelope!
-                return Err(CredentialError::Unavailable(
-                    "upstream credential envelope already expired".into(),
-                ));
+
+            struct CredFlightCleanup {
+                state: Arc<Mutex<CredCacheState>>,
+                key: String,
+                flight_id: u64,
             }
-            ttl = ttl.min(Duration::from_secs(rem as u64));
+            impl Drop for CredFlightCleanup {
+                fn drop(&mut self) {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st
+                        .inflight
+                        .get(&self.key)
+                        .is_some_and(|f| f.flight_id == self.flight_id)
+                    {
+                        st.inflight.remove(&self.key);
+                    }
+                }
+            }
+            let _cleanup = CredFlightCleanup {
+                state: Arc::clone(&self.cred_state),
+                key: key.clone(),
+                flight_id,
+            };
+
+            let fetch_budget = remaining_budget();
+            let fetch_res = if fetch_budget.is_zero() {
+                Err(CredentialError::Unavailable(
+                    "credential fetch deadline exceeded".into(),
+                ))
+            } else {
+                match tokio::time::timeout(
+                    fetch_budget,
+                    central.fetch_upstream_credential(&claims.lease_id, claims.account_id),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(CredentialError::Unavailable(
+                        "credential fetch timed out".into(),
+                    )),
+                }
+            };
+
+            // Atomically verify this exact unique `flight_id` is STILL registered in `st.inflight`
+            // before publishing into `st.entries` or broadcasting to waiters. Because eviction
+            // immediately unregisters `st.inflight` and notifies waiters `Superseded`, a detached
+            // stale fetch can NEVER publish or leak regardless of how many unrelated keys are evicted!
+            let mut superseded = false;
+            let result: CredFetchOutcome = match fetch_res {
+                Ok(None) => {
+                    let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st
+                        .inflight
+                        .get(&key)
+                        .is_some_and(|f| f.flight_id == flight_id)
+                    {
+                        if let Some(flight) = st.inflight.remove(&key) {
+                            let _ = flight.tx.send(Some(CredFlightMsg::Result(Ok(None))));
+                        }
+                        Ok(None)
+                    } else {
+                        superseded = true;
+                        Err(CredentialError::Unavailable(
+                            "upstream credential superseded by concurrent eviction".into(),
+                        ))
+                    }
+                }
+                Ok(Some(cred)) => {
+                    let now_after = Instant::now();
+                    match compute_credential_cache_ttl(cred.expires_at_unix, now_unix()) {
+                        Err(e) => {
+                            let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if st
+                                .inflight
+                                .get(&key)
+                                .is_some_and(|f| f.flight_id == flight_id)
+                                && let Some(flight) = st.inflight.remove(&key)
+                            {
+                                let _ = flight
+                                    .tx
+                                    .send(Some(CredFlightMsg::Result(Err(e.clone()))));
+                            }
+                            Err(e)
+                        }
+                        Ok(ttl) => {
+                            let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if st
+                                .inflight
+                                .get(&key)
+                                .is_some_and(|f| f.flight_id == flight_id)
+                            {
+                                if st.entries.len() > 256 {
+                                    st.entries.retain(|_, v| now_after < v.expires_at);
+                                }
+                                st.entries.insert(
+                                    key.clone(),
+                                    CachedCred {
+                                        cred: cred.clone(),
+                                        expires_at: now_after + ttl,
+                                    },
+                                );
+                                if let Some(flight) = st.inflight.remove(&key) {
+                                    let _ = flight.tx.send(Some(CredFlightMsg::Result(Ok(Some(
+                                        cred.clone(),
+                                    )))));
+                                }
+                                Ok(Some(cred))
+                            } else {
+                                superseded = true;
+                                Err(CredentialError::Unavailable(
+                                    "upstream credential superseded by concurrent eviction".into(),
+                                ))
+                            }
+                        }
+                    }
+                }
+                Err(CredentialError::Forbidden(sc)) => {
+                    let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st
+                        .inflight
+                        .get(&key)
+                        .is_some_and(|f| f.flight_id == flight_id)
+                    {
+                        // Only remove cache entry when this flight is STILL the active flight;
+                        // a delayed Forbidden from an evicted flight MUST NOT delete a newer
+                        // replacement credential published by a successor flight!
+                        st.entries.remove(&key);
+                        if let Some(flight) = st.inflight.remove(&key) {
+                            let _ = flight.tx.send(Some(CredFlightMsg::Result(Err(
+                                CredentialError::Forbidden(sc),
+                            ))));
+                        }
+                        Err(CredentialError::Forbidden(sc))
+                    } else {
+                        superseded = true;
+                        Err(CredentialError::Unavailable(
+                            "credential denial superseded by concurrent eviction".into(),
+                        ))
+                    }
+                }
+                Err(CredentialError::Unavailable(msg)) => {
+                    // Bounded stale-while-revalidate grace ONLY when Central is transiently
+                    // unavailable, the request still has budget, this `flight_id` was NOT
+                    // evicted, AND the cached token has > 30s hard validity remaining.
+                    let can_try_swr = deadline.is_none_or(|dl| Instant::now() < dl)
+                        && stale_grace_candidate
+                            .as_ref()
+                            .is_some_and(|s| s.expires_at_unix > 0 && s.expires_at_unix - now_unix() > 30);
+                    let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st
+                        .inflight
+                        .get(&key)
+                        .is_some_and(|f| f.flight_id == flight_id)
+                    {
+                        let out = if can_try_swr
+                            && let Some(stale) = stale_grace_candidate
+                        {
+                            let rem = stale.expires_at_unix - now_unix();
+                            let grace_secs = ((rem - 30) as u64).min(30);
+                            if grace_secs > 0 {
+                                st.entries.insert(
+                                    key.clone(),
+                                    CachedCred {
+                                        cred: stale.clone(),
+                                        expires_at: Instant::now() + Duration::from_secs(grace_secs),
+                                    },
+                                );
+                            }
+                            warn!(
+                                "berth-edge[{}] using bounded SWR credential grace ({}s) for account={} during Central outage: {msg}",
+                                self.cfg.node_name, grace_secs, claims.account_id
+                            );
+                            Ok(Some(stale))
+                        } else {
+                            Err(CredentialError::Unavailable(msg))
+                        };
+                        if let Some(flight) = st.inflight.remove(&key) {
+                            let _ = flight.tx.send(Some(CredFlightMsg::Result(out.clone())));
+                        }
+                        out
+                    } else {
+                        superseded = true;
+                        Err(CredentialError::Unavailable(
+                            "stale credential superseded by concurrent eviction".into(),
+                        ))
+                    }
+                }
+            };
+
+            drop(_cleanup);
+            if superseded {
+                continue;
+            }
+            return result;
         }
-        let mut map = self.creds.write().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 256 {
-            map.retain(|_, v| now < v.expires_at);
-        }
-        map.insert(
-            key,
-            CachedCred {
-                cred: cred.clone(),
-                expires_at: now + ttl,
-            },
-        );
-        Ok(Some(cred))
+        Err(CredentialError::Unavailable(
+            "upstream credential superseded by repeated eviction".into(),
+        ))
     }
 
     fn evict_upstream_credential(&self, lease_id: &str, account_id: i64) {
         let key = format!("{lease_id}:{account_id}");
-        self.creds
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        let evicted_tx = {
+            let mut st = self.cred_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.entries.remove(&key);
+            st.inflight.remove(&key).map(|f| f.tx)
+        };
+        // Immediately wake any waiters on the evicted flight so they retry on a fresh flight!
+        if let Some(tx) = evicted_tx {
+            let _ = tx.send(Some(CredFlightMsg::Superseded));
+        }
     }
 
     fn record_receipt(
@@ -4687,6 +6133,88 @@ impl EdgeServer {
     }
 }
 
+struct OAuthCompletionPayload {
+    task_id: String,
+    claim_id: String,
+    status_code: u16,
+    resp_headers: HashMap<String, Vec<String>>,
+    resp_body_b64: String,
+    resp_body: String,
+    err_msg: String,
+    error_phase: Option<&'static str>,
+}
+
+impl OAuthCompletionPayload {
+    fn ok(
+        task_id: String,
+        claim_id: String,
+        status_code: u16,
+        resp_headers: HashMap<String, Vec<String>>,
+        resp_body_b64: String,
+        resp_body: String,
+    ) -> Self {
+        Self {
+            task_id,
+            claim_id,
+            status_code,
+            resp_headers,
+            resp_body_b64,
+            resp_body,
+            err_msg: String::new(),
+            error_phase: None,
+        }
+    }
+
+    fn err(
+        task_id: String,
+        claim_id: String,
+        status_code: u16,
+        err_msg: String,
+        error_phase: Option<&'static str>,
+    ) -> Self {
+        Self {
+            task_id,
+            claim_id,
+            status_code,
+            resp_headers: HashMap::new(),
+            resp_body_b64: String::new(),
+            resp_body: String::new(),
+            err_msg,
+            error_phase,
+        }
+    }
+}
+
+const RELAY_RESPONSE_HEADER_TIMEOUT_MARKER: &str = "relay_response_header_timeout";
+
+fn is_relay_timeout_error(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains(RELAY_RESPONSE_HEADER_TIMEOUT_MARKER)
+}
+
+fn compute_permit_retry_delay(retry_after: Option<Duration>) -> Duration {
+    let base = retry_after
+        .map(|d| d.max(ACCOUNT_WAIT_POLL))
+        .unwrap_or(ACCOUNT_WAIT_POLL);
+    let jitter_ms = rand::thread_rng().gen_range(0..=150u64);
+    base + Duration::from_millis(jitter_ms)
+}
+
+fn account_concurrency_limited_response_with_retry_after(
+    max: usize,
+    cur: usize,
+    retry_after: Option<Duration>,
+) -> Response<EdgeBody> {
+    let mut resp = account_concurrency_limited_response(max, cur);
+    if let Some(ra) = retry_after {
+        let secs = ra.as_secs().max(1);
+        if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(http::header::RETRY_AFTER, val);
+        }
+    }
+    resp
+}
+
+#[allow(clippy::large_enum_variant)]
 enum FailoverAction {
     Switched {
         token: String,
@@ -4737,10 +6265,11 @@ fn extract_bearer_lease(headers: &HeaderMap) -> String {
     if let Some(tok) = header_str(headers, HEADER_LEASE).filter(|s| !s.is_empty()) {
         return tok;
     }
-    if let Some(auth) = header_str(headers, "authorization") {
-        if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
-            return auth[7..].trim().to_string();
-        }
+    if let Some(auth) = header_str(headers, "authorization")
+        && auth.len() >= 7
+        && auth[..7].eq_ignore_ascii_case("bearer ")
+    {
+        return auth[7..].trim().to_string();
     }
     String::new()
 }
@@ -4773,15 +6302,16 @@ fn single_header_opt(
 }
 
 fn single_bearer_lease(headers: &HeaderMap) -> Result<String, Response<EdgeBody>> {
-    if let Some(tok) = single_header_opt(headers, HEADER_LEASE)? {
-        if !tok.is_empty() {
-            return Ok(tok);
-        }
+    if let Some(tok) = single_header_opt(headers, HEADER_LEASE)?
+        && !tok.is_empty()
+    {
+        return Ok(tok);
     }
-    if let Some(auth) = single_header_opt(headers, "authorization")? {
-        if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
-            return Ok(auth[7..].trim().to_string());
-        }
+    if let Some(auth) = single_header_opt(headers, "authorization")?
+        && auth.len() >= 7
+        && auth[..7].eq_ignore_ascii_case("bearer ")
+    {
+        return Ok(auth[7..].trim().to_string());
     }
     Ok(String::new())
 }
@@ -4854,20 +6384,59 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-fn stream_incoming_with_revocation(
-    resp: Response<Incoming>,
-    admitted: AdmittedStream,
-) -> Response<EdgeBody> {
-    stream_incoming_with_revocation_mode(resp, admitted, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayStreamMode {
+    Http,
+    WsBridge,
+    ConnectTunnel,
 }
 
-fn stream_incoming_with_revocation_mode(
-    resp: Response<Incoming>,
+impl EdgeServer {
+    fn stream_incoming_with_revocation(
+        &self,
+        resp: Response<Incoming>,
+        admitted: AdmittedStream,
+    ) -> Response<EdgeBody> {
+        self.stream_incoming_with_revocation_mode(resp, admitted, RelayStreamMode::Http)
+    }
+
+    fn stream_incoming_with_revocation_mode<B>(
+        &self,
+        resp: Response<B>,
+        admitted: AdmittedStream,
+        mode: RelayStreamMode,
+    ) -> Response<EdgeBody>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<EdgeBodyError> + Send + 'static,
+    {
+        let upstream_idle = self.cfg.stream_upstream_idle_timeout() + Duration::from_secs(15);
+        let downstream_write = self.cfg.stream_downstream_write_timeout();
+        stream_incoming_with_revocation_timed(
+            resp,
+            admitted,
+            mode,
+            upstream_idle,
+            downstream_write,
+        )
+    }
+}
+
+fn stream_incoming_with_revocation_timed<B>(
+    resp: Response<B>,
     admitted: AdmittedStream,
-    is_ws_bridge: bool,
-) -> Response<EdgeBody> {
+    mode: RelayStreamMode,
+    upstream_idle_timeout: Duration,
+    downstream_write_timeout: Duration,
+) -> Response<EdgeBody>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<EdgeBodyError> + Send + 'static,
+{
     let status = resp.status();
-    let is_sse = !is_ws_bridge
+    let is_ws_bridge = mode == RelayStreamMode::WsBridge;
+    let is_duplex_tunnel = matches!(mode, RelayStreamMode::WsBridge | RelayStreamMode::ConnectTunnel);
+    let is_sse = !is_duplex_tunnel
         && resp
             .headers()
             .get(http::header::CONTENT_TYPE)
@@ -4886,11 +6455,13 @@ fn stream_incoming_with_revocation_mode(
             builder = builder.header(k.clone(), v.clone());
         }
     }
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
+    let term_err: Arc<Mutex<Option<EdgeBodyError>>> = Arc::new(Mutex::new(None));
+    let term_err_bg = Arc::clone(&term_err);
     tokio::spawn(async move {
         let mut body_opt = Some(resp.into_body());
         let mut cancel_rx = admitted.cancel_receiver();
-        let emit_revoked_notice = |tx: &mpsc::Sender<Result<Frame<Bytes>, hyper::Error>>| {
+        let emit_revoked_notice = |tx: &mpsc::Sender<Result<Frame<Bytes>, EdgeBodyError>>| {
             if is_ws_bridge {
                 let mut close_p = WS_CLOSE_CAGE_REBIND.to_be_bytes().to_vec();
                 close_p.extend_from_slice(b"stream_revoked");
@@ -4909,25 +6480,75 @@ fn stream_incoming_with_revocation_mode(
                 let Some(ref mut body) = body_opt else {
                     break;
                 };
-                tokio::select! {
-                    _ = tx.closed() => {
-                        break;
+                if is_duplex_tunnel {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            break;
+                        }
+                        _ = wait_revoked(&mut cancel_rx) => {
+                            drop(body_opt.take());
+                            emit_revoked_notice(&tx);
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                            );
+                            break;
+                        }
+                        f = body.frame() => f,
                     }
-                    _ = wait_revoked(&mut cancel_rx) => {
-                        drop(body_opt.take());
-                        emit_revoked_notice(&tx);
-                        break;
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            break;
+                        }
+                        _ = wait_revoked(&mut cancel_rx) => {
+                            drop(body_opt.take());
+                            emit_revoked_notice(&tx);
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                            );
+                            break;
+                        }
+                        _ = tokio::time::sleep(upstream_idle_timeout) => {
+                            drop(body_opt.take());
+                            if is_sse && !is_compressed {
+                                let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
+                                    b"event: error\ndata: {\"code\":\"relay_stream_idle_timeout\"}\n\n"
+                                ))));
+                            }
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_timeout_body_error("relay stream idle timeout"),
+                            );
+                            break;
+                        }
+                        f = body.frame() => f,
                     }
-                    f = body.frame() => f,
                 }
             };
             match frame_opt {
                 Some(Ok(frame)) => {
                     let send_ok = tokio::select! {
+                        biased;
                         _ = tx.closed() => false,
                         _ = wait_revoked(&mut cancel_rx) => {
                             drop(body_opt.take());
                             emit_revoked_notice(&tx);
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                            );
+                            false
+                        }
+                        _ = tokio::time::sleep(downstream_write_timeout) => {
+                            drop(body_opt.take());
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_timeout_body_error("relay downstream write stall timeout"),
+                            );
                             false
                         }
                         res = tx.send(Ok(frame)) => res.is_ok(),
@@ -4936,18 +6557,32 @@ fn stream_incoming_with_revocation_mode(
                         break;
                     }
                 }
-                Some(Err(_)) | None => break,
+                Some(Err(err)) => {
+                    drop(body_opt.take());
+                    if is_sse && !is_compressed {
+                        let _ = tx.try_send(Ok(Frame::data(Bytes::from_static(
+                            b"event: error\ndata: {\"code\":\"upstream_stream_error\"}\n\n"
+                        ))));
+                    }
+                    set_terminal_body_error(&term_err_bg, err.into());
+                    break;
+                }
+                None => break,
             }
         }
         drop(body_opt.take());
+        drop(tx);
         drop(admitted);
     });
-    builder.body(channel_body(rx)).unwrap()
+    builder
+        .body(channel_body_with_error_slot(rx, term_err))
+        .unwrap()
 }
 
 enum CollectCappedError {
     TooLarge(usize),
     Read(String),
+    IdleTimeout,
 }
 
 impl std::fmt::Display for CollectCappedError {
@@ -4955,6 +6590,7 @@ impl std::fmt::Display for CollectCappedError {
         match self {
             Self::TooLarge(limit) => write!(f, "body exceeds limit ({limit} bytes)"),
             Self::Read(msg) => f.write_str(msg),
+            Self::IdleTimeout => f.write_str("upstream response body idle timeout"),
         }
     }
 }
@@ -4971,6 +6607,148 @@ async fn collect_capped(mut body: Incoming, max_bytes: usize) -> Result<Bytes, C
         }
     }
     Ok(Bytes::from(out))
+}
+
+async fn collect_capped_with_idle<B>(
+    mut body: B,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<Bytes, CollectCappedError>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::new();
+    loop {
+        let frame_opt = match tokio::time::timeout(idle_timeout, body.frame()).await {
+            Ok(opt) => opt,
+            Err(_) => return Err(CollectCappedError::IdleTimeout),
+        };
+        let Some(frame_res) = frame_opt else {
+            break;
+        };
+        let frame = frame_res.map_err(|e| CollectCappedError::Read(e.to_string()))?;
+        if let Some(data) = frame.data_ref() {
+            if out.len().saturating_add(data.len()) > max_bytes {
+                return Err(CollectCappedError::TooLarge(max_bytes));
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+#[derive(Debug)]
+enum AgyUnaryError {
+    Revoked,
+    PermitLost,
+    IdleTimeout,
+    Read(String),
+}
+
+async fn collect_agy_unary_body<B>(
+    body: B,
+    max_bytes: usize,
+    idle_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<Option<String>>,
+    mut permit_lost_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<Bytes, AgyUnaryError>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    if cancel_rx.borrow().is_some() {
+        return Err(AgyUnaryError::Revoked);
+    }
+    if permit_lost_rx.as_ref().is_some_and(|prx| *prx.borrow()) {
+        return Err(AgyUnaryError::PermitLost);
+    }
+    let collected = tokio::select! {
+        biased;
+        _ = wait_revoked(cancel_rx) => return Err(AgyUnaryError::Revoked),
+        _ = async {
+            if let Some(prx) = permit_lost_rx.as_deref_mut() {
+                wait_permit_lost(prx).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => return Err(AgyUnaryError::PermitLost),
+        res = collect_capped_with_idle(body, max_bytes, idle_timeout) => res,
+    };
+    if cancel_rx.borrow().is_some() {
+        return Err(AgyUnaryError::Revoked);
+    }
+    if permit_lost_rx.as_ref().is_some_and(|prx| *prx.borrow()) {
+        return Err(AgyUnaryError::PermitLost);
+    }
+    match collected {
+        Ok(b) => Ok(b),
+        Err(CollectCappedError::IdleTimeout) => Err(AgyUnaryError::IdleTimeout),
+        Err(e) => Err(AgyUnaryError::Read(e.to_string())),
+    }
+}
+
+#[derive(Debug)]
+enum AgyUnaryDebitError {
+    Revoked,
+    PermitLost,
+    Admission(AdmissionError),
+}
+
+async fn debit_agy_unary_body(
+    admitted: &AdmittedStream,
+    bytes: i64,
+    cancel_rx: &mut watch::Receiver<Option<String>>,
+    permit_lost_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<(), AgyUnaryDebitError> {
+    debit_agy_unary_body_with_after_debit(admitted, bytes, cancel_rx, permit_lost_rx, || {}).await
+}
+
+async fn debit_agy_unary_body_with_after_debit(
+    admitted: &AdmittedStream,
+    bytes: i64,
+    cancel_rx: &mut watch::Receiver<Option<String>>,
+    mut permit_lost_rx: Option<&mut watch::Receiver<bool>>,
+    after_debit: impl FnOnce(),
+) -> Result<(), AgyUnaryDebitError> {
+    if cancel_rx.borrow().is_some() {
+        return Err(AgyUnaryDebitError::Revoked);
+    }
+    if permit_lost_rx.as_ref().is_some_and(|prx| *prx.borrow()) {
+        return Err(AgyUnaryDebitError::PermitLost);
+    }
+    let debit_res = tokio::select! {
+        biased;
+        _ = wait_revoked(cancel_rx) => return Err(AgyUnaryDebitError::Revoked),
+        _ = async {
+            if let Some(prx) = permit_lost_rx.as_deref_mut() {
+                wait_permit_lost(prx).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => return Err(AgyUnaryDebitError::PermitLost),
+        r = admitted.pre_debit_tracked(bytes) => r,
+    };
+    after_debit();
+    if cancel_rx.borrow().is_some() {
+        if let Ok(ref debit_id) = debit_res {
+            admitted.refund_confirmed_unsent(debit_id, bytes);
+        }
+        return Err(AgyUnaryDebitError::Revoked);
+    }
+    if permit_lost_rx.as_ref().is_some_and(|prx| *prx.borrow()) {
+        if let Ok(ref debit_id) = debit_res {
+            admitted.refund_confirmed_unsent(debit_id, bytes);
+        }
+        return Err(AgyUnaryDebitError::PermitLost);
+    }
+    match debit_res {
+        Ok(debit_id) => {
+            admitted.mark_debit_settled(&debit_id);
+            Ok(())
+        }
+        Err(e) => Err(AgyUnaryDebitError::Admission(e)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5234,7 +7012,7 @@ pub fn apply_heartbeat_config_snapshot(
     rev_hub: Option<&ReverseTunnelHub>,
     rev_client: Option<&ReverseTunnelClient>,
     res: HeartbeatResult,
-) {
+) -> bool {
     let limits_map = res.grant_limits.map(|raw_limits| {
         raw_limits
             .into_iter()
@@ -5253,11 +7031,16 @@ pub fn apply_heartbeat_config_snapshot(
         .gate()
         .update_snapshot_and_grant_limits(res.revocation_snapshot, limits_map)
     {
-        warn!("berth-edge[{node_name}] snapshot update warning: {e}");
+        warn!(
+            "berth-edge[{node_name}] rejecting outdated/invalid heartbeat snapshot (skipping topology/role mutation): {e}"
+        );
+        return false;
     }
 
+    // Only clear/replace dynamically discovered hubs when authoritative `peer_roles` were
+    // supplied, non-empty `probe_targets` were returned, or explicit/Fabric pins exist.
     let authoritative_hub_snapshot = res.peer_roles.is_some()
-        || res.probe_targets.is_some()
+        || res.probe_targets.as_ref().is_some_and(|v| !v.is_empty())
         || !explicit_hub_ids.is_empty()
         || !fabric_hub_ids.is_empty();
     if let Some(c) = rev_client
@@ -5303,6 +7086,7 @@ pub fn apply_heartbeat_config_snapshot(
             );
         }
     }
+    true
 }
 
 const MAX_FAILOVER_403_INSPECT_BYTES: usize = 64 * 1024;
@@ -5668,99 +7452,250 @@ fn build_central_403_error_body(decoded: &[u8]) -> Option<String> {
     }
 }
 
+struct Buffered403Passthrough {
+    parts: http::response::Parts,
+    raw_bytes: Bytes,
+    trailers: Vec<Frame<Bytes>>,
+    admitted: Option<AdmittedStream>,
+    upstream_idle_timeout: Duration,
+    downstream_write_timeout: Duration,
+}
+
+impl Buffered403Passthrough {
+    fn into_response(self) -> Response<EdgeBody> {
+        if self
+            .admitted
+            .as_ref()
+            .is_some_and(|a| a.is_revoked().is_some())
+        {
+            return rebuild_streamed_passthrough::<EdgeBody>(
+                self.parts,
+                Vec::new(),
+                Vec::new(),
+                Some(stream_io_body_error(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "stream revoked",
+                )),
+                None,
+                self.admitted,
+                self.upstream_idle_timeout,
+                self.downstream_write_timeout,
+            );
+        }
+        if self.trailers.is_empty() && self.admitted.is_none() {
+            Response::from_parts(self.parts, full_body(self.raw_bytes))
+        } else {
+            rebuild_streamed_passthrough::<EdgeBody>(
+                self.parts,
+                self.raw_bytes.to_vec(),
+                self.trailers,
+                None,
+                None,
+                self.admitted,
+                self.upstream_idle_timeout,
+                self.downstream_write_timeout,
+            )
+        }
+    }
+}
+
 enum Inspected403 {
     Eligible {
         snippet: String,
-        passthrough: Response<EdgeBody>,
+        passthrough: Box<Buffered403Passthrough>,
     },
     NotEligible(Response<EdgeBody>),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_streamed_passthrough<B>(
     parts: http::response::Parts,
     prefix: Vec<u8>,
     buffered_frames: Vec<Frame<Bytes>>,
-    terminal_err: Option<hyper::Error>,
+    terminal_err: Option<EdgeBodyError>,
     body: Option<B>,
     admitted: Option<AdmittedStream>,
+    upstream_idle_timeout: Duration,
+    downstream_write_timeout: Duration,
 ) -> Response<EdgeBody>
 where
-    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<EdgeBodyError> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(32);
+    let term_err = Arc::new(Mutex::new(None));
+    let term_err_bg = Arc::clone(&term_err);
     tokio::spawn(async move {
         let mut body_opt = body;
         let mut cancel_rx = admitted.as_ref().map(|a| a.cancel_receiver());
-        if !prefix.is_empty() && tx.send(Ok(Frame::data(Bytes::from(prefix)))).await.is_err() {
-            drop(body_opt.take());
-            drop(admitted);
-            return;
-        }
-        for frame in buffered_frames {
-            if tx.send(Ok(frame)).await.is_err() {
-                drop(body_opt.take());
-                drop(admitted);
-                return;
-            }
-        }
-        if let Some(err) = terminal_err {
-            let _ = tx.send(Err(err)).await;
-            drop(body_opt.take());
-            drop(admitted);
-            return;
-        }
-        loop {
-            let frame_opt = {
-                let Some(ref mut b) = body_opt else {
-                    break;
-                };
-                if let Some(ref mut crx) = cancel_rx {
+
+        macro_rules! send_passthrough_frame {
+            ($frame:expr) => {{
+                let sent_ok = if let Some(ref mut crx) = cancel_rx {
                     tokio::select! {
-                        _ = tx.closed() => break,
+                        biased;
+                        _ = tx.closed() => false,
                         _ = wait_revoked(crx) => {
-                            drop(body_opt.take());
-                            break;
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                            );
+                            false
                         }
-                        f = b.frame() => f,
+                        _ = tokio::time::sleep(downstream_write_timeout) => {
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_timeout_body_error("downstream write stall timeout"),
+                            );
+                            false
+                        }
+                        res = tx.send(Ok($frame)) => res.is_ok(),
                     }
                 } else {
                     tokio::select! {
-                        _ = tx.closed() => break,
-                        f = b.frame() => f,
+                        biased;
+                        _ = tx.closed() => false,
+                        _ = tokio::time::sleep(downstream_write_timeout) => {
+                            set_terminal_body_error(
+                                &term_err_bg,
+                                stream_timeout_body_error("downstream write stall timeout"),
+                            );
+                            false
+                        }
+                        res = tx.send(Ok($frame)) => res.is_ok(),
                     }
-                }
-            };
-            match frame_opt {
-                Some(Ok(frame)) => {
-                    if tx.send(Ok(frame)).await.is_err() {
-                        break;
-                    }
-                }
-                Some(Err(err)) => {
-                    let _ = tx.send(Err(err)).await;
+                };
+                sent_ok
+            }};
+        }
+
+        let mut aborted = false;
+        if !prefix.is_empty() && !send_passthrough_frame!(Frame::data(Bytes::from(prefix))) {
+            aborted = true;
+        }
+        if !aborted {
+            for frame in buffered_frames {
+                if !send_passthrough_frame!(frame) {
+                    aborted = true;
                     break;
                 }
-                None => break,
+            }
+        }
+        if !aborted && let Some(err) = terminal_err {
+            set_terminal_body_error(&term_err_bg, err);
+            aborted = true;
+        }
+        if !aborted {
+            loop {
+                let frame_opt = {
+                    let Some(ref mut b) = body_opt else {
+                        break;
+                    };
+                    if let Some(ref mut crx) = cancel_rx {
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => break,
+                            _ = wait_revoked(crx) => {
+                                set_terminal_body_error(
+                                    &term_err_bg,
+                                    stream_io_body_error(std::io::ErrorKind::ConnectionAborted, "stream revoked"),
+                                );
+                                break;
+                            }
+                            _ = tokio::time::sleep(upstream_idle_timeout) => {
+                                set_terminal_body_error(
+                                    &term_err_bg,
+                                    stream_timeout_body_error("upstream stream idle timeout"),
+                                );
+                                break;
+                            }
+                            f = b.frame() => f,
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => break,
+                            _ = tokio::time::sleep(upstream_idle_timeout) => {
+                                set_terminal_body_error(
+                                    &term_err_bg,
+                                    stream_timeout_body_error("upstream stream idle timeout"),
+                                );
+                                break;
+                            }
+                            f = b.frame() => f,
+                        }
+                    }
+                };
+                match frame_opt {
+                    Some(Ok(frame)) => {
+                        if !send_passthrough_frame!(frame) {
+                            break;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        set_terminal_body_error(&term_err_bg, err.into());
+                        break;
+                    }
+                    None => break,
+                }
             }
         }
         drop(body_opt.take());
+        drop(tx);
         drop(admitted);
     });
-    Response::from_parts(parts, channel_body(rx))
+    Response::from_parts(parts, channel_body_with_error_slot(rx, term_err))
 }
 
+#[cfg(test)]
 async fn inspect_403_for_failover<B>(
     resp: Response<B>,
     admitted: Option<AdmittedStream>,
 ) -> Inspected403
 where
-    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<EdgeBodyError> + Send + 'static,
+{
+    inspect_403_for_failover_with_timeouts(
+        resp,
+        admitted,
+        Duration::from_secs(120),
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn inspect_403_for_failover_with_timeouts<B>(
+    resp: Response<B>,
+    admitted: Option<AdmittedStream>,
+    upstream_idle_timeout: Duration,
+    downstream_write_timeout: Duration,
+) -> Inspected403
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<EdgeBodyError> + Send + 'static,
 {
     let (parts, mut body) = resp.into_parts();
     let mut buf = Vec::new();
     let mut trailers = Vec::new();
+    let mut cancel_rx = admitted.as_ref().map(|a| a.cancel_receiver());
     let deadline = tokio::time::Instant::now() + FAILOVER_403_COLLECT_TIMEOUT;
     loop {
+        if cancel_rx.as_ref().is_some_and(|crx| crx.borrow().is_some()) {
+            return Inspected403::NotEligible(rebuild_streamed_passthrough::<B>(
+                parts,
+                Vec::new(),
+                Vec::new(),
+                Some(stream_io_body_error(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "stream revoked",
+                )),
+                None,
+                admitted,
+                upstream_idle_timeout,
+                downstream_write_timeout,
+            ));
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Inspected403::NotEligible(rebuild_streamed_passthrough(
@@ -5770,9 +7705,35 @@ where
                 None,
                 Some(body),
                 admitted,
+                upstream_idle_timeout,
+                downstream_write_timeout,
             ));
         }
-        match tokio::time::timeout(remaining, body.frame()).await {
+        let step = if let Some(ref mut crx) = cancel_rx {
+            tokio::select! {
+                biased;
+                _ = wait_revoked(crx) => None,
+                r = tokio::time::timeout(remaining, body.frame()) => Some(r),
+            }
+        } else {
+            Some(tokio::time::timeout(remaining, body.frame()).await)
+        };
+        let Some(timed_frame) = step else {
+            return Inspected403::NotEligible(rebuild_streamed_passthrough::<B>(
+                parts,
+                Vec::new(),
+                Vec::new(),
+                Some(stream_io_body_error(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "stream revoked",
+                )),
+                None,
+                admitted,
+                upstream_idle_timeout,
+                downstream_write_timeout,
+            ));
+        };
+        match timed_frame {
             Ok(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if buf.len().saturating_add(data.len()) > MAX_FAILOVER_403_INSPECT_BYTES {
@@ -5785,6 +7746,8 @@ where
                             None,
                             Some(body),
                             admitted,
+                            upstream_idle_timeout,
+                            downstream_write_timeout,
                         ));
                     }
                     buf.extend_from_slice(data);
@@ -5798,9 +7761,11 @@ where
                     parts,
                     buf,
                     trailers,
-                    Some(err),
+                    Some(err.into()),
                     None,
                     admitted,
+                    upstream_idle_timeout,
+                    downstream_write_timeout,
                 ));
             }
             Err(_) => {
@@ -5811,9 +7776,27 @@ where
                     None,
                     Some(body),
                     admitted,
+                    upstream_idle_timeout,
+                    downstream_write_timeout,
                 ));
             }
         }
+    }
+
+    if admitted.as_ref().is_some_and(|a| a.is_revoked().is_some()) {
+        return Inspected403::NotEligible(rebuild_streamed_passthrough::<B>(
+            parts,
+            Vec::new(),
+            Vec::new(),
+            Some(stream_io_body_error(
+                std::io::ErrorKind::ConnectionAborted,
+                "stream revoked",
+            )),
+            None,
+            admitted,
+            upstream_idle_timeout,
+            downstream_write_timeout,
+        ));
     }
 
     let raw_bytes = Bytes::from(buf);
@@ -5827,10 +7810,13 @@ where
         content_encoding.as_deref(),
         MAX_FAILOVER_403_INSPECT_BYTES,
     );
-    let passthrough = if trailers.is_empty() {
-        Response::from_parts(parts, full_body(raw_bytes))
-    } else {
-        rebuild_streamed_passthrough::<B>(parts, raw_bytes.to_vec(), trailers, None, None, None)
+    let passthrough = Buffered403Passthrough {
+        parts,
+        raw_bytes,
+        trailers,
+        admitted,
+        upstream_idle_timeout,
+        downstream_write_timeout,
     };
 
     if let Some(decoded) = decoded_opt
@@ -5839,11 +7825,11 @@ where
     {
         return Inspected403::Eligible {
             snippet,
-            passthrough,
+            passthrough: Box::new(passthrough),
         };
     }
 
-    Inspected403::NotEligible(passthrough)
+    Inspected403::NotEligible(passthrough.into_response())
 }
 
 /// Converts a Central `409 cage_rebind_required` failover reply into a client-facing
@@ -5852,9 +7838,7 @@ where
 /// exists in ANY cohort, returns `None` so Edge preserves the genuine upstream `429`/`529`
 /// response and `Retry-After` header.
 fn build_rebind_failover_action(res: &crate::central::FailoverResult) -> Option<FailoverAction> {
-    if res.recommended_cohort.is_none() {
-        return None;
-    }
+    res.recommended_cohort.as_ref()?;
     let mut resp = json_response(
         409,
         &serde_json::json!({
@@ -5986,6 +7970,7 @@ mod failover_tests {
                 snippet,
                 passthrough,
             } => {
+                let passthrough = passthrough.into_response();
                 assert!(snippet.contains("oauth_org_not_allowed"));
                 assert_eq!(passthrough.status(), StatusCode::FORBIDDEN);
                 assert_eq!(
@@ -6345,11 +8330,13 @@ mod failover_tests {
             }
         });
 
-        let mut cfg = Config::default();
-        cfg.node_id = 7;
-        cfg.node_name = "self-land-7".into();
-        cfg.roles = vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()];
-        cfg.test_allow_loopback_hosts = vec![up_addr.to_string()];
+        let mut cfg = Config {
+            node_id: 7,
+            node_name: "self-land-7".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()],
+            test_allow_loopback_hosts: vec![up_addr.to_string()],
+            ..Config::default()
+        };
         cfg.apply_defaults();
 
         let guard = Arc::new(CompatSsrfGuard::new(&[], &[up_addr.to_string()]));
@@ -6456,10 +8443,12 @@ mod failover_tests {
         sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
         gate.update_snapshot(snap).unwrap();
 
-        let mut cfg = Config::default();
-        cfg.node_id = 2;
-        cfg.node_name = "retired-transit-2".into();
-        cfg.roles = vec!["transit".into(), ROLE_LANDING.into()];
+        let mut cfg = Config {
+            node_id: 2,
+            node_name: "retired-transit-2".into(),
+            roles: vec!["transit".into(), ROLE_LANDING.into()],
+            ..Config::default()
+        };
         cfg.apply_defaults();
 
         let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
@@ -6658,10 +8647,12 @@ mod failover_tests {
             async move { h.serve_listener(rev_ln, rx).await }
         });
 
-        let mut hub_cfg = Config::default();
-        hub_cfg.node_id = 2;
-        hub_cfg.node_name = "hyonix-sg".into();
-        hub_cfg.roles = vec![ROLE_INGRESS_RELAY.into()];
+        let mut hub_cfg = Config {
+            node_id: 2,
+            node_name: "hyonix-sg".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+            ..Config::default()
+        };
         hub_cfg.apply_defaults();
         let hub_guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
         let hub_exec = LandingCageExecutor::new(Arc::clone(&hub_guard));
@@ -6683,12 +8674,14 @@ mod failover_tests {
         });
 
         // 3) Node 3 (legend-sg): NAT Landing connected outbound to Node 2's ReverseTunnelHub.
-        let mut land_cfg = Config::default();
-        land_cfg.node_id = 3;
-        land_cfg.node_name = "legend-sg".into();
-        land_cfg.roles = vec![ROLE_LANDING.into()];
-        land_cfg.test_allow_loopback_hosts = vec![up_http_addr.to_string(), up_tcp_addr.to_string()];
-        land_cfg.test_probe_204_url = format!("http://{up_http_addr}/generate_204");
+        let mut land_cfg = Config {
+            node_id: 3,
+            node_name: "legend-sg".into(),
+            roles: vec![ROLE_LANDING.into()],
+            test_allow_loopback_hosts: vec![up_http_addr.to_string(), up_tcp_addr.to_string()],
+            test_probe_204_url: format!("http://{up_http_addr}/generate_204"),
+            ..Config::default()
+        };
         land_cfg.apply_defaults();
         let land_guard = Arc::new(CompatSsrfGuard::new(&[], &land_cfg.test_allow_loopback_hosts));
         let land_exec = LandingCageExecutor::new(Arc::clone(&land_guard));
@@ -6718,10 +8711,12 @@ mod failover_tests {
         }
 
         // 4) Node 1 (po0-gz): CN Mainland Ingress (NO rev_hub!).
-        let mut ing_cfg = Config::default();
-        ing_cfg.node_id = 1;
-        ing_cfg.node_name = "po0-gz".into();
-        ing_cfg.roles = vec![ROLE_INGRESS_RELAY.into()];
+        let mut ing_cfg = Config {
+            node_id: 1,
+            node_name: "po0-gz".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+            ..Config::default()
+        };
         ing_cfg.apply_defaults();
         let ing_guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
         let ing_exec = LandingCageExecutor::new(Arc::clone(&ing_guard));
@@ -6994,10 +8989,12 @@ mod failover_tests {
         };
         sign_revocation_snapshot(&sk, "k1", &mut snap).unwrap();
 
-        let mut cfg = Config::default();
-        cfg.node_id = 10;
-        cfg.node_name = "node-10".into();
-        cfg.roles = vec!["transit".into(), ROLE_LANDING.into()];
+        let mut cfg = Config {
+            node_id: 10,
+            node_name: "node-10".into(),
+            roles: vec!["transit".into(), ROLE_LANDING.into()],
+            ..Config::default()
+        };
         cfg.apply_defaults();
 
         let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
@@ -7206,6 +9203,43 @@ mod failover_tests {
         assert!(body_503.contains("account_permit_unavailable"), "body={body_503}");
         assert!(!body_503.contains("127.0.0.1:1") && !body_503.contains("Connection refused"), "leaked internal transport error: {body_503}");
 
+        // B2) NEW P2-2 & P2-6: GrantAuthorityUnavailable AND WalError::Io must return sanitized 503
+        //     without internal Fabric/Central/filesystem diagnostics (never HTTP 401!).
+        let grant_err_resp = admission_error_response(&AdmissionError::Wal(
+            crate::wal::WalError::GrantAuthorityUnavailable(
+                "central HarborFabric trunk dial to unix:///run/fabricd.sock failed: secret-diag".into(),
+            ),
+        ));
+        assert_eq!(grant_err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let grant_err_body = String::from_utf8_lossy(
+            &grant_err_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .into_owned();
+        assert!(grant_err_body.contains("landing_grant_authority_unavailable"), "body={grant_err_body}");
+        assert!(
+            !grant_err_body.contains("fabricd.sock") && !grant_err_body.contains("secret-diag"),
+            "leaked grant authority transport details: {grant_err_body}"
+        );
+
+        let wal_io_err = AdmissionError::Wal(crate::wal::WalError::Io(std::io::Error::other(
+            "ENOSPC on /var/lib/berth/grant.wal",
+        )));
+        assert_eq!(
+            wal_io_err.http_status_and_code(),
+            (503, "landing_grant_persistence_unavailable")
+        );
+        let wal_io_resp = admission_error_response(&wal_io_err);
+        assert_eq!(wal_io_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let wal_io_body = String::from_utf8_lossy(
+            &wal_io_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .into_owned();
+        assert!(wal_io_body.contains("landing_grant_persistence_unavailable"), "body={wal_io_body}");
+        assert!(
+            !wal_io_body.contains("ENOSPC") && !wal_io_body.contains("/var/lib/berth"),
+            "leaked WAL filesystem diagnostics: {wal_io_body}"
+        );
+
         // C) Ingress tunnel dispatch failure to unreachable next hop must return sanitized 502 body.
         let srv_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let srv_addr = srv_ln.local_addr().unwrap();
@@ -7227,5 +9261,1805 @@ mod failover_tests {
         assert_eq!(http_body, "tunnel dispatch failed");
         let _ = stop_tx.send(true);
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn local_grant_429_sets_local_limit_header_and_rejected_snapshot_skips_config_mutation() {
+        use crate::prober::ProbeTarget;
+        use crate::proto::{RevocationSnapshot, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        for err in [
+            AdmissionError::GrantConcurrencyLimit,
+            AdmissionError::GrantRpmLimit,
+        ] {
+            let resp = admission_error_response(&err);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                resp.headers()
+                    .get(HEADER_LOCAL_LIMIT)
+                    .and_then(|v| v.to_str().ok()),
+                Some("true"),
+                "local grant 429 must mark x-berth-local-limit: true"
+            );
+        }
+
+        let sk = SigningKey::from_bytes(&[61u8; 32]);
+        let now = now_unix();
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), None, None, 0, 0);
+        let mut snap_hi = RevocationSnapshot {
+            seq: 10,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap_hi).unwrap();
+        gate.update_snapshot(snap_hi).unwrap();
+
+        let mut cfg = Config {
+            node_id: 10,
+            node_name: "node-10".into(),
+            roles: vec![ROLE_LANDING.into()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, None, Arc::clone(&gate), None, None, exec, guard);
+        let prober = PeerProber::new(10, None, Duration::from_secs(20));
+        prober.update_targets(vec![ProbeTarget {
+            node_id: 5,
+            node_name: "hub-5".into(),
+            addr: "198.51.100.5:19443".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into()],
+        }]);
+
+        // Stale seq=5 snapshot carrying empty roles/probes MUST be rejected without mutating roles/probes!
+        let mut snap_old = RevocationSnapshot {
+            seq: 5,
+            issued_at: now - 2,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap_old).unwrap();
+        apply_heartbeat_config_snapshot(
+            10,
+            "node-10",
+            "",
+            &[],
+            &[],
+            &srv,
+            &prober,
+            None,
+            None,
+            HeartbeatResult {
+                revocation_snapshot: snap_old,
+                node_roles: Some(vec![]),
+                probe_targets: Some(vec![]),
+                peer_public_keys: None,
+                peer_roles: None,
+                grant_limits: None,
+            },
+        );
+        assert_eq!(srv.roles(), vec![ROLE_LANDING]);
+        assert_eq!(prober.targets().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn response_header_deadline_body_error_propagation_and_sse_idle_stall() {
+        use crate::proto::{RevocationSnapshot, RouteHop, sign_lease, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use http_body_util::BodyExt;
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let central_sk = SigningKey::from_bytes(&[62u8; 32]);
+        let now = now_unix();
+
+        // Mock upstream:
+        // - /hang: never sends headers (tests first-response-header deadline -> 504)
+        // - /truncated: sends 200 + chunked + 1 chunk then abruptly resets/closes without 0\r\n\r\n
+        // - /sse-stall: sends 200 text/event-stream + 1 event then stalls forever
+        let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_ln.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_ln.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    if path == "/hang" {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if path == "/truncated" {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                        drop(s);
+                    } else if path == "/sse-stall" {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\nf\r\ndata: {\"a\":1}\n\n\r\n")
+                            .await;
+                        let _ = s.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+
+        let gate = AdmissionGate::new(Some(central_sk.verifying_key()), None, None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+        gate.update_snapshot(snap).unwrap();
+
+        let mut cfg = Config {
+            node_id: 7,
+            node_name: "land-timers".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()],
+            test_allow_loopback_hosts: vec![up_addr.to_string()],
+            upstream_response_header_timeout: Some(Duration::from_millis(200)),
+            stream_upstream_idle_timeout: Some(Duration::from_millis(200)),
+            stream_downstream_write_timeout: Some(Duration::from_millis(200)),
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[up_addr.to_string()]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, None, Arc::clone(&gate), None, None, exec, guard);
+
+        let claims = SessionLeaseClaims {
+            lease_id: "l-timers".into(),
+            jti: "j-timers".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "anthropic".into(),
+            account_id: 1,
+            cage_id: 1,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 7,
+            landing_node_id: 7,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 7,
+                node_name: "land-timers".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let lease_tok = sign_lease(&central_sk, "k1", &claims).unwrap();
+
+        // 1) Hanging upstream response headers -> 504 within ~200ms!
+        let t0 = Instant::now();
+        let resp_hang = Arc::clone(&srv)
+            .execute_landing_http_inner(
+                &lease_tok,
+                "POST",
+                &format!("http://{up_addr}/hang"),
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                false,
+            )
+            .await;
+        assert_eq!(resp_hang.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 2) Truncated upstream chunked body -> body stream yields Err (NOT clean EOF None)!
+        let resp_trunc = Arc::clone(&srv)
+            .execute_landing_http_inner(
+                &lease_tok,
+                "POST",
+                &format!("http://{up_addr}/truncated"),
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                false,
+            )
+            .await;
+        assert_eq!(resp_trunc.status(), StatusCode::OK);
+        let mut trunc_body = resp_trunc.into_body();
+        let mut saw_err = false;
+        while let Some(frame_res) = trunc_body.frame().await {
+            if frame_res.is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "truncated upstream chunked stream must propagate body error instead of clean EOF");
+
+        // 3) Stalled SSE stream -> idle timer fires ~200ms, emits idle timeout error frame/error and terminates!
+        let t_sse = Instant::now();
+        let resp_sse = Arc::clone(&srv)
+            .execute_landing_http_inner(
+                &lease_tok,
+                "POST",
+                &format!("http://{up_addr}/sse-stall"),
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                false,
+            )
+            .await;
+        assert_eq!(resp_sse.status(), StatusCode::OK);
+        let mut sse_body = resp_sse.into_body();
+        let mut saw_idle_notice = false;
+        let mut saw_idle_err = false;
+        while let Some(frame_res) = sse_body.frame().await {
+            match frame_res {
+                Ok(f) => {
+                    if let Some(d) = f.data_ref()
+                        && String::from_utf8_lossy(d).contains("upstream_stream_idle_timeout")
+                    {
+                        saw_idle_notice = true;
+                    }
+                }
+                Err(_) => {
+                    saw_idle_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_idle_notice && saw_idle_err, "stalled SSE must emit idle timeout notice and error");
+        assert!(t_sse.elapsed() < Duration::from_secs(2));
+
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn credential_singleflight_swr_grace_and_permit_retry_after_same_op_id() {
+        use crate::central::CentralClient;
+        use crate::proto::RouteHop;
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let now = now_unix();
+        let cred_calls = Arc::new(AtomicUsize::new(0));
+        let cred_calls_c = Arc::clone(&cred_calls);
+        let cred_fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cred_fail_c = Arc::clone(&cred_fail_mode);
+        let cred_hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cred_hold_c = Arc::clone(&cred_hold);
+        let cred_entered = Arc::new(tokio::sync::Notify::new());
+        let cred_entered_c = Arc::clone(&cred_entered);
+        let cred_release = Arc::new(tokio::sync::Notify::new());
+        let cred_release_c = Arc::clone(&cred_release);
+        let permit_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let permit_ops_c = Arc::clone(&permit_ops);
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                let cred_calls_c = Arc::clone(&cred_calls_c);
+                let cred_fail_c = Arc::clone(&cred_fail_c);
+                let cred_hold_c = Arc::clone(&cred_hold_c);
+                let cred_entered_c = Arc::clone(&cred_entered_c);
+                let cred_release_c = Arc::clone(&cred_release_c);
+                let permit_ops_c = Arc::clone(&permit_ops_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first = raw.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                    if path.starts_with("/api/v1/internal/edge/account-credential") {
+                        cred_calls_c.fetch_add(1, Ordering::SeqCst);
+                        if cred_hold_c.load(Ordering::SeqCst) {
+                            let release_fut = cred_release_c.notified();
+                            tokio::pin!(release_fut);
+                            release_fut.as_mut().enable();
+                            cred_entered_c.notify_one();
+                            release_fut.await;
+                        }
+                        if cred_fail_c.load(Ordering::SeqCst) {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = format!(
+                                r#"{{"code":0,"data":{{"account_id":30,"platform":"anthropic","account_type":"oauth","base_url":"https://api.anthropic.com","headers":{{"authorization":"Bearer tok-1"}},"expires_at_unix":{},"policy_version":1}}}}"#,
+                                now + 120
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    } else if path.starts_with("/api/v1/internal/edge/account-permit/acquire") {
+                        let v: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                        let op = v["operation_id"].as_str().unwrap_or("").to_string();
+                        let attempt = {
+                            let mut ops = permit_ops_c.lock().unwrap();
+                            ops.push(op);
+                            ops.len()
+                        };
+                        let resp = if attempt == 1 {
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                        } else if attempt == 2 {
+                            let b = r#"{"code":0,"data":{"acquired":false,"account_id":30,"max_concurrency":1,"current_concurrency":1}}"#;
+                            format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                b.len(),
+                                b
+                            )
+                        } else {
+                            let b = r#"{"code":0,"data":{"acquired":true,"account_id":30,"parent_account_id":0,"max_concurrency":1,"current_concurrency":1,"ttl_seconds":30,"policy_version":2}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                b.len(),
+                                b
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let central = Arc::new(
+            CentralClient::new(
+                &format!("http://{addr}"),
+                10,
+                SigningKey::from_bytes(&[63u8; 32]),
+            )
+            .unwrap(),
+        );
+        let mut cfg = Config {
+            node_id: 10,
+            node_name: "land-10".into(),
+            roles: vec![ROLE_LANDING.into()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let gate = AdmissionGate::new(None, None, None, 0, 0);
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, Some(central), gate, None, None, exec, guard);
+
+        let claims = SessionLeaseClaims {
+            lease_id: "l-cred-sf".into(),
+            jti: "j-cred-sf".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "anthropic".into(),
+            account_id: 30,
+            cage_id: 30,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 10,
+            landing_node_id: 10,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 10,
+                node_name: "land-10".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+
+        // 1) 20 concurrent credential misses coalesce to EXACTLY 1 Central RPC!
+        let mut futs = Vec::new();
+        for _ in 0..20 {
+            let s = Arc::clone(&srv);
+            let c = claims.clone();
+            futs.push(tokio::spawn(async move {
+                s.resolve_upstream_credential(&c).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), cred_entered.notified())
+            .await
+            .expect("leader credential RPC must enter server");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // 1 stored inside InflightCredFlight + 1 leader rx + 19 joiners = 21 receivers.
+                let subscribed = srv
+                    .cred_state
+                    .lock()
+                    .unwrap()
+                    .inflight
+                    .get("l-cred-sf:30")
+                    .is_some_and(|f| f.tx.receiver_count() >= 21);
+                if subscribed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 20 concurrent callers must subscribe to singleflight");
+        cred_hold.store(false, Ordering::SeqCst);
+        cred_release.notify_waiters();
+        for f in futs {
+            assert!(f.await.unwrap().unwrap().is_some());
+        }
+        assert_eq!(cred_calls.load(Ordering::SeqCst), 1);
+
+        // 2) Verify realistic 120s Central envelope gets soft TTL <= 55s (leaving >60s SWR window),
+        //    and when local soft TTL expires during Central 503 -> bounded SWR grace succeeds!
+        {
+            let mut st = srv.cred_state.lock().unwrap();
+            let entry = st.entries.get_mut("l-cred-sf:30").unwrap();
+            let soft_rem = entry.expires_at.saturating_duration_since(Instant::now());
+            assert!(
+                soft_rem <= Duration::from_secs(56),
+                "120s credential envelope must soft-expire well before hard expiry; got {soft_rem:?}"
+            );
+            entry.expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        cred_fail_mode.store(true, Ordering::SeqCst);
+        let swr = srv.resolve_upstream_credential(&claims).await.unwrap();
+        assert!(swr.is_some(), "valid >30s token must use bounded SWR grace during Central 503");
+
+        // 3) Hard validity <= 30s MUST NOT use SWR grace -> fails closed with Unavailable!
+        {
+            let mut st = srv.cred_state.lock().unwrap();
+            let entry = st.entries.get_mut("l-cred-sf:30").unwrap();
+            entry.expires_at = Instant::now() - Duration::from_secs(1);
+            entry.cred.expires_at_unix = now_unix() + 25;
+        }
+        assert!(matches!(
+            srv.resolve_upstream_credential(&claims).await,
+            Err(CredentialError::Unavailable(_))
+        ));
+
+        // 3b) P1 #13: Evicting while an inflight fetch is pending supersedes the old flight so a
+        //     post-eviction caller starts a fresh fetch instead of joining the stale inflight RPC!
+        cred_fail_mode.store(false, Ordering::SeqCst);
+        srv.evict_upstream_credential("l-cred-sf", 30);
+        let calls_before_evict = cred_calls.load(Ordering::SeqCst);
+        cred_hold.store(true, Ordering::SeqCst);
+        let srv_f1 = Arc::clone(&srv);
+        let claims_f1 = claims.clone();
+        let h_old = tokio::spawn(async move { srv_f1.resolve_upstream_credential(&claims_f1).await });
+        tokio::time::timeout(Duration::from_secs(2), cred_entered.notified())
+            .await
+            .expect("pre-eviction credential RPC must enter server");
+        srv.evict_upstream_credential("l-cred-sf", 30);
+        cred_hold.store(false, Ordering::SeqCst);
+        let r_new = srv.resolve_upstream_credential(&claims).await;
+        assert!(r_new.unwrap().is_some());
+        cred_release.notify_waiters();
+        let _ = h_old.await;
+        assert!(
+            cred_calls.load(Ordering::SeqCst) >= calls_before_evict + 2,
+            "post-eviction caller must issue a fresh credential RPC instead of joining pre-eviction inflight"
+        );
+
+        // 4) Permit acquire retries transient 503 and honors Retry-After: 1 on 429 using SAME operation_id!
+        let (_tx, mut cancel_rx) = watch::channel(None);
+        let t_p = Instant::now();
+        let permit = srv
+            .acquire_account_permit_with_wait(&claims, &mut cancel_rx)
+            .await
+            .expect("permit must succeed on 3rd attempt")
+            .expect("some permit");
+        assert!(t_p.elapsed() >= Duration::from_millis(950), "must honor Retry-After: 1");
+        assert_eq!(permit.policy_version(), 2);
+        let ops = permit_ops.lock().unwrap().clone();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0], ops[1]);
+        assert_eq!(ops[1], ops[2]);
+        drop(permit);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_non_101_status_propagation_and_oauth_expired_deadline_plus_sem_release() {
+        use crate::central::{CentralClient, OAuthTaskDto};
+        use crate::proto::{RevocationSnapshot, RouteHop, sign_lease, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let now = now_unix();
+        let central_sk = SigningKey::from_bytes(&[64u8; 32]);
+
+        // 1) Mock WS upstream rejecting first with 401 and second with 429 + Retry-After: 7.
+        let ws_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_ln.local_addr().unwrap();
+        let ws_hits = Arc::new(AtomicUsize::new(0));
+        let ws_hits_c = Arc::clone(&ws_hits);
+        let ws_task = tokio::spawn(async move {
+            for i in 0..2usize {
+                let Ok((mut s, _)) = ws_ln.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                ws_hits_c.fetch_add(1, Ordering::SeqCst);
+                let resp = if i == 0 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let gate = AdmissionGate::new(Some(central_sk.verifying_key()), None, None, 0, 0);
+        let mut snap = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&central_sk, "k1", &mut snap).unwrap();
+        gate.update_snapshot(snap).unwrap();
+
+        let mut cfg = Config {
+            node_id: 7,
+            node_name: "land-ws-oauth".into(),
+            roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_LANDING.into()],
+            test_allow_loopback_hosts: vec![ws_addr.to_string()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[ws_addr.to_string()]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, None, Arc::clone(&gate), None, None, exec, guard);
+
+        let claims = SessionLeaseClaims {
+            lease_id: "l-ws-err".into(),
+            jti: "j-ws-err".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "openai".into(),
+            account_id: 42,
+            cage_id: 42,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 7,
+            landing_node_id: 7,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 7,
+                node_name: "land-ws-oauth".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let lease_tok = sign_lease(&central_sk, "k1", &claims).unwrap();
+
+        // Seed cached credential and verify 401 evicts it!
+        srv.cred_state.lock().unwrap().entries.insert(
+            "l-ws-err:42".into(),
+            CachedCred {
+                cred: UpstreamCredentialDto {
+                    account_id: 42,
+                    platform: "openai".into(),
+                    account_type: "oauth".into(),
+                    auth_mode: String::new(),
+                    base_url: format!("http://{ws_addr}"),
+                    headers: HashMap::new(),
+                    expires_at_unix: now + 300,
+                    account_concurrency: 0,
+                    policy_version: 1,
+                    cage_identity: None,
+                },
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let req_401 = Request::builder()
+            .method(Method::POST)
+            .uri(TUNNEL_WS_BRIDGE_PATH)
+            .header(HEADER_LEASE, &lease_tok)
+            .header(HEADER_UPSTREAM_URL, format!("ws://{ws_addr}/v1/responses"))
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        // Test through dial_websocket directly + handle_tunnel_ws_bridge mapping via live listener.
+        drop(req_401);
+
+        let srv_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_ln.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&srv);
+            async move { s.serve_listener(srv_ln, stop_rx).await }
+        });
+
+        let route_hdr = encode_route_header(&claims.route_chain).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r401 = client
+            .post(format!("http://{srv_addr}{TUNNEL_WS_BRIDGE_PATH}"))
+            .header(HEADER_LEASE, &lease_tok)
+            .header(HEADER_ROUTE, &route_hdr)
+            .header(HEADER_HOP_INDEX, "0")
+            .header(HEADER_UPSTREAM_URL, format!("ws://{ws_addr}/v1/responses"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r401.status().as_u16(), 401);
+        assert!(
+            !srv.cred_state.lock().unwrap().entries.contains_key("l-ws-err:42"),
+            "401 WS handshake must evict cached upstream credential"
+        );
+
+        let r429 = client
+            .post(format!("http://{srv_addr}{TUNNEL_WS_BRIDGE_PATH}"))
+            .header(HEADER_LEASE, &lease_tok)
+            .header(HEADER_ROUTE, &route_hdr)
+            .header(HEADER_HOP_INDEX, "0")
+            .header(HEADER_UPSTREAM_URL, format!("ws://{ws_addr}/v1/responses"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r429.status().as_u16(), 429);
+        assert_eq!(
+            r429.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+
+        // 2) OAuth task with past deadline_unix_ms MUST fail pre_send with ZERO provider dials!
+        let hits_before = ws_hits.load(Ordering::SeqCst);
+        let expired_task = OAuthTaskDto {
+            task_id: "t-exp".into(),
+            node_id: 7,
+            account_id: 42,
+            cage_epoch: 1,
+            accept_language: String::new(),
+            kind: "oauth_exchange".into(),
+            target_url: format!("http://{ws_addr}/oauth/token"),
+            method: "POST".into(),
+            headers: HashMap::new(),
+            body_base64: String::new(),
+            follow_redirects: false,
+            claim_id: "c-exp".into(),
+            tls_profile: String::new(),
+            header_order: Vec::new(),
+            timeout_ms: 5000,
+            deadline_unix_ms: chrono::Utc::now().timestamp_millis() - 500,
+        };
+        let completion = srv.execute_single_oauth_task_only(expired_task).await;
+        assert_eq!(completion.error_phase, Some("pre_send"));
+        assert_eq!(ws_hits.load(Ordering::SeqCst), hits_before);
+
+        // 3) Slow Central /complete delivery runs detached without occupying oauth_sem!
+        let comp_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comp_addr = comp_ln.local_addr().unwrap();
+        let comp_done = Arc::new(AtomicUsize::new(0));
+        let comp_done_c = Arc::clone(&comp_done);
+        let comp_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = comp_ln.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let b = r#"{"code":0,"data":{"completion_outcome":"accepted"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                comp_done_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let comp_central = Arc::new(
+            CentralClient::new(
+                &format!("http://{comp_addr}"),
+                7,
+                SigningKey::from_bytes(&[65u8; 32]),
+            )
+            .unwrap(),
+        );
+        let sem_before = srv.oauth_sem.available_permits();
+        let del_permit = Arc::clone(&srv.oauth_delivery_sem).acquire_owned().await.unwrap();
+        let srv_del = Arc::clone(&srv);
+        let del_task = tokio::spawn(async move {
+            let _dp = del_permit;
+            srv_del.report_oauth_completion(&comp_central, &completion).await;
+        });
+        assert_eq!(
+            srv.oauth_sem.available_permits(),
+            sem_before,
+            "detached completion delivery must not hold execution oauth_sem permits"
+        );
+        del_task.await.unwrap();
+        comp_srv.await.unwrap();
+        assert_eq!(comp_done.load(Ordering::SeqCst), 1);
+
+        let _ = stop_tx.send(true);
+        let _ = srv_task.await;
+        ws_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_error_slot_nonblocking_permit_abandon_release_and_oauth_loop_decoupling() {
+        use crate::central::{CentralClient, OAuthTaskDto};
+        use crate::proto::RouteHop;
+        use ed25519_dalek::SigningKey;
+        use http_body_util::BodyExt;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1) P1 #10: Terminal error slot delivers error without blocking producer even when channel is full!
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, EdgeBodyError>>(2);
+        let err_slot = Arc::new(Mutex::new(None));
+        let mut body = channel_body_with_error_slot(rx, Arc::clone(&err_slot));
+        tx.try_send(Ok(Frame::data(Bytes::from_static(b"chunk-1"))))
+            .unwrap();
+        tx.try_send(Ok(Frame::data(Bytes::from_static(b"chunk-2"))))
+            .unwrap();
+        // Channel is now completely full; setting terminal error & dropping tx must return immediately.
+        set_terminal_body_error(
+            &err_slot,
+            stream_io_body_error(std::io::ErrorKind::BrokenPipe, "upstream_stream_reset"),
+        );
+        drop(tx);
+        let mut chunks = Vec::new();
+        let mut saw_terminal_err = false;
+        while let Some(res) = body.frame().await {
+            match res {
+                Ok(f) => {
+                    if let Some(d) = f.data_ref() {
+                        chunks.push(d.clone());
+                    }
+                }
+                Err(e) => {
+                    assert!(e.to_string().contains("upstream_stream_reset"));
+                    saw_terminal_err = true;
+                    break;
+                }
+            }
+        }
+        assert_eq!(chunks.len(), 2);
+        assert!(saw_terminal_err, "terminal error slot must fire after queued frames drain");
+
+        // 2) P1 #14: Dropping acquire_account_permit_with_wait mid-RPC triggers RAII release with SAME op_id!
+        let acquired_op: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let acquired_op_c = Arc::clone(&acquired_op);
+        let released_op: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let released_op_c = Arc::clone(&released_op);
+        let permit_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let permit_addr = permit_ln.local_addr().unwrap();
+        let permit_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = permit_ln.accept().await {
+                let acq = Arc::clone(&acquired_op_c);
+                let rel = Arc::clone(&released_op_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first = raw.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                    let op = v["operation_id"].as_str().unwrap_or("").to_string();
+                    if path.contains("/account-permit/acquire") {
+                        *acq.lock().unwrap() = Some(op);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let b = r#"{"code":0,"data":{"acquired":true,"account_id":55,"parent_account_id":0,"max_concurrency":1,"current_concurrency":1,"ttl_seconds":30,"policy_version":1}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if path.contains("/account-permit/release") {
+                        *rel.lock().unwrap() = Some(op);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let permit_central = Arc::new(
+            CentralClient::new(
+                &format!("http://{permit_addr}"),
+                11,
+                SigningKey::from_bytes(&[71u8; 32]),
+            )
+            .unwrap(),
+        );
+        let mut cfg = Config {
+            node_id: 11,
+            node_name: "land-abandon".into(),
+            roles: vec![ROLE_LANDING.into()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let gate = AdmissionGate::new(None, None, None, 0, 0);
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, Some(permit_central), gate, None, None, exec, guard);
+
+        let now = now_unix();
+        let claims = SessionLeaseClaims {
+            lease_id: "l-abandon".into(),
+            jti: "j-abandon".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "anthropic".into(),
+            account_id: 55,
+            cage_id: 55,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 11,
+            landing_node_id: 11,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 11,
+                node_name: "land-abandon".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let (_tx, mut cancel_rx) = watch::channel(None);
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            srv.acquire_account_permit_with_wait(&claims, &mut cancel_rx),
+        )
+        .await;
+        assert!(timed_out.is_err(), "future must be dropped mid-acquire");
+        // Wait briefly for RAII Drop guard's spawned release RPC to arrive at Central.
+        let mut matched = false;
+        for _ in 0..40 {
+            let a = acquired_op.lock().unwrap().clone();
+            let r = released_op.lock().unwrap().clone();
+            if a.is_some() && a == r {
+                matched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            matched,
+            "dropping acquire_account_permit mid-RPC must trigger automatic release for the exact operation_id"
+        );
+        permit_srv.abort();
+
+        // 3) P1 #17 & P2 #4: Real run_oauth_task_loop frees oauth_sem before slow /complete
+        //    so a 2nd provider task runs immediately, AND tasks with <=250ms remaining fail pre_send!
+        let prov_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prov_addr = prov_ln.local_addr().unwrap();
+        let prov_hits = Arc::new(AtomicUsize::new(0));
+        let prov_hits_c = Arc::clone(&prov_hits);
+        let prov_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = prov_ln.accept().await {
+                let ph = Arc::clone(&prov_hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let comp_unblock = Arc::new(tokio::sync::Notify::new());
+        let comp_unblock_c = Arc::clone(&comp_unblock);
+        let comp_started = Arc::new(AtomicUsize::new(0));
+        let comp_started_c = Arc::clone(&comp_started);
+        let comp_finished = Arc::new(AtomicUsize::new(0));
+        let comp_finished_c = Arc::clone(&comp_finished);
+        let poll_round = Arc::new(AtomicUsize::new(0));
+        let poll_round_c = Arc::clone(&poll_round);
+
+        let oauth_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_addr = oauth_ln.local_addr().unwrap();
+        let prov_url = format!("http://{prov_addr}/oauth/token");
+        let oauth_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = oauth_ln.accept().await {
+                let pr = Arc::clone(&poll_round_c);
+                let cs = Arc::clone(&comp_started_c);
+                let cf = Arc::clone(&comp_finished_c);
+                let cu = Arc::clone(&comp_unblock_c);
+                let purl = prov_url.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first = raw.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    if path.starts_with("/api/v1/internal/edge/oauth-tasks?") {
+                        let round = pr.fetch_add(1, Ordering::SeqCst);
+                        let deadline = chrono::Utc::now().timestamp_millis() + 10_000;
+                        let body = if round == 0 {
+                            format!(
+                                r#"{{"code":0,"data":{{"tasks":[{{"task_id":"t-loop-1","claim_id":"c-1","node_id":12,"account_id":1,"cage_epoch":1,"kind":"oauth_exchange","target_url":"{purl}","method":"POST","timeout_ms":5000,"deadline_unix_ms":{deadline}}}]}}}}"#
+                            )
+                        } else if round == 1 {
+                            format!(
+                                r#"{{"code":0,"data":{{"tasks":[{{"task_id":"t-loop-2","claim_id":"c-2","node_id":12,"account_id":1,"cage_epoch":1,"kind":"oauth_exchange","target_url":"{purl}","method":"POST","timeout_ms":5000,"deadline_unix_ms":{deadline}}}]}}}}"#
+                            )
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            r#"{"code":0,"data":{"tasks":[]}}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/complete") {
+                        cs.fetch_add(1, Ordering::SeqCst);
+                        if path.contains("t-loop-1") {
+                            cu.notified().await;
+                        }
+                        let body = r#"{"code":0,"data":{"completion_outcome":"accepted"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        cf.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+
+        let oauth_central = Arc::new(
+            CentralClient::new(
+                &format!("http://{oauth_addr}"),
+                12,
+                SigningKey::from_bytes(&[72u8; 32]),
+            )
+            .unwrap(),
+        );
+        let mut ocfg = Config {
+            node_id: 12,
+            node_name: "land-oauth-loop".into(),
+            roles: vec![ROLE_LANDING.into()],
+            test_allow_loopback_hosts: vec![prov_addr.to_string()],
+            ..Config::default()
+        };
+        ocfg.apply_defaults();
+        let oguard = Arc::new(CompatSsrfGuard::new(&[], &[prov_addr.to_string()]));
+        let oexec = LandingCageExecutor::new(Arc::clone(&oguard));
+        let mut osrv = EdgeServer::new(
+            ocfg,
+            Some(oauth_central),
+            AdmissionGate::new(None, None, None, 0, 0),
+            None,
+            None,
+            oexec,
+            oguard,
+        );
+        // Restrict execution concurrency to 1 slot (delivery has 4 slots): task 2 can ONLY run
+        // while task 1's /complete is blocked if run_oauth_task_loop released oauth_sem first!
+        Arc::get_mut(&mut osrv).unwrap().oauth_sem = Arc::new(Semaphore::new(1));
+        let (o_stop_tx, o_stop_rx) = watch::channel(false);
+        let loop_h = tokio::spawn(Arc::clone(&osrv).run_oauth_task_loop(o_stop_rx));
+
+        let mut both_ran_while_t1_blocked = false;
+        for _ in 0..80 {
+            if prov_hits.load(Ordering::SeqCst) >= 2 && comp_started.load(Ordering::SeqCst) >= 2 {
+                both_ran_while_t1_blocked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            both_ran_while_t1_blocked,
+            "task 2 must execute on the single oauth_sem slot while task 1 is still blocked on /complete"
+        );
+        comp_unblock.notify_waiters();
+        for _ in 0..40 {
+            if comp_finished.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(comp_finished.load(Ordering::SeqCst), 2);
+
+        // P1 #17: Task with only 100ms remaining (< 250ms delivery margin) MUST fail pre_send with 0 provider dials!
+        let hits_before_margin = prov_hits.load(Ordering::SeqCst);
+        let near_deadline_task = OAuthTaskDto {
+            task_id: "t-margin".into(),
+            node_id: 12,
+            account_id: 1,
+            cage_epoch: 1,
+            accept_language: String::new(),
+            kind: "oauth_exchange".into(),
+            target_url: format!("http://{prov_addr}/oauth/token"),
+            method: "POST".into(),
+            headers: HashMap::new(),
+            body_base64: String::new(),
+            follow_redirects: false,
+            claim_id: "c-margin".into(),
+            tls_profile: String::new(),
+            header_order: Vec::new(),
+            timeout_ms: 5000,
+            deadline_unix_ms: chrono::Utc::now().timestamp_millis() + 100,
+        };
+        let comp_margin = osrv.execute_single_oauth_task_only(near_deadline_task).await;
+        assert_eq!(comp_margin.error_phase, Some("pre_send"));
+        assert_eq!(
+            prov_hits.load(Ordering::SeqCst),
+            hits_before_margin,
+            "task inside 250ms delivery margin must not dial provider"
+        );
+
+        let _ = o_stop_tx.send(true);
+        let _ = loop_h.await;
+        oauth_srv.abort();
+        prov_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn short_credential_lifetimes_never_panic_eviction_blocks_stale_publish_and_ambiguous_permit_compensates_after_403() {
+        use crate::central::CentralClient;
+        use crate::proto::RouteHop;
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rem_seq = Arc::new(Mutex::new(std::collections::VecDeque::from([1i64, 14, 15, 20, 120, 120, 120, 120])));
+        let rem_seq_c = Arc::clone(&rem_seq);
+        let cred_idx = Arc::new(AtomicUsize::new(0));
+        let cred_idx_c = Arc::clone(&cred_idx);
+        // Deterministic barriers (P2-5) for eviction + delayed-403 tests instead of sleeps!
+        let barrier_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier_armed_c = Arc::clone(&barrier_armed);
+        let barrier_return_403 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier_return_403_c = Arc::clone(&barrier_return_403);
+        let fetch_started = Arc::new(tokio::sync::Notify::new());
+        let fetch_started_c = Arc::clone(&fetch_started);
+        let fetch_release = Arc::new(tokio::sync::Notify::new());
+        let fetch_release_c = Arc::clone(&fetch_release);
+
+        let acq_count = Arc::new(AtomicUsize::new(0));
+        let acq_count_c = Arc::clone(&acq_count);
+        let ambig_op: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ambig_op_c = Arc::clone(&ambig_op);
+        let rel_op: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let rel_op_c = Arc::clone(&rel_op);
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                let rseq = Arc::clone(&rem_seq_c);
+                let cidx = Arc::clone(&cred_idx_c);
+                let armed_c = Arc::clone(&barrier_armed_c);
+                let ret403_c = Arc::clone(&barrier_return_403_c);
+                let started_c = Arc::clone(&fetch_started_c);
+                let release_c = Arc::clone(&fetch_release_c);
+                let acq_c = Arc::clone(&acq_count_c);
+                let aop = Arc::clone(&ambig_op_c);
+                let rop = Arc::clone(&rel_op_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first = raw.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                    if path.contains("/account-credential") {
+                        let idx = cidx.fetch_add(1, Ordering::SeqCst) + 1;
+                        let rem = rseq.lock().unwrap().pop_front().unwrap_or(120);
+                        let is_gated = armed_c.swap(false, Ordering::SeqCst);
+                        let emit_403 = is_gated && ret403_c.swap(false, Ordering::SeqCst);
+                        if is_gated {
+                            started_c.notify_one();
+                            release_c.notified().await;
+                        }
+                        if emit_403 {
+                            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                            let _ = s.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let exp = now_unix() + rem;
+                        let body = format!(
+                            r#"{{"code":0,"data":{{"account_id":80,"platform":"anthropic","account_type":"oauth","base_url":"https://api.anthropic.com","headers":{{"authorization":"Bearer tok-{idx}"}},"expires_at_unix":{exp},"policy_version":{idx}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if path.contains("/account-permit/acquire") {
+                        let v: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                        let op = v["operation_id"].as_str().unwrap_or("").to_string();
+                        let attempt = acq_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            *aop.lock().unwrap() = Some(op);
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    } else if path.contains("/account-permit/release") {
+                        let v: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                        let op = v["operation_id"].as_str().unwrap_or("").to_string();
+                        *rop.lock().unwrap() = Some(op);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let central = Arc::new(
+            CentralClient::new(
+                &format!("http://{addr}"),
+                15,
+                SigningKey::from_bytes(&[75u8; 32]),
+            )
+            .unwrap(),
+        );
+        let mut cfg = Config {
+            node_id: 15,
+            node_name: "land-cred-edge".into(),
+            roles: vec![ROLE_LANDING.into()],
+            ..Config::default()
+        };
+        cfg.apply_defaults();
+        let guard = Arc::new(CompatSsrfGuard::new(&[], &[]));
+        let exec = LandingCageExecutor::new(Arc::clone(&guard));
+        let srv = EdgeServer::new(cfg, Some(central), AdmissionGate::new(None, None, None, 0, 0), None, None, exec, guard);
+
+        let now = now_unix();
+        let claims = SessionLeaseClaims {
+            lease_id: "l-short-ttl".into(),
+            jti: "j-short-ttl".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "anthropic".into(),
+            account_id: 80,
+            cage_id: 80,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 15,
+            landing_node_id: 15,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 15,
+                node_name: "land-cred-edge".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+
+        // 1) NEW P1-2 & P2-4: Deterministic pure base-TTL + explicit jitter endpoints (0, 1, 14, 15, 16, 45, 120s)!
+        let fixed_now = 1_800_000_000i64;
+        for rem in [0i64, 1, 14, 15] {
+            assert!(
+                matches!(
+                    compute_credential_cache_base_ttl(fixed_now + rem, fixed_now),
+                    Err(CredentialError::Unavailable(_))
+                ),
+                "remaining lifetime {rem}s must fail closed deterministically"
+            );
+        }
+        assert_eq!(
+            compute_credential_cache_base_ttl(fixed_now + 16, fixed_now).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_credential_cache_base_ttl(fixed_now + 45, fixed_now).unwrap(),
+            Duration::from_secs(30)
+        );
+        let base_120 = compute_credential_cache_base_ttl(fixed_now + 120, fixed_now).unwrap();
+        assert_eq!(base_120, Duration::from_secs(55));
+        assert_eq!(apply_credential_ttl_jitter(base_120, 0), Duration::from_secs(55));
+        assert_eq!(apply_credential_ttl_jitter(base_120, 5), Duration::from_secs(50));
+        assert_eq!(
+            apply_credential_ttl_jitter(Duration::from_secs(30), 5),
+            Duration::from_secs(30)
+        );
+
+        // End-to-end short-TTL fetches (1s, 14s, 15s fail closed; use 20s for non-flaky wall-clock Ok).
+        for rem_expected in [1, 14, 15] {
+            let res = srv.resolve_upstream_credential(&claims).await;
+            assert!(
+                matches!(res, Err(CredentialError::Unavailable(_))),
+                "remaining lifetime {rem_expected}s must fail closed without panicking"
+            );
+        }
+        let ok20 = srv
+            .resolve_upstream_credential(&claims)
+            .await
+            .expect("20s envelope must succeed without panic")
+            .expect("some cred");
+        assert_eq!(ok20.policy_version, 4);
+
+        // 2) P1-3 & P2-5: Deterministic barrier-synchronized concurrent eviction + 2,500 unrelated
+        //    evictions while slow fetch is active MUST still discard superseded `tok-5` and return `tok-6`!
+        srv.evict_upstream_credential("l-short-ttl", 80);
+        barrier_armed.store(true, Ordering::SeqCst);
+        let s_bg = Arc::clone(&srv);
+        let c_bg = claims.clone();
+        let h_fetch = tokio::spawn(async move { s_bg.resolve_upstream_credential(&c_bg).await });
+        fetch_started.notified().await;
+        srv.evict_upstream_credential("l-short-ttl", 80);
+        for i in 0..2500 {
+            srv.evict_upstream_credential(&format!("unrelated-{i}"), 999);
+        }
+        fetch_release.notify_one();
+        let final_cred = h_fetch
+            .await
+            .unwrap()
+            .expect("superseded fetch must retry with a new flight_id and succeed")
+            .expect("some cred");
+        assert_eq!(
+            final_cred.policy_version, 6,
+            "caller must receive fresh post-eviction credential (6), never superseded (5)"
+        );
+
+        // 2b) P2-1: Delayed Forbidden from evicted Flight A arriving AFTER Flight B published
+        //     replacement `tok-8` MUST NOT delete Flight B's valid cached credential!
+        srv.evict_upstream_credential("l-short-ttl", 80);
+        barrier_armed.store(true, Ordering::SeqCst);
+        barrier_return_403.store(true, Ordering::SeqCst);
+        let s_a = Arc::clone(&srv);
+        let c_a = claims.clone();
+        let h_a = tokio::spawn(async move { s_a.resolve_upstream_credential(&c_a).await });
+        fetch_started.notified().await;
+        // Evict Flight A, then let Flight B fetch & cache `tok-8` completely before releasing Flight A's 403!
+        srv.evict_upstream_credential("l-short-ttl", 80);
+        let cred_b = srv
+            .resolve_upstream_credential(&claims)
+            .await
+            .expect("Flight B must succeed")
+            .expect("some cred B");
+        assert_eq!(cred_b.policy_version, 8);
+        fetch_release.notify_one();
+        let res_a = h_a.await.unwrap().expect("Flight A retries and hits Flight B cache").expect("cred");
+        assert_eq!(res_a.policy_version, 8);
+        assert!(
+            srv.cred_state
+                .lock()
+                .unwrap()
+                .entries
+                .get("l-short-ttl:80")
+                .is_some_and(|e| e.cred.policy_version == 8),
+            "superseded Forbidden from evicted Flight A must never delete Flight B's cached credential"
+        );
+
+        // 3) P1 #14: Attempt 1 returns ambiguous 503, retry Attempt 2 returns 403 Forbidden ->
+        //    guard MUST remain armed and still compensate `op_id` via /account-permit/release!
+        let (_tx, mut cancel_rx) = watch::channel(None);
+        let res_p = srv
+            .acquire_account_permit_with_wait(&claims, &mut cancel_rx)
+            .await;
+        assert!(res_p.is_err());
+        let mut compensated = false;
+        for _ in 0..40 {
+            let a = ambig_op.lock().unwrap().clone();
+            let r = rel_op.lock().unwrap().clone();
+            if a.is_some() && a == r {
+                compensated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            compensated,
+            "subsequent 403 denial must NOT disarm compensation owed to an earlier ambiguous 503 attempt"
+        );
+        srv_task.abort();
+
+        // 4) P1-6, P1-2 (Relay), & P2-3 (Buffered 403): Already-signaled revocation MUST
+        //    deterministically win over ready data/writable channels on:
+        //      (a) rebuild_streamed_passthrough,
+        //      (b) inspect_403_for_failover_with_timeouts (small buffered 403), and
+        //      (c) EdgeServer::stream_incoming_with_revocation_mode (actual relay helper)!
+        use crate::proto::{RevocationSnapshot, sign_lease, sign_revocation_snapshot};
+        use http_body_util::BodyExt;
+        use std::collections::BTreeMap;
+        let sk = SigningKey::from_bytes(&[76u8; 32]);
+        let gate_rev = AdmissionGate::new(Some(sk.verifying_key()), None, None, 0, 0);
+        let mut snap1 = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap1).unwrap();
+        gate_rev.update_snapshot(snap1).unwrap();
+        let tok_rev = sign_lease(&sk, "k1", &claims).unwrap();
+        let admitted_a = gate_rev.admit(&tok_rev, 15).await.unwrap();
+        let admitted_b = gate_rev.admit(&tok_rev, 15).await.unwrap();
+        let admitted_c = gate_rev.admit(&tok_rev, 15).await.unwrap();
+        // Signal revocation BEFORE invoking all three streaming paths!
+        let mut snap2 = RevocationSnapshot {
+            seq: 2,
+            issued_at: now,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![claims.lease_id.clone()],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap2).unwrap();
+        gate_rev.update_snapshot(snap2).unwrap();
+        assert!(admitted_a.is_revoked().is_some());
+
+        // (a) rebuild_streamed_passthrough
+        let (parts, _) = Response::builder().status(403).body(()).unwrap().into_parts();
+        let rebuilt = rebuild_streamed_passthrough::<EdgeBody>(
+            parts,
+            b"must-not-be-enqueued-after-revocation".to_vec(),
+            vec![],
+            None,
+            None,
+            Some(admitted_a),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let first_frame = rebuilt
+            .into_body()
+            .frame()
+            .await
+            .expect("revoked passthrough must yield terminal error frame");
+        assert!(
+            first_frame.is_err(),
+            "already-signaled revocation must beat writable downstream channel deterministically"
+        );
+
+        // (b) P2-3: inspect_403_for_failover_with_timeouts on small buffered 403
+        let small_403 = Response::builder()
+            .status(403)
+            .body(full_body(Bytes::from_static(b"{\"error\":\"waf\"}")))
+            .unwrap();
+        let Inspected403::NotEligible(small_pt) = inspect_403_for_failover_with_timeouts(
+            small_403,
+            Some(admitted_b),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        else {
+            panic!("revoked small 403 must not be failover-eligible");
+        };
+        let small_frame = small_pt
+            .into_body()
+            .frame()
+            .await
+            .expect("revoked small 403 passthrough must yield terminal error");
+        assert!(
+            small_frame.is_err(),
+            "revoked small buffered 403 must yield error instead of delivering raw bytes"
+        );
+
+        // (c) P1-2: Actual relay helper stream_incoming_with_revocation_mode with ready body & writable channel
+        let ready_resp = Response::builder()
+            .status(200)
+            .body(full_body(Bytes::from_static(b"must-not-relay-after-revocation")))
+            .unwrap();
+        let relayed = srv.stream_incoming_with_revocation_mode(
+            ready_resp,
+            admitted_c,
+            RelayStreamMode::Http,
+        );
+        let relay_frame = relayed
+            .into_body()
+            .frame()
+            .await
+            .expect("revoked relay stream must yield terminal error");
+        assert!(
+            relay_frame.is_err(),
+            "already-signaled revocation must deterministically beat ready upstream data in relay helper"
+        );
+
+        // (d) P1-1: Already-signaled permit_lost_rx deterministically beats ready EOF & ready channel in biased select!
+        let (lost_tx, mut lost_rx) = watch::channel(true);
+        let _keep_tx = lost_tx;
+        let (d_tx, _d_rx) = mpsc::channel::<u8>(8);
+        let permit_won = tokio::select! {
+            biased;
+            _ = wait_permit_lost(&mut lost_rx) => true,
+            _ = d_tx.send(1u8) => false,
+        };
+        assert!(permit_won, "already-signaled permit loss must deterministically beat writable channel");
+    }
+
+    #[tokio::test]
+    async fn agy_unary_collect_and_debit_prioritize_revocation_and_permit_loss() {
+        use crate::proto::{RevocationSnapshot, RouteHop, sign_lease, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let now = now_unix();
+        let sk = SigningKey::from_bytes(&[83u8; 32]);
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), None, None, 0, 0);
+        let mut snap1 = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap1).unwrap();
+        gate.update_snapshot(snap1).unwrap();
+        let claims = SessionLeaseClaims {
+            lease_id: "l-agy-unary-prio".into(),
+            jti: "j-agy-unary-prio".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "antigravity".into(),
+            account_id: 41,
+            cage_id: 41,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 10,
+            landing_node_id: 10,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 10,
+                node_name: "land-10".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let tok = sign_lease(&sk, "k1", &claims).unwrap();
+        let admitted = gate.admit(&tok, 10).await.unwrap();
+
+        // 1) Ready body + already-signaled permit loss MUST deterministically fail with PermitLost!
+        let (_ct, mut ok_cancel) = watch::channel(None);
+        let (_lt, mut lost_rx) = watch::channel(true);
+        for _ in 0..8 {
+            let res = collect_agy_unary_body(
+                full_body(Bytes::from_static(br#"{"response":{"ok":true}}"#)),
+                1024,
+                Duration::from_secs(5),
+                &mut ok_cancel,
+                Some(&mut lost_rx),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(AgyUnaryError::PermitLost)),
+                "already-signaled permit loss must deterministically beat ready unary body, got {res:?}"
+            );
+        }
+
+        // 2) Ready body + already-signaled revocation MUST deterministically fail with Revoked!
+        let (_rt, mut revoked_rx) = watch::channel(Some("lease_revoked".to_string()));
+        let res = collect_agy_unary_body(
+            full_body(Bytes::from_static(br#"{"response":{"ok":true}}"#)),
+            1024,
+            Duration::from_secs(5),
+            &mut revoked_rx,
+            Some(&mut lost_rx),
+        )
+        .await;
+        assert!(matches!(res, Err(AgyUnaryError::Revoked)));
+
+        // 3) Ready pre_debit + already-signaled permit loss MUST fail with PermitLost!
+        for _ in 0..8 {
+            let dres = debit_agy_unary_body(&admitted, 64, &mut ok_cancel, Some(&mut lost_rx)).await;
+            assert!(
+                matches!(dres, Err(AgyUnaryDebitError::PermitLost)),
+                "already-signaled permit loss must deterministically beat ready pre_debit, got {dres:?}"
+            );
+        }
+
+        // 4) Ready pre_debit + already-signaled revocation MUST fail with Revoked!
+        let dres_rev = debit_agy_unary_body(&admitted, 64, &mut revoked_rx, Some(&mut lost_rx)).await;
+        assert!(matches!(dres_rev, Err(AgyUnaryDebitError::Revoked)));
+
+        // 5) Healthy non-revoked stream + healthy permit succeeds end-to-end.
+        let (_ok_lt, mut ok_permit_rx) = watch::channel(false);
+        let body = collect_agy_unary_body(
+            full_body(Bytes::from_static(br#"{"response":{"ok":true}}"#)),
+            1024,
+            Duration::from_secs(5),
+            &mut ok_cancel,
+            Some(&mut ok_permit_rx),
+        )
+        .await
+        .expect("healthy unary collect must succeed");
+        assert_eq!(body.as_ref(), br#"{"response":{"ok":true}}"#);
+        debit_agy_unary_body(&admitted, body.len() as i64, &mut ok_cancel, Some(&mut ok_permit_rx))
+            .await
+            .expect("healthy unary debit must succeed");
+
+        // 6) Funded-WAL regression: cancellation or permit loss racing AFTER durable WAL debit
+        //    persistence MUST refund confirmed-unsent bytes durably (surviving WAL reopen), and
+        //    successful commitment MUST settle active_debits with zero leak!
+        let wal_dir = tempfile::tempdir().unwrap();
+        let wal_path = wal_dir.path().join("agy-unary-grant.wal");
+        let wal = Arc::new(crate::wal::GrantWal::open(&wal_path).unwrap());
+        wal.add_slice("slice-agy-41", 41, 8192, now + 300).unwrap();
+        let gate_wal = AdmissionGate::new(
+            Some(sk.verifying_key()),
+            Some(Arc::clone(&wal)),
+            None,
+            16384,
+            1024,
+        );
+        let mut snap_wal = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap_wal).unwrap();
+        gate_wal.update_snapshot(snap_wal).unwrap();
+
+        let make_wal_tok = |lid: &str| {
+            let mut c = claims.clone();
+            c.lease_id = lid.into();
+            c.jti = format!("j-{lid}");
+            c.grant_id = 41;
+            sign_lease(&sk, "k1", &c).unwrap()
+        };
+
+        // 6a) Permit loss signaled right AFTER durable pre_debit_tracked persistence -> full refund!
+        let admitted_wal = gate_wal.admit(&make_wal_tok("l-agy-wal-permit"), 10).await.unwrap();
+        let mut wal_cancel = admitted_wal.cancel_receiver();
+        let (race_permit_tx, mut race_permit_rx) = watch::channel(false);
+        let res_permit_race = debit_agy_unary_body_with_after_debit(
+            &admitted_wal,
+            2048,
+            &mut wal_cancel,
+            Some(&mut race_permit_rx),
+            || {
+                assert_eq!(wal.remaining(41), 6144, "debit must be persisted before post-debit race");
+                race_permit_tx.send_replace(true);
+            },
+        )
+        .await;
+        assert!(matches!(res_permit_race, Err(AgyUnaryDebitError::PermitLost)));
+        assert_eq!(wal.remaining(41), 8192, "permit loss after debit must refund WAL balance");
+        assert_eq!(wal.active_debits_len(), 0);
+        assert_eq!(
+            crate::wal::GrantWal::open(&wal_path).unwrap().remaining(41),
+            8192,
+            "refunded balance must persist across WAL reopen"
+        );
+
+        // 6b) Individual lease revocation signaled right AFTER durable debit (grant stays active) -> full refund!
+        let admitted_wal_rev = gate_wal.admit(&make_wal_tok("l-agy-wal-rev"), 10).await.unwrap();
+        let mut wal_rev_cancel = admitted_wal_rev.cancel_receiver();
+        let mut snap_rev = RevocationSnapshot {
+            seq: 2,
+            issued_at: now,
+            valid_until: now + 120,
+            revoked_lease_ids: vec!["l-agy-wal-rev".into()],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap_rev).unwrap();
+        let res_rev_race = debit_agy_unary_body_with_after_debit(
+            &admitted_wal_rev,
+            3072,
+            &mut wal_rev_cancel,
+            None,
+            || {
+                assert_eq!(wal.remaining(41), 5120, "debit must be persisted before lease revocation");
+                gate_wal.update_snapshot(snap_rev).unwrap();
+            },
+        )
+        .await;
+        assert!(matches!(res_rev_race, Err(AgyUnaryDebitError::Revoked)));
+        assert_eq!(wal.remaining(41), 8192, "lease revocation after debit must refund WAL balance");
+        assert_eq!(wal.active_debits_len(), 0);
+        assert_eq!(
+            crate::wal::GrantWal::open(&wal_path).unwrap().remaining(41),
+            8192,
+            "refunded balance after lease revocation must persist across WAL reopen"
+        );
+
+        // 6c) Successful unary delivery commits durable debit and clears active_debits tracking.
+        debit_agy_unary_body(&admitted_wal, 1024, &mut wal_cancel, Some(&mut ok_permit_rx))
+            .await
+            .expect("healthy funded-WAL unary debit must succeed");
+        assert_eq!(wal.remaining(41), 7168);
+        assert_eq!(wal.active_debits_len(), 0, "settled debit must clear active_debits");
+        assert_eq!(crate::wal::GrantWal::open(&wal_path).unwrap().remaining(41), 7168);
+    }
+
+    #[tokio::test]
+    async fn buffered_403_revoked_during_failover_aborts_delivery() {
+        use crate::proto::{RevocationSnapshot, RouteHop, sign_lease, sign_revocation_snapshot};
+        use ed25519_dalek::SigningKey;
+        use http_body_util::BodyExt;
+        use std::collections::BTreeMap;
+
+        let now = now_unix();
+        let sk = SigningKey::from_bytes(&[84u8; 32]);
+        let gate = AdmissionGate::new(Some(sk.verifying_key()), None, None, 0, 0);
+        let mut snap1 = RevocationSnapshot {
+            seq: 1,
+            issued_at: now - 1,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap1).unwrap();
+        gate.update_snapshot(snap1).unwrap();
+        let claims = SessionLeaseClaims {
+            lease_id: "l-403-failover-rev".into(),
+            jti: "j-403-failover-rev".into(),
+            work_session_id: 1,
+            user_id: 1,
+            api_key_id: 1,
+            platform: "anthropic".into(),
+            account_id: 42,
+            cage_id: 42,
+            cage_epoch: 1,
+            grant_id: 0,
+            ingress_node_id: 10,
+            landing_node_id: 10,
+            service_tag: String::new(),
+            route_chain: vec![RouteHop {
+                node_id: 10,
+                node_name: "land-10".into(),
+                role: ROLE_LANDING.into(),
+                addr: String::new(),
+                link_class: "direct".into(),
+            }],
+            cohort_timezone: "UTC".into(),
+            cohort_country_code: "US".into(),
+            cohort_locale: "en_US.UTF-8".into(),
+            lease_epoch: 1,
+            rev_seq: 1,
+            iat: now - 1,
+            exp: now + 300,
+        };
+        let tok = sign_lease(&sk, "k1", &claims).unwrap();
+        let admitted = gate.admit(&tok, 10).await.unwrap();
+
+        let resp_403 = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(HEADER_ACCOUNT_ID, "42")
+            .body(full_body(Bytes::from_static(
+                br#"{"type":"error","error":{"type":"permission_error","code":"oauth_org_not_allowed","message":"OAuth authentication is currently not allowed for this organization."}}"#,
+            )))
+            .unwrap();
+        let Inspected403::Eligible {
+            snippet,
+            passthrough,
+        } = inspect_403_for_failover_with_timeouts(
+            resp_403,
+            Some(admitted),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        else {
+            panic!("expected account-level 403 to be failover-eligible before revocation");
+        };
+        assert!(snippet.contains("oauth_org_not_allowed"));
+
+        // Lease is revoked WHILE Central pre-commit failover RPC is in flight!
+        let mut snap2 = RevocationSnapshot {
+            seq: 2,
+            issued_at: now,
+            valid_until: now + 120,
+            revoked_lease_ids: vec![claims.lease_id.clone()],
+            revoked_grant_ids: vec![],
+            revoked_api_key_ids: vec![],
+            cage_min_epochs: BTreeMap::new(),
+            kid: String::new(),
+            sig: String::new(),
+        };
+        sign_revocation_snapshot(&sk, "k1", &mut snap2).unwrap();
+        gate.update_snapshot(snap2).unwrap();
+
+        // Failover unavailable -> deliver passthrough, which MUST abort with terminal error!
+        let out_resp = passthrough.into_response();
+        let first_frame = out_resp
+            .into_body()
+            .frame()
+            .await
+            .expect("revoked buffered 403 passthrough must yield terminal error frame");
+        assert!(
+            first_frame.is_err(),
+            "buffered 403 revoked during failover RPC must NOT deliver buffered upstream bytes"
+        );
     }
 }

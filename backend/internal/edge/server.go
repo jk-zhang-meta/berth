@@ -84,10 +84,10 @@ type FailoverCandidateDTO struct {
 
 // FailoverResult mirrors Berth Central's /api/v1/internal/edge/failover response.
 type FailoverResult struct {
-	Action string `json:"action"` // switched | cage_rebind_required
-	Code   string `json:"code,omitempty"`
+	Action  string `json:"action"` // switched | cage_rebind_required
+	Code    string `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
-	Lease  *struct {
+	Lease   *struct {
 		LeaseID    string               `json:"lease_id"`
 		Token      string               `json:"token"`
 		RouteChain []edgeproto.RouteHop `json:"route_chain"`
@@ -350,13 +350,31 @@ func (c *CentralClient) FlushUsageOutbox(ctx context.Context, batch []edgeproto.
 	}
 	var env struct {
 		Data struct {
-			AckedReceiptIDs []string `json:"acked_receipt_ids"`
+			AckedReceiptIDs    []string `json:"acked_receipt_ids"`
+			RejectedReceiptIDs []string `json:"rejected_receipt_ids"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, err
 	}
-	return env.Data.AckedReceiptIDs, nil
+	if len(env.Data.RejectedReceiptIDs) == 0 {
+		return env.Data.AckedReceiptIDs, nil
+	}
+	seen := make(map[string]struct{}, len(env.Data.AckedReceiptIDs)+len(env.Data.RejectedReceiptIDs))
+	retired := make([]string, 0, len(env.Data.AckedReceiptIDs)+len(env.Data.RejectedReceiptIDs))
+	for _, id := range env.Data.AckedReceiptIDs {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			retired = append(retired, id)
+		}
+	}
+	for _, id := range env.Data.RejectedReceiptIDs {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			retired = append(retired, id)
+		}
+	}
+	return retired, nil
 }
 
 // RequestFailover asks Berth Central for same-cohort failover or 409 cage_rebind_required.
@@ -692,10 +710,10 @@ type EdgeServer struct {
 	failoverLookup func(*edgeproto.SessionLeaseClaims) []FailoverCandidateDTO
 	credFetcher    func(ctx context.Context, leaseID string, accountID int64) (*UpstreamCredentialDTO, error)
 
-	mu      sync.Mutex
-	srv     *http.Server
-	rolesMu sync.RWMutex
-	roles   []string
+	mu                  sync.Mutex
+	srv                 *http.Server
+	rolesMu             sync.RWMutex
+	roles               []string
 	credMu              sync.RWMutex
 	creds               map[string]cachedUpstreamCred
 	outboxWriteFailures atomic.Int64

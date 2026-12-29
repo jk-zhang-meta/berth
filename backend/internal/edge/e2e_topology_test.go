@@ -212,7 +212,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 
 	relayNode, err := zoneSvc.CreateNode(ctx, service.EdgeNode{
 		Name: "gz-relay", ZoneID: zID["cn_mainland"],
-		Roles: []string{service.EdgeRoleIngressRelay, service.EdgeRoleMgmtEntry},
+		Roles:      []string{service.EdgeRoleIngressRelay, service.EdgeRoleMgmtEntry},
 		PublicAddr: relayLn.Addr().String(), TunnelAddr: relayLn.Addr().String(),
 		PubkeyEd25519: relayPubB64, Status: service.EdgeNodeStatusActive,
 	})
@@ -220,16 +220,16 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 
 	transitNode, err := zoneSvc.CreateNode(ctx, service.EdgeNode{
 		Name: "sh-jp-iplc", ZoneID: zID["overseas"],
-		Roles: []string{service.EdgeRoleTransit},
-		TunnelAddr: transitLn.Addr().String(),
+		Roles:         []string{service.EdgeRoleTransit},
+		TunnelAddr:    transitLn.Addr().String(),
 		PubkeyEd25519: transitPubB64, Status: service.EdgeNodeStatusActive,
 	})
 	require.NoError(t, err)
 
 	landDirectNode, err := zoneSvc.CreateNode(ctx, service.EdgeNode{
 		Name: "tokyo-direct", ZoneID: zID["overseas"],
-		Roles: []string{service.EdgeRoleLanding, service.EdgeRoleCompat},
-		TunnelAddr: landDirectLn.Addr().String(),
+		Roles:           []string{service.EdgeRoleLanding, service.EdgeRoleCompat},
+		TunnelAddr:      landDirectLn.Addr().String(),
 		ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo", ExitLocale: "ja_JP.UTF-8",
 		MaxBytesMonth: 10 * 1024 * 1024,
 		PubkeyEd25519: landDirectPubB64, Status: service.EdgeNodeStatusActive,
@@ -238,8 +238,8 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 
 	landRevNode, err := zoneSvc.CreateNode(ctx, service.EdgeNode{
 		Name: "tokyo-home", ZoneID: zID["home_direct"],
-		Roles: []string{service.EdgeRoleLanding},
-		ConnectMode: service.ConnectModeReverseTunnel,
+		Roles:           []string{service.EdgeRoleLanding},
+		ConnectMode:     service.ConnectModeReverseTunnel,
 		ExitCountryCode: "JP", ExitTimezone: "Asia/Tokyo", ExitLocale: "ja_JP.UTF-8",
 		MaxBytesMonth: 10 * 1024 * 1024,
 		PubkeyEd25519: landRevPubB64, Status: service.EdgeNodeStatusActive,
@@ -361,7 +361,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	landDirectSrv, err := edge.NewEdgeServer(edge.EdgeServerOptions{
 		Config: &edge.Config{
 			NodeID: landDirectNode.ID, NodeName: landDirectNode.Name,
-			Roles: []string{edge.RoleLanding, edge.RoleCompat},
+			Roles:           []string{edge.RoleLanding, edge.RoleCompat},
 			GrantSliceBytes: 1024, GrantLowWatermark: 256, PreDebitChunkSize: 256,
 			TestAllowLoopbackHosts: []string{providerAuthority},
 		},
@@ -386,7 +386,7 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	landRevSrv, err := edge.NewEdgeServer(edge.EdgeServerOptions{
 		Config: &edge.Config{
 			NodeID: landRevNode.ID, NodeName: landRevNode.Name,
-			Roles: []string{edge.RoleLanding},
+			Roles:           []string{edge.RoleLanding},
 			GrantSliceBytes: 4096, GrantLowWatermark: 512, PreDebitChunkSize: 256,
 			TestAllowLoopbackHosts: []string{providerAuthority},
 		},
@@ -645,9 +645,23 @@ func TestFullDecoupledTopologyE2E(t *testing.T) {
 	require.Equal(t, beforeDup.UsedBytes, afterDup.UsedBytes)
 
 	// === ASSERTION 6: Pre-commit 429 Failover -> HTTP 409 cage_rebind_required for cross-cohort! ===
+	_, _, landUSPubB64 := genNodeKey()
+	landUSNode, err := zoneSvc.CreateNode(ctx, service.EdgeNode{
+		Name: "chicago-direct", ZoneID: zID["overseas"],
+		Roles:           []string{service.EdgeRoleLanding},
+		TunnelAddr:      landDirectLn.Addr().String(),
+		ExitCountryCode: "US", ExitTimezone: "America/Chicago", ExitLocale: "en_US.UTF-8",
+		MaxBytesMonth: 10 * 1024 * 1024,
+		PubkeyEd25519: landUSPubB64, Status: service.EdgeNodeStatusActive,
+	})
+	require.NoError(t, err)
+	_, err = zoneSvc.RecordHeartbeat(ctx, landUSNode.ID, service.EdgeHeartbeatUpdate{
+		Status: service.EdgeNodeStatusActive,
+	}, time.Now())
+	require.NoError(t, err)
 	failoverMu.Lock()
 	failoverCands = []edge.FailoverCandidateDTO{
-		{AccountID: 777, LandingNodeID: landDirectNode.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US", CohortLocale: "en_US.UTF-8"},
+		{AccountID: 777, LandingNodeID: landUSNode.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US", CohortLocale: "en_US.UTF-8"},
 	}
 	failoverMu.Unlock()
 	forceRateLimitOnce.Store(true)

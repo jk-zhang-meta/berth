@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use berth_edge::VERSION;
 use berth_edge::admission::{AdmissionGate, SliceRefiller, SnapshotRefresher};
 use berth_edge::cage::LandingCageExecutor;
-use berth_edge::central::{CentralClient, HeartbeatReport};
+use berth_edge::central::{CentralClient, GrantSliceError, HeartbeatReport};
 use berth_edge::config::{
     Config, ROLE_MGMT_ENTRY, load_node_private_key, normalize_listen_addr,
     parse_ed25519_public_key,
@@ -302,10 +302,15 @@ async fn main() -> Result<()> {
             async move {
                 cc.request_grant_slice(grant_id, want, &op_id)
                     .await
-                    .map_err(|_| WalError::GrantSliceExhausted {
-                        grant_id,
-                        need: want,
-                        rem: 0,
+                    .map_err(|e| match e {
+                        GrantSliceError::QuotaExhausted(_, _) => WalError::GrantSliceExhausted {
+                            grant_id,
+                            need: want,
+                            rem: 0,
+                        },
+                        GrantSliceError::Expired(_, _) => WalError::GrantExpired,
+                        GrantSliceError::Forbidden(_, _) => WalError::GrantRevoked,
+                        GrantSliceError::Unavailable(msg) => WalError::GrantAuthorityUnavailable(msg),
                     })
             }
             .boxed()
@@ -410,46 +415,84 @@ async fn main() -> Result<()> {
         let sha_c = self_sha256.clone();
         let mut rx = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
+            use rand::Rng as _;
             let commit = option_env!("BERTH_EDGE_COMMIT").unwrap_or("rust");
             let agent_version = format!("{VERSION}-{commit}");
             let arch = runtime_arch_pair();
-            let mut ticker = tokio::time::interval(hb_interval);
+            let hb_attempt_timeout = Duration::from_secs(8).min(hb_interval.max(Duration::from_secs(8)));
+            let mut consecutive_failures: u32 = 0;
             loop {
+                if *rx.borrow() {
+                    return;
+                }
+                let (links, live_rev) = prober_c.snapshot();
+                let report = HeartbeatReport {
+                    status: "active".into(),
+                    agent_version: agent_version.clone(),
+                    agent_arch: arch.clone(),
+                    agent_sha256: sha_c.clone(),
+                    measured_links: Some(links),
+                    live_reverse_tunnels: Some(live_rev),
+                    meta: Some(HeartbeatReport::default_capabilities_meta()),
+                };
+                let next_delay = match tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() { return; }
+                        continue;
+                    }
+                    res = cc.heartbeat_full_with_timeout(&report, hb_attempt_timeout) => res,
+                } {
+                    Ok(res) => {
+                        let applied = apply_heartbeat_config_snapshot(
+                            node_id,
+                            &node_name,
+                            &dial_addr_c,
+                            &explicit_hub_ids,
+                            &fabric_hub_ids_c,
+                            &srv_c,
+                            &prober_c,
+                            hub_c.as_deref(),
+                            client_c.as_deref(),
+                            res,
+                        );
+                        if applied {
+                            consecutive_failures = 0;
+                            srv_c.gate().clear_snapshot_refresh_cooldown();
+                            hb_interval
+                        } else {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let shift = consecutive_failures.saturating_sub(1).min(2);
+                            let base_ms = 2_000u64.saturating_mul(1u64 << shift);
+                            let jitter_ms = rand::thread_rng().gen_range(0..=500u64);
+                            let retry_delay =
+                                Duration::from_millis(base_ms + jitter_ms).min(hb_interval);
+                            warn!(
+                                "berth-edge[{node_name}] heartbeat snapshot rejected (attempt={consecutive_failures}, retrying in {}ms)",
+                                retry_delay.as_millis()
+                            );
+                            retry_delay
+                        }
+                    }
+                    Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        // Fast jittered retry on heartbeat failure (2s -> 4s -> 8s, capped at hb_interval)
+                        // so transient blips recover well before Central's 45s freshness cutoff.
+                        let shift = consecutive_failures.saturating_sub(1).min(2);
+                        let base_ms = 2_000u64.saturating_mul(1u64 << shift);
+                        let jitter_ms = rand::thread_rng().gen_range(0..=500u64);
+                        let retry_delay = Duration::from_millis(base_ms + jitter_ms).min(hb_interval);
+                        warn!(
+                            "berth-edge[{node_name}] heartbeat failed (attempt={consecutive_failures}, retrying in {}ms): {e:#}",
+                            retry_delay.as_millis()
+                        );
+                        retry_delay
+                    }
+                };
                 tokio::select! {
                     _ = rx.changed() => {
                         if *rx.borrow() { return; }
                     }
-                    _ = ticker.tick() => {
-                        let (links, live_rev) = prober_c.snapshot();
-                        let report = HeartbeatReport {
-                            status: "active".into(),
-                            agent_version: agent_version.clone(),
-                            agent_arch: arch.clone(),
-                            agent_sha256: sha_c.clone(),
-                            measured_links: Some(links),
-                            live_reverse_tunnels: Some(live_rev),
-                            meta: Some(HeartbeatReport::default_capabilities_meta()),
-                        };
-                        match cc.heartbeat_full(&report).await {
-                            Ok(res) => {
-                                apply_heartbeat_config_snapshot(
-                                    node_id,
-                                    &node_name,
-                                    &dial_addr_c,
-                                    &explicit_hub_ids,
-                                    &fabric_hub_ids_c,
-                                    &srv_c,
-                                    &prober_c,
-                                    hub_c.as_deref(),
-                                    client_c.as_deref(),
-                                    res,
-                                );
-                            }
-                            Err(e) => {
-                                warn!("berth-edge[{node_name}] heartbeat failed: {e:#}");
-                            }
-                        }
-                    }
+                    _ = tokio::time::sleep(next_delay) => {}
                 }
             }
         }));

@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/jk-zhang-meta/berth/internal/pkg/edgeproto"
+	infraerrors "github.com/jk-zhang-meta/berth/internal/pkg/errors"
 	"github.com/lib/pq"
 )
 
@@ -290,6 +290,9 @@ type EdgeHeartbeatUpdate struct {
 	MeasuredLinks      []MeasuredPeerLink `json:"measured_links,omitempty"`
 	LiveReverseTunnels []int64            `json:"live_reverse_tunnels,omitempty"`
 	Meta               json.RawMessage    `json:"meta,omitempty"`
+	// SnapshotOnly is set internally when a heartbeat omits status, version,
+	// telemetry, and meta so existing capability flags in meta are preserved.
+	SnapshotOnly bool `json:"-"`
 }
 
 // BerthZoneStore abstracts persistence for zones, edge nodes, and server links.
@@ -542,14 +545,28 @@ func (s *BerthZoneService) RecordHeartbeat(ctx context.Context, nodeID int64, up
 	if nodeID <= 0 {
 		return nil, ErrEdgeZoneInvalid
 	}
-	isSnapshotOnly := strings.TrimSpace(upd.Status) == "" && len(upd.MeasuredLinks) == 0 && len(upd.LiveReverseTunnels) == 0
-	if upd.Status == "" {
-		upd.Status = EdgeNodeStatusActive
-	}
-	switch upd.Status {
-	case EdgeNodeStatusActive, EdgeNodeStatusDraining, EdgeNodeStatusOffline, EdgeNodeStatusSuspended:
-	default:
-		return nil, fmt.Errorf("%w: invalid heartbeat status %q", ErrEdgeZoneInvalid, upd.Status)
+	isSnapshotOnly := strings.TrimSpace(upd.Status) == "" &&
+		strings.TrimSpace(upd.AgentVersion) == "" &&
+		strings.TrimSpace(upd.AgentArch) == "" &&
+		strings.TrimSpace(upd.AgentSHA256) == "" &&
+		strings.TrimSpace(upd.ExitIP) == "" &&
+		strings.TrimSpace(upd.ExitCountryCode) == "" &&
+		strings.TrimSpace(upd.ExitTimezone) == "" &&
+		strings.TrimSpace(upd.ExitLocale) == "" &&
+		strings.TrimSpace(upd.ExitASNClass) == "" &&
+		len(upd.MeasuredLinks) == 0 &&
+		len(upd.LiveReverseTunnels) == 0 &&
+		!hasEdgeHeartbeatMetaObject(upd.Meta)
+	upd.SnapshotOnly = isSnapshotOnly
+	if !isSnapshotOnly {
+		if upd.Status == "" {
+			upd.Status = EdgeNodeStatusActive
+		}
+		switch upd.Status {
+		case EdgeNodeStatusActive, EdgeNodeStatusDraining, EdgeNodeStatusOffline, EdgeNodeStatusSuspended:
+		default:
+			return nil, fmt.Errorf("%w: invalid heartbeat status %q", ErrEdgeZoneInvalid, upd.Status)
+		}
 	}
 	if at.IsZero() {
 		at = s.now()
@@ -1768,6 +1785,19 @@ func syncEdgeLandingProxiesOnNodeUpdate(ctx context.Context, tx *sql.Tx, nodeID 
 
 func (s *sqlZoneStore) RecordHeartbeat(ctx context.Context, nodeID int64, upd EdgeHeartbeatUpdate, at time.Time) (*EdgeNode, error) {
 	at = at.UTC().Truncate(time.Microsecond)
+	if upd.SnapshotOnly {
+		// Snapshot-only refresh preserves status, exit metadata, and all advertised
+		// capability flags while monotonically advancing liveness timestamps.
+		row := s.db.QueryRowContext(ctx, `
+			UPDATE berth_edge_nodes SET
+				last_heartbeat_at = CASE WHEN last_heartbeat_at IS NULL OR $2 >= last_heartbeat_at THEN $2 ELSE last_heartbeat_at END,
+				updated_at = CASE WHEN last_heartbeat_at IS NULL OR $2 >= last_heartbeat_at THEN NOW() ELSE updated_at END
+			WHERE id = $1
+			RETURNING `+edgeNodeSelectCols,
+			nodeID, at,
+		)
+		return scanEdgeNode(row)
+	}
 	var metaParam sql.NullString
 	if trimmed := strings.TrimSpace(string(upd.Meta)); trimmed != "" && trimmed != "null" {
 		metaParam = sql.NullString{String: trimmed, Valid: true}
@@ -2027,25 +2057,27 @@ func (m *MemoryZoneStore) RecordHeartbeat(_ context.Context, nodeID int64, upd E
 		cp := cur
 		return &cp, nil
 	}
-	if cur.Status != EdgeNodeStatusSuspended && cur.Status != EdgeNodeStatusDraining && upd.Status != "" {
-		cur.Status = upd.Status
+	if !upd.SnapshotOnly {
+		if cur.Status != EdgeNodeStatusSuspended && cur.Status != EdgeNodeStatusDraining && upd.Status != "" {
+			cur.Status = upd.Status
+		}
+		if upd.ExitIP != "" {
+			cur.ExitIP = upd.ExitIP
+		}
+		if upd.ExitCountryCode != "" {
+			cur.ExitCountryCode = upd.ExitCountryCode
+		}
+		if upd.ExitTimezone != "" {
+			cur.ExitTimezone = upd.ExitTimezone
+		}
+		if upd.ExitLocale != "" {
+			cur.ExitLocale = upd.ExitLocale
+		}
+		if upd.ExitASNClass != "" {
+			cur.ExitASNClass = upd.ExitASNClass
+		}
+		cur.Meta = mergeEdgeHeartbeatMeta(cur.Meta, upd.Meta)
 	}
-	if upd.ExitIP != "" {
-		cur.ExitIP = upd.ExitIP
-	}
-	if upd.ExitCountryCode != "" {
-		cur.ExitCountryCode = upd.ExitCountryCode
-	}
-	if upd.ExitTimezone != "" {
-		cur.ExitTimezone = upd.ExitTimezone
-	}
-	if upd.ExitLocale != "" {
-		cur.ExitLocale = upd.ExitLocale
-	}
-	if upd.ExitASNClass != "" {
-		cur.ExitASNClass = upd.ExitASNClass
-	}
-	cur.Meta = mergeEdgeHeartbeatMeta(cur.Meta, upd.Meta)
 	t := at
 	cur.LastHeartbeatAt = &t
 	cur.UpdatedAt = at

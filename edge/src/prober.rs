@@ -325,10 +325,12 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let mut fcfg = crate::fabric::FabricIntegrationConfig::default();
-        fcfg.enabled = Some(true);
-        fcfg.trunk_enabled = true;
-        fcfg.socket = dir.path().join("absent.sock").to_string_lossy().into_owned();
+        let fcfg = crate::fabric::FabricIntegrationConfig {
+            enabled: Some(true),
+            trunk_enabled: true,
+            socket: dir.path().join("absent.sock").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let fb = FabricBridge::start_with_timing(
             fcfg,
             1,

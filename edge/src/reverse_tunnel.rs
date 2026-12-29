@@ -39,7 +39,8 @@ use fabric_proto::{
     TrunkLocalTarget, TrunkProtectionMode,
 };
 
-pub type EdgeBody = BoxBody<Bytes, hyper::Error>;
+pub type EdgeBodyError = Box<dyn std::error::Error + Send + Sync>;
+pub type EdgeBody = BoxBody<Bytes, EdgeBodyError>;
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 
@@ -250,7 +251,7 @@ impl AsyncWrite for Brt2AeadStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Poll::Pending = self.as_mut().flush_write_wire(cx)? {
+        if self.as_mut().flush_write_wire(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {
@@ -258,10 +259,7 @@ impl AsyncWrite for Brt2AeadStream {
         }
         let this = self.as_mut().get_mut();
         if this.tx_seq == u64::MAX {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Other,
-                "brt2 tx sequence exhausted",
-            )));
+            return Poll::Ready(Err(io::Error::other("brt2 tx sequence exhausted")));
         }
         let chunk_len = buf.len().min(BRT2_MAX_RECORD_PLAIN);
         let aad = (chunk_len as u16).to_be_bytes();
@@ -271,7 +269,7 @@ impl AsyncWrite for Brt2AeadStream {
         let tag = this
             .tx_cipher
             .encrypt_in_place_detached(nonce, &aad, &mut payload)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "brt2 AEAD encrypt failed"))?;
+            .map_err(|_| io::Error::other("brt2 AEAD encrypt failed"))?;
         this.tx_seq += 1;
 
         this.write_wire.clear();
@@ -287,14 +285,14 @@ impl AsyncWrite for Brt2AeadStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.as_mut().flush_write_wire(cx)? {
+        if self.as_mut().flush_write_wire(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.as_mut().get_mut().io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.as_mut().flush_write_wire(cx)? {
+        if self.as_mut().flush_write_wire(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.as_mut().get_mut().io).poll_shutdown(cx)
@@ -439,12 +437,12 @@ impl ReverseTunnelHub {
         let peer_keys = self.peer_keys.read().unwrap_or_else(|e| e.into_inner());
         let active_ids: Vec<i64> = tunnels.keys().copied().collect();
         for id in active_ids {
-            if revoked_nodes.contains(&id) || !peer_keys.contains_key(&id) {
-                if let Some(entry) = tunnels.remove(&id) {
-                    entry.closed.store(true, Ordering::Release);
-                    entry.close_notify.notify_waiters();
-                    warn!("reverse_tunnel closed revoked/suspended peer node_id={id}");
-                }
+            if (revoked_nodes.contains(&id) || !peer_keys.contains_key(&id))
+                && let Some(entry) = tunnels.remove(&id)
+            {
+                entry.closed.store(true, Ordering::Release);
+                entry.close_notify.notify_waiters();
+                warn!("reverse_tunnel closed revoked/suspended peer node_id={id}");
             }
         }
     }
@@ -482,10 +480,13 @@ impl ReverseTunnelHub {
                 _ => return Err(ReverseTunnelError::Unavailable(node_id)),
             }
         };
-        if sender.ready().await.is_err() {
-            closed.store(true, Ordering::Release);
-            self.unregister(node_id, gen_id);
-            return Err(ReverseTunnelError::Unavailable(node_id));
+        match tokio::time::timeout(Duration::from_secs(10), sender.ready()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => {
+                closed.store(true, Ordering::Release);
+                self.unregister(node_id, gen_id);
+                return Err(ReverseTunnelError::Unavailable(node_id));
+            }
         }
         match sender.send_request(req).await {
             Ok(resp) => Ok(resp),
@@ -501,13 +502,13 @@ impl ReverseTunnelHub {
 
     pub fn unregister(&self, node_id: i64, generation: u64) {
         let mut map = self.tunnels.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = map.get(&node_id) {
-            if cur.generation == generation {
-                cur.closed.store(true, Ordering::Release);
-                cur.close_notify.notify_waiters();
-                map.remove(&node_id);
-                info!("reverse_tunnel unregistered node_id={node_id} gen={generation}");
-            }
+        if let Some(cur) = map.get(&node_id)
+            && cur.generation == generation
+        {
+            cur.closed.store(true, Ordering::Release);
+            cur.close_notify.notify_waiters();
+            map.remove(&node_id);
+            info!("reverse_tunnel unregistered node_id={node_id} gen={generation}");
         }
     }
 
@@ -1506,10 +1507,11 @@ fn extract_host_from_addr(raw: &str) -> Option<String> {
         let end = rest.find(']')?;
         return Some(rest[..end].to_ascii_lowercase());
     }
-    if let Some((host, _port)) = trimmed.rsplit_once(':') {
-        if !host.is_empty() && !host.contains(':') {
-            return Some(host.to_ascii_lowercase());
-        }
+    if let Some((host, _port)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+    {
+        return Some(host.to_ascii_lowercase());
     }
     Some(trimmed.to_ascii_lowercase())
 }
@@ -1599,20 +1601,20 @@ pub fn derive_allowed_hub_node_ids(
             return role_filtered;
         }
     }
-    if let Some(hub_host) = extract_host_from_addr(hub_addr) {
-        if hub_host.parse::<IpAddr>().is_ok() {
-            let ip_matched: HashSet<i64> = probe_targets
-                .iter()
-                .filter(|t| {
-                    t.node_id > 0
-                        && t.node_id != self_node_id
-                        && extract_host_from_addr(&t.addr).as_deref() == Some(hub_host.as_str())
-                })
-                .map(|t| t.node_id)
-                .collect();
-            if !ip_matched.is_empty() {
-                return ip_matched;
-            }
+    if let Some(hub_host) = extract_host_from_addr(hub_addr)
+        && hub_host.parse::<IpAddr>().is_ok()
+    {
+        let ip_matched: HashSet<i64> = probe_targets
+            .iter()
+            .filter(|t| {
+                t.node_id > 0
+                    && t.node_id != self_node_id
+                    && extract_host_from_addr(&t.addr).as_deref() == Some(hub_host.as_str())
+            })
+            .map(|t| t.node_id)
+            .collect();
+        if !ip_matched.is_empty() {
+            return ip_matched;
         }
     }
     probe_targets

@@ -114,10 +114,11 @@ func TestBerthLandingGrantService_CreateSliceSettleAndRevoke(t *testing.T) {
 	require.Equal(t, int64(0), r2.ChargedBytes)
 	require.Equal(t, int64(700), r2.GrantUsedBytes)
 
-	// Revoking grant bumps rev_seq immediately and disables proxy projection.
+	// Revoking grant bumps rev_seq immediately (after 2 CreateGrant bumps: 1 -> 2 -> 3 -> 4)
+	// and disables proxy projection.
 	newSeq, err := grantSvc.RevokeGrant(ctx, grant.ID, "abuse")
 	require.NoError(t, err)
-	require.Equal(t, int64(2), newSeq)
+	require.Equal(t, int64(4), newSeq)
 	gotGrant, err := grantSvc.GetGrant(ctx, grant.ID)
 	require.NoError(t, err)
 	require.Equal(t, GrantStatusRevoked, gotGrant.Status)

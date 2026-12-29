@@ -2170,13 +2170,12 @@ impl FabricBridge {
                         FabricTrunkError::from_sdk_error(&proto_error_to_fabric_error(other));
                     if let FabricTrunkError::AuthorizedFallback { reason, .. } = &mapped {
                         let lower = reason.to_ascii_lowercase();
-                        if lower.contains("service_not_found")
+                        if (lower.contains("service_not_found")
                             || lower.contains("invalid_service")
-                            || lower.contains("service_expired")
+                            || lower.contains("service_expired"))
+                            && let Ok(mut ids) = self.brt2_service_ids.try_write()
                         {
-                            if let Ok(mut ids) = self.brt2_service_ids.try_write() {
-                                ids.remove(&req.service_tag);
-                            }
+                            ids.remove(&req.service_tag);
                         }
                     }
                     mapped
@@ -3329,6 +3328,7 @@ mod tests {
                     capabilities: DataplaneCapabilityStatus::default(),
                     active_businesses: 1,
                     active_routes: 0,
+                    replay_ready: true,
                 },
             ),
             ("POST", "/v1/businesses/register") => {
@@ -3563,12 +3563,14 @@ mod tests {
         let mock = MockUdsFabric::start().await;
         assert!(mock.data_socket.exists());
 
-        let mut cfg = FabricIntegrationConfig::default();
-        cfg.enabled = Some(true);
-        cfg.socket = mock.control_socket.to_string_lossy().into_owned();
-        cfg.trunk_enabled = true;
-        // Even if legacy YAML sets deprecated override fields, they MUST NEVER reach fabricd!
-        cfg.operator_override = true;
+        let mut cfg = FabricIntegrationConfig {
+            enabled: Some(true),
+            socket: mock.control_socket.to_string_lossy().into_owned(),
+            trunk_enabled: true,
+            // Even if legacy YAML sets deprecated override fields, they MUST NEVER reach fabricd!
+            operator_override: true,
+            ..Default::default()
+        };
         cfg.eligible_links.push(EligibleLink {
             from_node: "po0-gz".into(),
             to_node: "sh-jp-iplc".into(),
@@ -3687,10 +3689,12 @@ mod tests {
             }
         });
 
-        let mut cfg = FabricIntegrationConfig::default();
-        cfg.enabled = Some(true);
-        cfg.socket = mock.control_socket.to_string_lossy().into_owned();
-        cfg.trunk_enabled = true;
+        let cfg = FabricIntegrationConfig {
+            enabled: Some(true),
+            socket: mock.control_socket.to_string_lossy().into_owned(),
+            trunk_enabled: true,
+            ..Default::default()
+        };
 
         let bridge = FabricBridge::start_with_timing(
             cfg,
@@ -3871,10 +3875,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock_path = dir.path().join("fabricd.sock");
 
-        let mut cfg = FabricIntegrationConfig::default();
-        cfg.enabled = Some(true);
-        cfg.socket = sock_path.display().to_string();
-        cfg.trunk_enabled = true;
+        let cfg = FabricIntegrationConfig {
+            enabled: Some(true),
+            socket: sock_path.display().to_string(),
+            trunk_enabled: true,
+            ..Default::default()
+        };
 
         // Start FabricBridge BEFORE mock fabricd binds its UDS socket.
         let bridge = FabricBridge::start_with_timing(
@@ -3929,11 +3935,13 @@ mod tests {
     async fn empty_auth_token_shares_single_ephemeral_token_across_sdk_and_brt2_proto_client() {
         let mock = MockUdsFabric::start_enforcing_auth().await;
 
-        let mut cfg = FabricIntegrationConfig::default();
-        cfg.enabled = Some(true);
-        cfg.socket = mock.control_socket.to_string_lossy().into_owned();
-        cfg.auth_token = String::new(); // Omitted static token -> must generate ONE shared CSPRNG 64-hex token!
-        cfg.trunk_enabled = true;
+        let cfg = FabricIntegrationConfig {
+            enabled: Some(true),
+            socket: mock.control_socket.to_string_lossy().into_owned(),
+            auth_token: String::new(), // Omitted static token -> must generate ONE shared CSPRNG 64-hex token!
+            trunk_enabled: true,
+            ..Default::default()
+        };
 
         let bridge = FabricBridge::start_with_timing(
             cfg,
@@ -4068,10 +4076,12 @@ mod tests {
     #[tokio::test]
     async fn accept_trunk_distinguishes_503_idle_timeout_from_404_service_not_found() {
         let mock = MockUdsFabric::start().await;
-        let mut cfg = FabricIntegrationConfig::default();
-        cfg.enabled = Some(true);
-        cfg.socket = mock.control_socket.to_string_lossy().into_owned();
-        cfg.trunk_enabled = true;
+        let cfg = FabricIntegrationConfig {
+            enabled: Some(true),
+            socket: mock.control_socket.to_string_lossy().into_owned(),
+            trunk_enabled: true,
+            ..Default::default()
+        };
 
         let bridge = FabricBridge::start_with_timing(
             cfg,

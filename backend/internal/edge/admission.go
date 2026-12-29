@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -105,17 +106,17 @@ type AdmissionGate struct {
 	lowWatermark  int64
 	nowFn         func() time.Time
 
-	mu              sync.RWMutex
-	snapshot        *edgeproto.RevocationSnapshot
+	mu                sync.RWMutex
+	snapshot          *edgeproto.RevocationSnapshot
 	snapRefresher     func(ctx context.Context) (*edgeproto.RevocationSnapshot, error)
 	snapRefreshMu     sync.Mutex
 	grantLimits       map[int64]GrantLimits
 	grantPolicyLoaded bool
-	grantInflight    map[int64]int
-	grantRPM         map[int64]*rpmWindow
-	refillSemByGrant map[int64]chan struct{}
-	activeStreams    map[uint64]*activeStreamEntry
-	nextStreamID     atomic.Uint64
+	grantInflight     map[int64]int
+	grantRPM          map[int64]*rpmWindow
+	refillSemByGrant  map[int64]chan struct{}
+	activeStreams     map[uint64]*activeStreamEntry
+	nextStreamID      atomic.Uint64
 }
 
 // NewAdmissionGate constructs a single fenced AdmissionGate.
@@ -197,9 +198,24 @@ func (g *AdmissionGate) UpdateSnapshot(snap *edgeproto.RevocationSnapshot) error
 	var termReasons []error
 
 	g.mu.Lock()
-	if g.snapshot != nil && snap.Seq < g.snapshot.Seq {
-		g.mu.Unlock()
-		return edgeproto.ErrRevocationSnapshotBehind
+	if g.snapshot != nil {
+		older := snap.Seq < g.snapshot.Seq ||
+			(snap.Seq == g.snapshot.Seq && (snap.IssuedAt < g.snapshot.IssuedAt ||
+				(snap.IssuedAt == g.snapshot.IssuedAt && snap.ValidUntil < g.snapshot.ValidUntil)))
+		if older {
+			g.mu.Unlock()
+			return edgeproto.ErrRevocationSnapshotBehind
+		}
+		if snap.Seq == g.snapshot.Seq && snap.IssuedAt == g.snapshot.IssuedAt && snap.ValidUntil == g.snapshot.ValidUntil {
+			curCanon, cErr := g.snapshot.CanonicalBytes()
+			newCanon, nErr := snap.CanonicalBytes()
+			if cErr != nil || nErr != nil || !bytes.Equal(curCanon, newCanon) {
+				g.mu.Unlock()
+				return edgeproto.ErrRevocationSnapshotBehind
+			}
+			g.mu.Unlock()
+			return nil
+		}
 	}
 	cp := *snap
 	g.snapshot = &cp

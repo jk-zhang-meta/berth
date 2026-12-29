@@ -493,12 +493,11 @@ impl RevocationSnapshot {
         if lease.api_key_id > 0 && self.revoked_api_key_ids.contains(&lease.api_key_id) {
             return Err(ProtoError::ApiKeyRevoked);
         }
-        if lease.cage_id > 0 {
-            if let Some(&min_epoch) = self.cage_min_epochs.get(&lease.cage_id) {
-                if lease.cage_epoch < min_epoch {
-                    return Err(ProtoError::CageEpochStale);
-                }
-            }
+        if lease.cage_id > 0
+            && let Some(&min_epoch) = self.cage_min_epochs.get(&lease.cage_id)
+            && lease.cage_epoch < min_epoch
+        {
+            return Err(ProtoError::CageEpochStale);
         }
         Ok(())
     }
@@ -580,6 +579,7 @@ pub fn sign_node_request(
     Ok(URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_node_request(
     pub_key: &VerifyingKey,
     node_id: i64,
@@ -659,10 +659,10 @@ impl NonceGuard {
         }
         let key = (scope_id, nonce);
         let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&exp) = map.get(&key) {
-            if exp > now_unix_secs {
-                return Err(ProtoError::NonceReplay);
-            }
+        if let Some(&exp) = map.get(&key)
+            && exp > now_unix_secs
+        {
+            return Err(ProtoError::NonceReplay);
         }
         if map.len() >= self.max_entries {
             map.retain(|_, &mut exp| exp > now_unix_secs);

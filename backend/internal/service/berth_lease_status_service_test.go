@@ -603,13 +603,20 @@ func TestBerthLeaseStatusService_AuthzCacheSingleflightAndStaleFallback(t *testi
 	require.Equal(t, 55.0, cached.Windows["seven_day"].UsedPercentage)
 	require.Equal(t, int32(1), calls.Load())
 
-	// 4. After 5m TTL expires, transient error returns STALE cached data and backs off for 60s.
+	// 4. After 5m TTL expires, SWR returns STALE cached data IMMEDIATELY and triggers ONE
+	//    background refresh that records the transient failure with 60s negative TTL backoff.
 	advance(2 * time.Minute)
 	failUpstream.Store(true)
 	staleResp, err := svc.GetLeaseStatus(context.Background(), 50, 500, "lease-active")
 	require.NoError(t, err)
-	require.Equal(t, int32(2), calls.Load())
 	require.Equal(t, 55.0, staleResp.Windows["seven_day"].UsedPercentage)
+	require.Eventually(t, func() bool { return calls.Load() == 2 }, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[61]
+		return e != nil && e.degraded
+	}, time.Second, 5*time.Millisecond)
 
 	// Within 60s error backoff -> still served from cache, no upstream retry storm.
 	advance(30 * time.Second)
@@ -617,13 +624,19 @@ func TestBerthLeaseStatusService_AuthzCacheSingleflightAndStaleFallback(t *testi
 	require.NoError(t, err)
 	require.Equal(t, int32(2), calls.Load())
 
-	// After 60s error backoff -> retries upstream and recovers.
+	// After 60s error backoff -> SWR serves stale immediately while background refresh recovers.
 	advance(35 * time.Second)
 	failUpstream.Store(false)
 	recovered, err := svc.GetLeaseStatus(context.Background(), 50, 500, "lease-active")
 	require.NoError(t, err)
-	require.Equal(t, int32(3), calls.Load())
 	require.Equal(t, 55.0, recovered.Windows["seven_day"].UsedPercentage)
+	require.Eventually(t, func() bool { return calls.Load() == 3 }, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[61]
+		return e != nil && !e.degraded
+	}, time.Second, 5*time.Millisecond)
 }
 
 func TestBerthLeaseStatusService_ColdCacheErrorAndTimeoutFallback(t *testing.T) {
@@ -724,12 +737,22 @@ func TestBerthLeaseStatusService_PartialFailurePreservesStaleFetchedAt(t *testin
 	require.Equal(t, 1, st0.Resets.AvailableCount)
 	require.Equal(t, "Weekly reset", st0.Resets.NextTitle)
 
-	// 2. After positive TTL expires, usage.GetUsage fails while claudeResets.Query succeeds.
-	//    Merged response must keep stale FetchedAt (t0, NOT t1) while carrying fresh Resets.
+	// 2. After positive TTL expires, SWR returns stale immediately while background refresh runs
+	//    with usage.GetUsage failing and claudeResets.Query succeeding. Once background refresh
+	//    completes, the merged cached response keeps stale FetchedAt (t0, NOT t1) while carrying fresh Resets.
 	t1 := t0.Add(6 * time.Minute)
 	setNow(t1)
 	failUsage.Store(true)
 	resetCount.Store(2)
+
+	_, err = svc.GetLeaseStatus(context.Background(), 80, 800, "lease-claude-partial")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[81]
+		return e != nil && e.degraded && e.status != nil && e.status.Resets != nil && e.status.Resets.AvailableCount == 2
+	}, time.Second, 5*time.Millisecond)
 
 	st1, err := svc.GetLeaseStatus(context.Background(), 80, 800, "lease-claude-partial")
 	require.NoError(t, err)
@@ -916,8 +939,22 @@ func TestBerthLeaseStatusService_ResetExpiryCapsPositiveTTL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(1), fetchCalls.Load())
 
-	// Right at expiry (t0+90s): cache expires and triggers a fresh fetch; expired credit disappears.
+	// Right at expiry (t0+90s): cache expires, SWR returns immediately WITHOUT stale expired reset count
+	// while triggering a background fresh fetch; deleted account also evicts cache cleanly.
 	setNow(t0.Add(90 * time.Second))
+	stAtBoundary, err := svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
+	require.NoError(t, err)
+	require.False(t, stAtBoundary.Resets.Known, "expired reset credit must not be reported as available on SWR")
+	require.Zero(t, stAtBoundary.Resets.AvailableCount)
+	require.Eventually(t, func() bool {
+		if fetchCalls.Load() != 2 {
+			return false
+		}
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[91]
+		return e != nil && e.status != nil && e.status.Resets != nil && e.status.Resets.AvailableCount == 0
+	}, time.Second, 5*time.Millisecond)
 	stAfterExp, err := svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
 	require.NoError(t, err)
 	require.Equal(t, int32(2), fetchCalls.Load())
@@ -928,6 +965,17 @@ func TestBerthLeaseStatusService_ResetExpiryCapsPositiveTTL(t *testing.T) {
 	tFloorStart := t0.Add(10 * time.Minute)
 	setNow(tFloorStart)
 	creditExp.Store(tFloorStart.Add(2 * time.Second).Unix())
+	_, err = svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		if fetchCalls.Load() != 3 {
+			return false
+		}
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[91]
+		return e != nil && e.status != nil && e.status.Resets != nil && e.status.Resets.AvailableCount == 1
+	}, time.Second, 5*time.Millisecond)
 	stFloor, err := svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
 	require.NoError(t, err)
 	require.Equal(t, int32(3), fetchCalls.Load())
@@ -939,8 +987,19 @@ func TestBerthLeaseStatusService_ResetExpiryCapsPositiveTTL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(3), fetchCalls.Load())
 
-	// At +5s (floor reached): triggers fresh fetch.
+	// At +5s (floor reached): triggers background fresh fetch.
 	setNow(tFloorStart.Add(5 * time.Second))
+	_, err = svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		if fetchCalls.Load() != 4 {
+			return false
+		}
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[91]
+		return e != nil && e.status != nil && e.status.Resets != nil && e.status.Resets.AvailableCount == 0
+	}, time.Second, 5*time.Millisecond)
 	stAfterFloor, err := svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
 	require.NoError(t, err)
 	require.Equal(t, int32(4), fetchCalls.Load())
@@ -952,7 +1011,15 @@ func TestBerthLeaseStatusService_ResetExpiryCapsPositiveTTL(t *testing.T) {
 	creditExp.Store(tLongStart.Add(10 * time.Minute).Unix())
 	_, err = svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
 	require.NoError(t, err)
-	require.Equal(t, int32(5), fetchCalls.Load())
+	require.Eventually(t, func() bool {
+		if fetchCalls.Load() != 5 {
+			return false
+		}
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[91]
+		return e != nil && e.status != nil && e.status.FetchedAt == tLongStart.Unix()
+	}, time.Second, 5*time.Millisecond)
 
 	setNow(tLongStart.Add(4*time.Minute + 59*time.Second))
 	_, err = svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
@@ -962,5 +1029,257 @@ func TestBerthLeaseStatusService_ResetExpiryCapsPositiveTTL(t *testing.T) {
 	setNow(tLongStart.Add(5 * time.Minute))
 	_, err = svc.GetLeaseStatus(context.Background(), 90, 900, "lease-reset-ttl")
 	require.NoError(t, err)
-	require.Equal(t, int32(6), fetchCalls.Load())
+	require.Eventually(t, func() bool { return fetchCalls.Load() == 6 }, time.Second, 5*time.Millisecond)
+}
+
+func TestBerthLeaseStatusService_InstantSWRCoalescesDuringSlowUpstreamAndPrunesCache(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	currentTime := t0
+	var timeMu sync.RWMutex
+	getNow := func() time.Time {
+		timeMu.RLock()
+		defer timeMu.RUnlock()
+		return currentTime
+	}
+	setNow := func(ts time.Time) {
+		timeMu.Lock()
+		currentTime = ts
+		timeMu.Unlock()
+	}
+
+	leaseSvc, leaseStore := newTestLeaseServiceForStatus(t)
+	insertActiveLease(t, leaseStore, WorkSessionLeaseRecord{
+		LeaseID: "lease-swr-1", UserID: 95, APIKeyID: 950, Platform: PlatformAnthropic, AccountID: 96, ExpiresAt: t0.Add(3 * time.Hour),
+	})
+	insertActiveLease(t, leaseStore, WorkSessionLeaseRecord{
+		LeaseID: "lease-swr-2", UserID: 95, APIKeyID: 950, Platform: PlatformAnthropic, AccountID: 97, ExpiresAt: t0.Add(3 * time.Hour),
+	})
+	accounts := &stubLeaseStatusAccounts{accounts: map[int64]*Account{
+		96: {ID: 96, Platform: PlatformAnthropic, Type: AccountTypeOAuth},
+		97: {ID: 97, Platform: PlatformAnthropic, Type: AccountTypeOAuth},
+	}}
+
+	var calls atomic.Int32
+	blockRefresh := make(chan struct{})
+	var closeOnce sync.Once
+	releaseRefresh := func() { closeOnce.Do(func() { close(blockRefresh) }) }
+	t.Cleanup(releaseRefresh)
+	refreshStarted := make(chan struct{}, 1)
+	var blocking atomic.Bool
+
+	usageStub := &stubLeaseStatusUsage{fn: func(_ context.Context, accountID int64) (*UsageInfo, error) {
+		calls.Add(1)
+		if blocking.Load() && accountID == 96 {
+			select {
+			case refreshStarted <- struct{}{}:
+			default:
+			}
+			<-blockRefresh
+			return &UsageInfo{FiveHour: &UsageProgress{Utilization: 88.0}}, nil
+		}
+		return &UsageInfo{FiveHour: &UsageProgress{Utilization: 12.0}}, nil
+	}}
+
+	svc := newBerthLeaseStatusServiceWithProviders(leaseSvc, accounts, usageStub, nil, nil)
+	svc.now = getNow
+	svc.pruneInterval = time.Minute
+
+	// 1. Seed initial cache for accounts 96 and 97.
+	st0, err := svc.GetLeaseStatus(context.Background(), 95, 950, "lease-swr-1")
+	require.NoError(t, err)
+	require.Equal(t, 12.0, st0.Windows["five_hour"].UsedPercentage)
+	_, err = svc.GetLeaseStatus(context.Background(), 95, 950, "lease-swr-2")
+	require.NoError(t, err)
+	require.Equal(t, int32(2), calls.Load())
+
+	// 2. Expire positive TTL (still within 30m maxStaleAge) while upstream hangs on blockRefresh.
+	//    16 concurrent callers MUST all return immediately with stale data (while blockRefresh is
+	//    STILL blocked!) and trigger EXACTLY ONE coalesced background refresh!
+	setNow(t0.Add(6 * time.Minute))
+	blocking.Store(true)
+	type swrRes struct {
+		pct float64
+		err error
+	}
+	resCh := make(chan swrRes, 16)
+	for i := 0; i < 16; i++ {
+		go func() {
+			st, gErr := svc.GetLeaseStatus(context.Background(), 95, 950, "lease-swr-1")
+			if gErr != nil {
+				resCh <- swrRes{err: gErr}
+				return
+			}
+			resCh <- swrRes{pct: st.Windows["five_hour"].UsedPercentage}
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		select {
+		case r := <-resCh:
+			require.NoError(t, r.err)
+			require.Equal(t, 12.0, r.pct)
+		case <-time.After(2 * time.Second):
+			releaseRefresh()
+			t.Fatal("SWR caller blocked on slow background refresh")
+		}
+	}
+	select {
+	case <-refreshStarted:
+	case <-time.After(time.Second):
+		releaseRefresh()
+		t.Fatal("expected background refresh to start")
+	}
+	releaseRefresh()
+	require.Eventually(t, func() bool {
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[96]
+		return e != nil && e.status != nil && e.status.Windows["five_hour"].UsedPercentage == 88.0
+	}, time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(3), calls.Load(), "16 concurrent SWR hits must coalesce into exactly 1 background refresh")
+
+	// 2b. Degraded cache TTL MUST be capped at FetchedAt + maxStaleAge (never extending past 30m).
+	degradedExp := svc.degradedCacheExpiresAt(st0, t0.Add(29*time.Minute+59*time.Second))
+	require.True(
+		t,
+		degradedExp.Equal(t0.Add(svc.maxStaleAge)),
+		"expected degraded cache expiry capped at %v, got %v",
+		t0.Add(svc.maxStaleAge),
+		degradedExp,
+	)
+
+	// 3. P2-08: Advancing past maxStaleAge prunes expired account 97 from cache on next write.
+	setNow(t0.Add(45 * time.Minute))
+	blocking.Store(false)
+	_, err = svc.GetLeaseStatus(context.Background(), 95, 950, "lease-swr-1")
+	require.NoError(t, err)
+	svc.cacheMu.RLock()
+	_, kept97 := svc.cache[97]
+	svc.cacheMu.RUnlock()
+	require.False(t, kept97, "expired entry past maxStaleAge must be pruned from status cache")
+}
+
+func TestBerthLeaseStatusService_DeletedAccountEvictsStaleCacheOnSWRRefresh(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	currentTime := t0
+	var timeMu sync.RWMutex
+	getNow := func() time.Time {
+		timeMu.RLock()
+		defer timeMu.RUnlock()
+		return currentTime
+	}
+	setNow := func(ts time.Time) {
+		timeMu.Lock()
+		currentTime = ts
+		timeMu.Unlock()
+	}
+
+	leaseSvc, leaseStore := newTestLeaseServiceForStatus(t)
+	insertActiveLease(t, leaseStore, WorkSessionLeaseRecord{
+		LeaseID: "lease-swr-deleted", UserID: 98, APIKeyID: 980, Platform: PlatformAnthropic, AccountID: 98, ExpiresAt: t0.Add(2 * time.Hour),
+	})
+	accounts := &stubLeaseStatusAccounts{accounts: map[int64]*Account{
+		98: {ID: 98, Platform: PlatformAnthropic, Type: AccountTypeOAuth},
+	}}
+	usageStub := &stubLeaseStatusUsage{fn: func(_ context.Context, _ int64) (*UsageInfo, error) {
+		return &UsageInfo{FiveHour: &UsageProgress{Utilization: 25.0}}, nil
+	}}
+
+	svc := newBerthLeaseStatusServiceWithProviders(leaseSvc, accounts, usageStub, nil, nil)
+	svc.now = getNow
+
+	st, err := svc.GetLeaseStatus(context.Background(), 98, 980, "lease-swr-deleted")
+	require.NoError(t, err)
+	require.Equal(t, 25.0, st.Windows["five_hour"].UsedPercentage)
+
+	// Delete the account, advance past positiveTTL (still inside maxStaleAge), and trigger SWR.
+	accounts.mu.Lock()
+	delete(accounts.accounts, 98)
+	accounts.mu.Unlock()
+	setNow(t0.Add(6 * time.Minute))
+
+	_, err = svc.GetLeaseStatus(context.Background(), 98, 980, "lease-swr-deleted")
+	require.NoError(t, err)
+
+	// Background refresh observing ErrAccountNotFound must evict the stale entry cleanly.
+	require.Eventually(t, func() bool {
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		_, exists := svc.cache[98]
+		return !exists
+	}, time.Second, 5*time.Millisecond)
+
+	_, err = svc.GetLeaseStatus(context.Background(), 98, 980, "lease-swr-deleted")
+	require.ErrorIs(t, err, ErrAccountNotFound)
+}
+
+func TestBerthLeaseStatusService_FailedRefreshNeverRestoresExpiredResetCredit(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)
+	currentTime := t0
+	var timeMu sync.RWMutex
+	getNow := func() time.Time {
+		timeMu.RLock()
+		defer timeMu.RUnlock()
+		return currentTime
+	}
+	setNow := func(ts time.Time) {
+		timeMu.Lock()
+		currentTime = ts
+		timeMu.Unlock()
+	}
+
+	leaseSvc, leaseStore := newTestLeaseServiceForStatus(t)
+	insertActiveLease(t, leaseStore, WorkSessionLeaseRecord{
+		LeaseID: "lease-exp-degraded", UserID: 99, APIKeyID: 990, Platform: PlatformAnthropic, AccountID: 99, ExpiresAt: t0.Add(2 * time.Hour),
+	})
+	accounts := &stubLeaseStatusAccounts{accounts: map[int64]*Account{
+		99: {ID: 99, Platform: PlatformAnthropic, Type: AccountTypeOAuth},
+	}}
+	var failUpstream atomic.Bool
+	expAt := t0.Add(90 * time.Second)
+	usageStub := &stubLeaseStatusUsage{fn: func(_ context.Context, _ int64) (*UsageInfo, error) {
+		if failUpstream.Load() {
+			return nil, errors.New("upstream down")
+		}
+		return &UsageInfo{FiveHour: &UsageProgress{Utilization: 18.0}}, nil
+	}}
+	resetStub := &stubLeaseStatusClaudeResets{fn: func(_ context.Context, _ int64) (*ClaudeResetCredits, error) {
+		if failUpstream.Load() {
+			return nil, errors.New("upstream down")
+		}
+		return &ClaudeResetCredits{
+			Eligible: true,
+			Credits: []ClaudeResetCredit{
+				{Label: "Session reset", ResetsLeft: 1, ExpiresAt: &expAt, Clears: []string{"five_hour"}},
+			},
+		}, nil
+	}}
+
+	svc := newBerthLeaseStatusServiceWithProviders(leaseSvc, accounts, usageStub, resetStub, nil)
+	svc.now = getNow
+
+	st0, err := svc.GetLeaseStatus(context.Background(), 99, 990, "lease-exp-degraded")
+	require.NoError(t, err)
+	require.Equal(t, 1, st0.Resets.AvailableCount)
+
+	// Advance past credit expiry while upstream is down: SWR triggers failing background refresh
+	// which re-caches degraded stale entry with negative TTL.
+	failUpstream.Store(true)
+	setNow(t0.Add(91 * time.Second))
+	stSWR, err := svc.GetLeaseStatus(context.Background(), 99, 990, "lease-exp-degraded")
+	require.NoError(t, err)
+	require.False(t, stSWR.Resets.Known)
+	require.Zero(t, stSWR.Resets.AvailableCount)
+
+	require.Eventually(t, func() bool {
+		svc.cacheMu.RLock()
+		defer svc.cacheMu.RUnlock()
+		e := svc.cache[99]
+		return e != nil && e.degraded
+	}, time.Second, 5*time.Millisecond)
+
+	// Subsequent fresh-cache hit during negative TTL MUST STILL suppress the expired reset credit!
+	stDegradedHit, err := svc.GetLeaseStatus(context.Background(), 99, 990, "lease-exp-degraded")
+	require.NoError(t, err)
+	require.False(t, stDegradedHit.Resets.Known, "expired reset credit must never reappear on degraded cache hit")
+	require.Zero(t, stDegradedHit.Resets.AvailableCount)
 }

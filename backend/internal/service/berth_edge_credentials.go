@@ -206,7 +206,13 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 
 	lease, err := leases.GetLeaseRecord(ctx, leaseID)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, ErrEdgeLeaseNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: lease %s not found", ErrEdgeCredentialForbidden, leaseID)
+		}
+		if isExplicitEdgeBindingDenial(err) || errors.Is(err, ErrEdgeLeaseInvalid) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: lease lookup failed: %v", ErrEdgeCredentialUnavailable, err)
 	}
 	if lease.RevokedAt != nil {
 		return nil, ErrEdgeLeaseRevoked
@@ -224,7 +230,10 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 		}
 		if authVerifier, ok := leases.store.(edgeLandingOAuthAuthVerifier); ok {
 			if aErr := authVerifier.VerifyAccountEdgeLandingAuthorization(ctx, accountID, callingNodeID); aErr != nil {
-				return fmt.Errorf("%w: %v", ErrEdgeCredentialForbidden, aErr)
+				if isExplicitEdgeBindingDenial(aErr) {
+					return fmt.Errorf("%w: %v", ErrEdgeCredentialForbidden, aErr)
+				}
+				return fmt.Errorf("%w: landing authorization lookup failed: %v", ErrEdgeCredentialUnavailable, aErr)
 			}
 		}
 		if cageResolver, ok := leases.store.(edgeLeaseAccountCageResolver); ok {
@@ -252,7 +261,10 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 	acc, err := lookup.GetAccount(ctx, accountID)
 	if err != nil || acc == nil {
 		if err != nil {
-			return nil, err
+			if errors.Is(err, ErrAccountNotFound) || errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrEdgeCredentialForbidden
+			}
+			return nil, fmt.Errorf("%w: account lookup failed: %v", ErrEdgeCredentialUnavailable, err)
 		}
 		return nil, ErrEdgeCredentialForbidden
 	}
@@ -265,6 +277,9 @@ func ResolveUpstreamCredentialForLeaseWithDeps(
 	if acc.ParentAccountID != nil && *acc.ParentAccountID > 0 {
 		parent, pErr := lookup.GetAccount(ctx, *acc.ParentAccountID)
 		if pErr != nil || parent == nil {
+			if pErr != nil && !errors.Is(pErr, ErrAccountNotFound) && !errors.Is(pErr, sql.ErrNoRows) {
+				return nil, fmt.Errorf("%w: parent account %d lookup failed: %v", ErrEdgeCredentialUnavailable, *acc.ParentAccountID, pErr)
+			}
 			return nil, fmt.Errorf("%w: parent account %d unavailable", ErrEdgeCredentialForbidden, *acc.ParentAccountID)
 		}
 		if parent.Status != StatusActive {

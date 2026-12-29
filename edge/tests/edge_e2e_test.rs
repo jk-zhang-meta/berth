@@ -914,10 +914,10 @@ async fn e2e_account_concurrency_permits_queue_overflow_ws_and_outage() {
         if l == "\r\n" || l == "\n" {
             break;
         }
-        if let Some((k, v)) = l.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-protocol") {
-                negotiated_proto = v.trim().to_string();
-            }
+        if let Some((k, v)) = l.split_once(':')
+            && k.trim().eq_ignore_ascii_case("sec-websocket-protocol")
+        {
+            negotiated_proto = v.trim().to_string();
         }
     }
     assert_eq!(negotiated_proto, "realtime-v1", "Sec-WebSocket-Protocol must be returned on 101");
@@ -1046,10 +1046,12 @@ async fn e2e_browser_probe_ping_cors_and_multihop_reverse_tunnel_gstatic_204() {
     }
 
     // 3. Start Ingress EdgeServer (node 5).
-    let mut ingress_cfg = Config::default();
-    ingress_cfg.node_id = 5;
-    ingress_cfg.node_name = "hyonix-hk".into();
-    ingress_cfg.roles = vec![ROLE_INGRESS_RELAY.into(), ROLE_TRANSIT.into()];
+    let mut ingress_cfg = Config {
+        node_id: 5,
+        node_name: "hyonix-hk".into(),
+        roles: vec![ROLE_INGRESS_RELAY.into(), ROLE_TRANSIT.into()],
+        ..Config::default()
+    };
     ingress_cfg.apply_defaults();
     let ingress_gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
     let ingress_ssrf = Arc::new(CompatSsrfGuard::new(&[], &[]));
@@ -1075,12 +1077,14 @@ async fn e2e_browser_probe_ping_cors_and_multihop_reverse_tunnel_gstatic_204() {
     }
 
     // 4. Start Landing EdgeServer (node 10) connected via ReverseTunnelClient to node 5.
-    let mut landing_cfg = Config::default();
-    landing_cfg.node_id = 10;
-    landing_cfg.node_name = "houston(zongze)".into();
-    landing_cfg.roles = vec![ROLE_LANDING.into()];
-    landing_cfg.test_allow_loopback_hosts = vec!["127.0.0.1".into()];
-    landing_cfg.test_probe_204_url = format!("http://{gstatic_addr}/generate_204");
+    let mut landing_cfg = Config {
+        node_id: 10,
+        node_name: "houston(zongze)".into(),
+        roles: vec![ROLE_LANDING.into()],
+        test_allow_loopback_hosts: vec!["127.0.0.1".into()],
+        test_probe_204_url: format!("http://{gstatic_addr}/generate_204"),
+        ..Config::default()
+    };
     landing_cfg.apply_defaults();
     let landing_gate = AdmissionGate::new(Some(central_vk), None, None, 0, 0);
     let landing_ssrf = Arc::new(CompatSsrfGuard::new(&[], &["127.0.0.1".into()]));
@@ -1433,7 +1437,8 @@ async fn e2e_oauth_error_phase_retry_after_ordered_headers_and_zero_double_post(
     let map = completions.lock().unwrap().clone();
     assert_eq!(map.len(), 4, "all 4 OAuth tasks must report completion");
 
-    // Verify Task 1: 429 + Retry-After preserved, error_phase omitted, ordered H1 wire bytes, Accept-Language unmangled!
+    // Verify Task 1: 429 + Retry-After preserved, error_phase omitted, ordered H1 wire bytes,
+    // and Claude OAuth suppresses synthetic Accept-Language (aligning with Claude Code 2.1.355).
     let c1 = &map["t-429-ordered"];
     assert_eq!(c1["status_code"], 429);
     assert!(c1.get("error_phase").is_none(), "success/HTTP-reply must omit error_phase");
@@ -1452,13 +1457,12 @@ async fn e2e_oauth_error_phase_retry_after_ordered_headers_and_zero_double_post(
             "Accept",
             "Content-Type",
             "User-Agent",
-            "Accept-Language",
             "Content-Length",
             "Accept-Encoding",
             "Connection",
         ]
     );
-    assert!(head.contains("Accept-Language: en-US,en;q=0.9"));
+    assert!(!head.to_ascii_lowercase().contains("accept-language:"));
     assert!(head.contains("Accept-Encoding: gzip, deflate"));
 
     // Verify Task 2: SSRF block -> pre_send
@@ -1483,8 +1487,8 @@ async fn e2e_siwc_landing_http_zstd_request_and_response_usage() {
 
     // 1. Mock OpenAI SIWC upstream verifying clean `/v1/responses`, no Codex headers, decoded JSON with
     //    store:false + stream:true, and returning a zstd-compressed SSE response with token usage!
-    let seen_req: Arc<Mutex<Option<(String, HashMap<String, String>, serde_json::Value)>>> =
-        Arc::new(Mutex::new(None));
+    type CapturedSiwcReq = (String, HashMap<String, String>, serde_json::Value);
+    let seen_req: Arc<Mutex<Option<CapturedSiwcReq>>> = Arc::new(Mutex::new(None));
     let seen_req_c = Arc::clone(&seen_req);
     let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_addr = up_ln.local_addr().unwrap();
