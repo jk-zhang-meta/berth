@@ -302,6 +302,10 @@ func (h *BerthEdgeHandler) MintLease(c *gin.Context) {
 		response.BadRequest(c, "Invalid lease request body")
 		return
 	}
+	if len(rawBody.AccountPreference) > 32 {
+		response.BadRequest(c, "Invalid account_preference: exceeds limit (max 32)")
+		return
+	}
 	req := service.MintLeaseInput{
 		UserID:            userID,
 		APIKeyID:          apiKeyID,

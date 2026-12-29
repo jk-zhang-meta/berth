@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -530,8 +531,8 @@ func TestSQLEdgeLeaseStore_HeartbeatFreshnessSQLQueries(t *testing.T) {
 		mock.ExpectQuery(`\(a\.proxy_id IS NULL OR \(p\.id IS NOT NULL AND p\.status = 'active'\)\)[\s\S]*n\.last_heartbeat_at IS NOT NULL[\s\S]*n\.last_heartbeat_at >= \$4[\s\S]*n\.last_heartbeat_at <= \$5`).
 			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
 			WillReturnError(sql.ErrNoRows)
-		mock.ExpectQuery(`AND p\.edge_node_id IS NOT NULL[\s\S]*ORDER BY CASE WHEN p\.edge_node_id IS NOT NULL AND n\.status = 'active' THEN 0 ELSE 1 END ASC`).
-			WithArgs(int64(7), "anthropic", int64(0)).
+		mock.ExpectQuery(`AND p\.edge_node_id IS NOT NULL[\s\S]*n\.last_heartbeat_at < \$4[\s\S]*n\.last_heartbeat_at > \$5[\s\S]*ORDER BY CASE WHEN p\.edge_node_id IS NOT NULL AND n\.status = 'active' THEN 0 ELSE 1 END ASC`).
+			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(30)))
 
 		// ResolveAccountProxyBinding -> Account 30 pinned to active proxy backing staleNode.
@@ -562,7 +563,7 @@ func TestSQLEdgeLeaseStore_HeartbeatFreshnessSQLQueries(t *testing.T) {
 
 		mock.ExpectQuery(`n\.last_heartbeat_at >= \$4[\s\S]*n\.last_heartbeat_at <= \$5`).WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`n\.last_heartbeat_at >= \$4[\s\S]*n\.last_heartbeat_at <= \$5`).WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).WillReturnError(sql.ErrNoRows)
-		mock.ExpectQuery(`AND p\.edge_node_id IS NOT NULL`).WithArgs(int64(7), "anthropic", int64(0)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`AND p\.edge_node_id IS NOT NULL[\s\S]*n\.last_heartbeat_at < \$4`).WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).WillReturnError(sql.ErrNoRows)
 
 		_, err = leaseSvc.MintLease(ctx, MintLeaseInput{UserID: 7, Platform: "anthropic"})
 		require.ErrorIs(t, err, ErrEdgeLeaseForbidden)
@@ -1775,4 +1776,450 @@ func (c *casBarrierLeaseStore) RenewLeaseRecordWithExpectedEpoch(
 		<-c.release
 	}
 	return c.MemoryEdgeLeaseStore.RenewLeaseRecordWithExpectedEpoch(ctx, leaseID, expectedEpoch, expectedIngressID, expectedLandingID, newExpiresAt, revSeq)
+}
+
+type multiAccountCandidateLaunchStore struct {
+	*MemoryEdgeLeaseStore
+	healthyLive      []int64
+	coolingLive      []int64
+	staleFallback    []int64
+	cohortCandidates []FailoverCandidate
+	proxyByAccount   map[int64]int64
+	nodeByAccount    map[int64]int64
+	grantByProxy     map[int64]int64
+	cageGateByAcct   map[int64]string
+	allowAccess      map[int64]bool
+	proxyErrByAcct   map[int64]error
+
+	tierCalls        map[authorizedAccountTier]int
+	bindingCallAccts []int64
+}
+
+func (m *multiAccountCandidateLaunchStore) ResolveAuthorizedAccountForLease(ctx context.Context, userID, apiKeyID int64, platform string, preferred []string) (int64, error) {
+	for _, tier := range []authorizedAccountTier{
+		authorizedAccountTierHealthyLive,
+		authorizedAccountTierCoolingLive,
+		authorizedAccountTierStaleFallback,
+	} {
+		ids, err := m.ListAuthorizedAccountsByTier(ctx, userID, apiKeyID, platform, preferred, tier, 1)
+		if err != nil {
+			return 0, err
+		}
+		if len(ids) > 0 {
+			return ids[0], nil
+		}
+	}
+	return 0, sql.ErrNoRows
+}
+
+func (m *multiAccountCandidateLaunchStore) ListAuthorizedAccountsByTier(_ context.Context, _, _ int64, _ string, _ []string, tier authorizedAccountTier, limit int) ([]int64, error) {
+	if m.tierCalls == nil {
+		m.tierCalls = make(map[authorizedAccountTier]int)
+	}
+	m.tierCalls[tier]++
+	var src []int64
+	switch tier {
+	case authorizedAccountTierHealthyLive:
+		src = m.healthyLive
+	case authorizedAccountTierCoolingLive:
+		src = m.coolingLive
+	case authorizedAccountTierStaleFallback:
+		src = m.staleFallback
+	}
+	if limit > 0 && len(src) > limit {
+		src = src[:limit]
+	}
+	return append([]int64(nil), src...), nil
+}
+
+func (m *multiAccountCandidateLaunchStore) ListAuthorizedFailoverCandidates(_ context.Context, _, _ int64, _ string, _ int64) ([]FailoverCandidate, error) {
+	return append([]FailoverCandidate(nil), m.cohortCandidates...), nil
+}
+
+func (m *multiAccountCandidateLaunchStore) VerifyAccountAccessForLease(_ context.Context, _, _, accountID int64) (bool, error) {
+	if len(m.allowAccess) == 0 {
+		return true, nil
+	}
+	return m.allowAccess[accountID], nil
+}
+
+func (m *multiAccountCandidateLaunchStore) ResolveActiveGrantForProxy(_ context.Context, proxyID int64) (int64, error) {
+	if gid := m.grantByProxy[proxyID]; gid > 0 {
+		return gid, nil
+	}
+	return 0, sql.ErrNoRows
+}
+
+func (m *multiAccountCandidateLaunchStore) RevokeUserGroupLeases(_ context.Context, _, _ int64, _ time.Time) (int, int64, error) {
+	return 0, 0, nil
+}
+
+func (m *multiAccountCandidateLaunchStore) ResolveAccountProxyBinding(_ context.Context, accountID int64) (int64, int64, error) {
+	m.bindingCallAccts = append(m.bindingCallAccts, accountID)
+	if err := m.proxyErrByAcct[accountID]; err != nil {
+		return 0, 0, err
+	}
+	return m.proxyByAccount[accountID], m.nodeByAccount[accountID], nil
+}
+
+func (m *multiAccountCandidateLaunchStore) ResolveAccountCageState(_ context.Context, accountID int64) (int64, int64, string, string, string, string, bool, error) {
+	gate, ok := m.cageGateByAcct[accountID]
+	if !ok {
+		return 0, 0, "", "", "", "", false, nil
+	}
+	return accountID * 10, 1, gate, "America/Chicago", "US", "en_US.UTF-8", true, nil
+}
+
+func TestBerthEdgeLeaseService_MintLeaseMultiAccountCandidateFailover(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, kid, err := LoadOrGenerateEdgeSigningKey("", "")
+	require.NoError(t, err)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	freshHB := now.Add(-5 * time.Second)
+	staleHB := now.Add(-5 * time.Minute)
+
+	revSeq := int64(1)
+	zoneStore := NewMemoryZoneStore(true)
+	zoneSvc := NewBerthZoneServiceWithStore(zoneStore)
+	grantSvc := NewBerthLandingGrantServiceWithStore(NewMemoryLandingGrantStore(zoneStore, &revSeq))
+
+	zones, err := zoneSvc.ListZones(ctx)
+	require.NoError(t, err)
+	var overseasZoneID int64
+	for _, z := range zones {
+		if z.Slug == "overseas" {
+			overseasZoneID = z.ID
+			break
+		}
+	}
+	require.Positive(t, overseasZoneID)
+
+	_, err = zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "hyonix-tyo", ZoneID: overseasZoneID, Roles: []string{EdgeRoleIngressRelay},
+		PublicAddr: "http://207.189.15.125:19443", Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+
+	nodeStale, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "legend-sg", ZoneID: overseasZoneID, Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "217.116.175.208:19443", ExitCountryCode: "SG", ExitTimezone: "Asia/Singapore",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &staleHB,
+	})
+	require.NoError(t, err)
+	nodeHealthy1, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "houston-1", ZoneID: overseasZoneID, Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "198.51.100.10:19443", ExitCountryCode: "US", ExitTimezone: "America/Chicago",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	nodeHealthy2, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "houston-2", ZoneID: overseasZoneID, Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "198.51.100.20:19443", ExitCountryCode: "US", ExitTimezone: "America/Chicago",
+		Status: EdgeNodeStatusActive, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+	nodeDraining, err := zoneSvc.CreateNode(ctx, EdgeNode{
+		Name: "houston-draining", ZoneID: overseasZoneID, Roles: []string{EdgeRoleLanding},
+		TunnelAddr: "198.51.100.30:19443", ExitCountryCode: "US", ExitTimezone: "America/Chicago",
+		Status: EdgeNodeStatusDraining, LastHeartbeatAt: &freshHB,
+	})
+	require.NoError(t, err)
+
+	gStale, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: nodeStale.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	gQuar, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: nodeHealthy1.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	gGood, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: nodeHealthy2.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	gDraining, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: nodeDraining.ID, GranteeUserID: 7, MaxBytes: 1024 * 1024})
+	require.NoError(t, err)
+	gExhausted, err := grantSvc.CreateGrant(ctx, CreateLandingGrantInput{NodeID: nodeHealthy1.ID, GranteeUserID: 7, MaxBytes: 100})
+	require.NoError(t, err)
+	_, err = grantSvc.ReserveGrantByteSlice(ctx, gExhausted.ID, nodeHealthy1.ID, 100, now)
+	require.NoError(t, err)
+
+	pxStale := *gStale.ProxyID
+	pxNoGrant := int64(99999)
+	pxVanishedGrant := int64(99998)
+	pxQuarantined := *gQuar.ProxyID
+	pxGood := *gGood.ProxyID
+	pxDraining := *gDraining.ProxyID
+	pxExhausted := *gExhausted.ProxyID
+
+	newStore := func() *multiAccountCandidateLaunchStore {
+		return &multiAccountCandidateLaunchStore{
+			MemoryEdgeLeaseStore: NewMemoryEdgeLeaseStore(&revSeq),
+			healthyLive:          []int64{27, 28, 29, 31, 30},
+			staleFallback:        []int64{26, 261},
+			proxyByAccount: map[int64]int64{
+				26:  pxStale,         // stale landing node
+				261: pxStale,         // second stale landing node (must NOT be probed after first stale hit)
+				27:  pxNoGrant,       // fresh landing node but missing active grant
+				28:  pxQuarantined,   // fresh landing node & grant but cage quarantined
+				29:  pxExhausted,     // fresh landing node & open cage but grant quota exhausted
+				31:  pxVanishedGrant, // auto-resolved grant deleted concurrently -> ErrLandingGrantNotFound
+				32:  pxDraining,      // draining landing node -> ErrNoRouteAvailable
+				33:  0,               // unpinned account -> ErrEdgeLeaseInvalid
+				30:  pxGood,          // healthy working account!
+			},
+			nodeByAccount: map[int64]int64{
+				26:  nodeStale.ID,
+				261: nodeStale.ID,
+				27:  nodeHealthy1.ID,
+				28:  nodeHealthy1.ID,
+				29:  nodeHealthy1.ID,
+				31:  nodeHealthy1.ID,
+				32:  nodeDraining.ID,
+				33:  0,
+				30:  nodeHealthy2.ID,
+			},
+			grantByProxy: map[int64]int64{
+				pxStale:         gStale.ID,
+				pxQuarantined:   gQuar.ID,
+				pxGood:          gGood.ID,
+				pxDraining:      gDraining.ID,
+				pxExhausted:     gExhausted.ID,
+				pxVanishedGrant: 777777, // non-existent grant ID -> GetGrant returns ErrLandingGrantNotFound
+			},
+			cageGateByAcct: map[int64]string{
+				26:  CageGateStateOpen,
+				261: CageGateStateOpen,
+				27:  CageGateStateOpen,
+				28:  CageGateStateQuarantined,
+				29:  CageGateStateOpen,
+				31:  CageGateStateOpen,
+				32:  CageGateStateOpen,
+				33:  CageGateStateOpen,
+				30:  CageGateStateOpen,
+			},
+		}
+	}
+
+	// 1. Auto-launch skips missing-grant (27), quarantined (28), exhausted-grant (29), and vanished-grant (31)
+	//    to launch on healthy Account 30, WITHOUT querying CoolingLive or StaleFallback!
+	store := newStore()
+	leaseSvc := NewBerthEdgeLeaseServiceWithStore(store, zoneSvc, grantSvc, pub, priv, kid)
+	leaseSvc.SetNowFunc(func() time.Time { return now })
+
+	minted, err := leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID:   7,
+		Platform: "anthropic",
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(30), minted.AccountID)
+	require.Equal(t, nodeHealthy2.ID, minted.LandingNode.ID, "working account must stay strictly pinned to its own landing node")
+	require.Equal(t, 1, store.tierCalls[authorizedAccountTierHealthyLive])
+	require.Equal(t, 0, store.tierCalls[authorizedAccountTierCoolingLive], "healthy launch must not query cooling tier")
+	require.Equal(t, 0, store.tierCalls[authorizedAccountTierStaleFallback], "healthy launch must not query stale tier")
+
+	// 2. Explicitly pinned broken account_id=26 MUST fail closed with ErrEdgeNodeStale (NEVER switch to 30).
+	_, err = leaseSvc.MintLease(ctx, MintLeaseInput{
+		UserID:    7,
+		Platform:  "anthropic",
+		AccountID: 26,
+	})
+	require.ErrorIs(t, err, ErrEdgeNodeStale)
+
+	// 3. Explicitly pinned unauthorized account_id=26 MUST fail closed with ErrEdgeLeaseForbidden even while 30 is healthy.
+	unauthStore := newStore()
+	unauthStore.allowAccess = map[int64]bool{26: false, 30: true}
+	unauthSvc := NewBerthEdgeLeaseServiceWithStore(unauthStore, zoneSvc, grantSvc, pub, priv, kid)
+	unauthSvc.SetNowFunc(func() time.Time { return now })
+	_, err = unauthSvc.MintLease(ctx, MintLeaseInput{
+		UserID:    7,
+		Platform:  "anthropic",
+		AccountID: 26,
+	})
+	require.ErrorIs(t, err, ErrEdgeLeaseForbidden)
+
+	// 4. Mixed live broken (unpinned 33 for a user with zero personal grants + missing-grant 27 + quarantined 28)
+	//    + stale fallback (26, 261): Stage 3 runs, hits ErrEdgeNodeStale on 26, and STOPS without probing 261!
+	staleOnlyStore := newStore()
+	staleOnlyStore.healthyLive = []int64{33, 27, 28}
+	staleOnlySvc := NewBerthEdgeLeaseServiceWithStore(staleOnlyStore, zoneSvc, grantSvc, pub, priv, kid)
+	staleOnlySvc.SetNowFunc(func() time.Time { return now })
+	_, err = staleOnlySvc.MintLease(ctx, MintLeaseInput{
+		UserID:   99,
+		Platform: "anthropic",
+	})
+	require.ErrorIs(t, err, ErrEdgeNodeStale)
+	require.Contains(t, staleOnlyStore.bindingCallAccts, int64(26))
+	require.NotContains(t, staleOnlyStore.bindingCallAccts, int64(261), "stale diagnostic fallback must stop on first ErrEdgeNodeStale")
+
+	// 5. Error precedence: unpinned (ErrEdgeLeaseInvalid) + quarantined (ErrEdgeLeaseForbidden) + draining (ErrNoRouteAvailable)
+	//    with zero stale nodes MUST return 503 ErrNoRouteAvailable (never masked by 400/403)!
+	prioStore := newStore()
+	prioStore.healthyLive = []int64{33, 28, 32}
+	prioStore.staleFallback = nil
+	prioSvc := NewBerthEdgeLeaseServiceWithStore(prioStore, zoneSvc, grantSvc, pub, priv, kid)
+	prioSvc.SetNowFunc(func() time.Time { return now })
+	_, err = prioSvc.MintLease(ctx, MintLeaseInput{
+		UserID:   99,
+		Platform: "anthropic",
+	})
+	require.ErrorIs(t, err, ErrNoRouteAvailable)
+
+	// 6. Non-failoverable DB error on candidate 1 MUST abort immediately without probing candidate 2!
+	abortStore := newStore()
+	abortStore.healthyLive = []int64{27, 30}
+	abortStore.proxyErrByAcct = map[int64]error{27: sql.ErrConnDone}
+	abortSvc := NewBerthEdgeLeaseServiceWithStore(abortStore, zoneSvc, grantSvc, pub, priv, kid)
+	abortSvc.SetNowFunc(func() time.Time { return now })
+	_, err = abortSvc.MintLease(ctx, MintLeaseInput{
+		UserID:   7,
+		Platform: "anthropic",
+	})
+	require.ErrorIs(t, err, sql.ErrConnDone)
+	require.Equal(t, []int64{27}, abortStore.bindingCallAccts, "non-failoverable error must abort immediately")
+
+	// 7. CohortHint failover (with whitespace-only AccountPreference still triggering CohortHint):
+	//    first cohort match (28 quarantined) fails -> second cohort match (30 healthy) succeeds!
+	cohortStore := newStore()
+	cohortStore.healthyLive = []int64{27}
+	cohortStore.cohortCandidates = []FailoverCandidate{
+		{AccountID: 28, LandingNodeID: nodeHealthy1.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US"},
+		{AccountID: 30, LandingNodeID: nodeHealthy2.ID, CohortTimezone: "America/Chicago", CohortCountryCode: "US"},
+	}
+	cohortSvc := NewBerthEdgeLeaseServiceWithStore(cohortStore, zoneSvc, grantSvc, pub, priv, kid)
+	cohortSvc.SetNowFunc(func() time.Time { return now })
+	mintedCohort, err := cohortSvc.MintLease(ctx, MintLeaseInput{
+		UserID:            7,
+		Platform:          "anthropic",
+		CohortHint:        "America/Chicago",
+		AccountPreference: []string{"   ", ""},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(30), mintedCohort.AccountID)
+	require.Equal(t, 0, cohortStore.tierCalls[authorizedAccountTierHealthyLive], "successful cohort hint must skip SQL tier queries")
+
+	// 8. Caller-pinned LandingNodeID with AccountID == 0 skips accounts pinned to other landing nodes
+	//    and succeeds on Account 30 pinned to nodeHealthy2.
+	pinLandStore := newStore()
+	pinLandStore.healthyLive = []int64{28, 30}
+	pinLandSvc := NewBerthEdgeLeaseServiceWithStore(pinLandStore, zoneSvc, grantSvc, pub, priv, kid)
+	pinLandSvc.SetNowFunc(func() time.Time { return now })
+	mintedPinLand, err := pinLandSvc.MintLease(ctx, MintLeaseInput{
+		UserID:        7,
+		Platform:      "anthropic",
+		LandingNodeID: nodeHealthy2.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(30), mintedPinLand.AccountID)
+	require.Equal(t, nodeHealthy2.ID, mintedPinLand.LandingNode.ID)
+}
+
+func TestSQLEdgeLeaseStore_ListAuthorizedAccountsByTier(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+	expectedCutoff := now.Add(-DefaultEdgeNodeHeartbeatFreshTTL)
+	expectedMaxSkew := now.Add(edgeproto.DefaultMaxClockSkew)
+
+	t.Run("HealthyLive deduplicates preferences, caps preference count, enforces limit, and omits cooling/stale", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		store := &sqlEdgeLeaseStore{
+			db:                db,
+			heartbeatFreshTTL: func() time.Duration { return DefaultEdgeNodeHeartbeatFreshTTL },
+			nowFn:             func() time.Time { return now },
+		}
+
+		// API key group lookup (active key in group 9).
+		mock.ExpectQuery(`SELECT group_id, status FROM api_keys`).
+			WithArgs(int64(42), int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"group_id", "status"}).AddRow(int64(9), "active"))
+
+		// Normalized unique preferences: ["30", "26"] (whitespace & case duplicates collapsed).
+		// Every query uses LIMIT 3 (never LIMIT remaining) so overlapping general rows [30, 26, 35]
+		// still yield distinct row 35 after Go-side deduplication!
+		mock.ExpectQuery(`LIMIT 3`).
+			WithArgs(int64(7), "anthropic", int64(9), expectedCutoff, expectedMaxSkew, "30").
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(30)))
+		mock.ExpectQuery(`LIMIT 3`).
+			WithArgs(int64(7), "anthropic", int64(9), expectedCutoff, expectedMaxSkew, "26").
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(26)).AddRow(int64(30))) // dup 30 ignored
+		mock.ExpectQuery(`LIMIT 3`).
+			WithArgs(int64(7), "anthropic", int64(9), expectedCutoff, expectedMaxSkew).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(30)).AddRow(int64(26)).AddRow(int64(35)))
+
+		ids, err := store.ListAuthorizedAccountsByTier(ctx, 7, 42, "anthropic", []string{" 30 ", "", "30", "26", "26"}, authorizedAccountTierHealthyLive, 3)
+		require.NoError(t, err)
+		require.Equal(t, []int64{30, 26, 35}, ids)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("CoolingLive and StaleFallback enforce disjoint SQL predicates", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		store := &sqlEdgeLeaseStore{
+			db:                db,
+			heartbeatFreshTTL: func() time.Duration { return DefaultEdgeNodeHeartbeatFreshTTL },
+			nowFn:             func() time.Time { return now },
+		}
+
+		mock.ExpectQuery(`a\.temp_unschedulable_until > clock_timestamp\(\)[\s\S]*a\.rate_limit_reset_at > clock_timestamp\(\)[\s\S]*a\.overload_until > clock_timestamp\(\)[\s\S]*n\.last_heartbeat_at >= \$4[\s\S]*LIMIT 10`).
+			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(44)))
+		coolingIDs, err := store.ListAuthorizedAccountsByTier(ctx, 7, 0, "anthropic", nil, authorizedAccountTierCoolingLive, 10)
+		require.NoError(t, err)
+		require.Equal(t, []int64{44}, coolingIDs)
+
+		mock.ExpectQuery(`AND p\.edge_node_id IS NOT NULL[\s\S]*n\.status <> 'active'[\s\S]*n\.last_heartbeat_at < \$4[\s\S]*n\.last_heartbeat_at > \$5[\s\S]*LIMIT 8`).
+			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(26)))
+		staleIDs, err := store.ListAuthorizedAccountsByTier(ctx, 7, 0, "anthropic", nil, authorizedAccountTierStaleFallback, 8)
+		require.NoError(t, err)
+		require.Equal(t, []int64{26}, staleIDs)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Inactive API key returns empty list without querying accounts", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		store := &sqlEdgeLeaseStore{db: db, nowFn: func() time.Time { return now }}
+		mock.ExpectQuery(`SELECT group_id, status FROM api_keys`).
+			WithArgs(int64(42), int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"group_id", "status"}).AddRow(int64(9), "disabled"))
+
+		ids, err := store.ListAuthorizedAccountsByTier(ctx, 7, 42, "anthropic", nil, authorizedAccountTierHealthyLive, 10)
+		require.NoError(t, err)
+		require.Empty(t, ids)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Propagates DB query error cleanly", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		store := &sqlEdgeLeaseStore{
+			db:                db,
+			heartbeatFreshTTL: func() time.Duration { return DefaultEdgeNodeHeartbeatFreshTTL },
+			nowFn:             func() time.Time { return now },
+		}
+		mock.ExpectQuery(`SELECT a\.id`).
+			WithArgs(int64(7), "anthropic", int64(0), expectedCutoff, expectedMaxSkew).
+			WillReturnError(sql.ErrConnDone)
+
+		_, err = store.ListAuthorizedAccountsByTier(ctx, 7, 0, "anthropic", nil, authorizedAccountTierStaleFallback, 8)
+		require.ErrorIs(t, err, sql.ErrConnDone)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("normalizeAccountPreference caps large lists at maxMintAccountPreferences", func(t *testing.T) {
+		in := make([]string, 0, 40)
+		for i := 1; i <= 40; i++ {
+			in = append(in, fmt.Sprintf("acct-%d", i))
+		}
+		got := normalizeAccountPreference(in)
+		require.Len(t, got, maxMintAccountPreferences)
+		require.Equal(t, "acct-1", got[0])
+		require.Equal(t, fmt.Sprintf("acct-%d", maxMintAccountPreferences), got[len(got)-1])
+	})
 }

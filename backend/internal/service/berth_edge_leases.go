@@ -658,6 +658,25 @@ type edgeLeaseAuthorizedAccountResolver interface {
 	RevokeUserGroupLeases(ctx context.Context, userID, groupID int64, revokedAt time.Time) (int, int64, error)
 }
 
+type authorizedAccountTier int
+
+const (
+	authorizedAccountTierHealthyLive authorizedAccountTier = iota
+	authorizedAccountTierCoolingLive
+	authorizedAccountTierStaleFallback
+)
+
+const (
+	maxMintAccountPreferences    = 16
+	maxLeaseCandidates           = 64
+	maxCohortHintCandidates      = 16
+	maxStaleDiagnosticCandidates = 8
+)
+
+type edgeLeaseAuthorizedAccountTierLister interface {
+	ListAuthorizedAccountsByTier(ctx context.Context, userID, apiKeyID int64, platform string, preferred []string, tier authorizedAccountTier, limit int) ([]int64, error)
+}
+
 type edgeLeaseAccountProxyResolver interface {
 	ResolveAccountProxyBinding(ctx context.Context, accountID int64) (proxyID int64, pinnedEdgeNodeID int64, err error)
 }
@@ -685,6 +704,69 @@ type edgeLeaseMarketplaceOrderResolver interface {
 	ResolveActiveMarketplaceOrderForLease(ctx context.Context, userID, apiKeyID, accountID int64) (orderID int64, orderExpiresAt *time.Time, accountExpiresAt *time.Time, err error)
 }
 
+func normalizeAccountPreference(preferred []string) []string {
+	if len(preferred) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(preferred), maxMintAccountPreferences))
+	seen := make(map[string]struct{}, min(len(preferred), maxMintAccountPreferences))
+	for _, raw := range preferred {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+		if len(out) >= maxMintAccountPreferences {
+			break
+		}
+	}
+	return out
+}
+
+func isAccountMintFailoverableError(err error, explicitGrantPinned bool) bool {
+	if !explicitGrantPinned && errors.Is(err, ErrLandingGrantNotFound) {
+		return true
+	}
+	return errors.Is(err, ErrEdgeNodeStale) ||
+		errors.Is(err, ErrNoRouteAvailable) ||
+		errors.Is(err, ErrLandingGrantForbidden) ||
+		errors.Is(err, ErrLandingGrantInactive) ||
+		errors.Is(err, ErrLandingGrantExpired) ||
+		errors.Is(err, ErrLandingGrantQuotaExhausted) ||
+		errors.Is(err, ErrEdgeLeaseForbidden) ||
+		errors.Is(err, ErrEdgeLeaseInvalid) ||
+		errors.Is(err, ErrEdgeCageRebindRequired) ||
+		errors.Is(err, ErrEdgeZoneNotFound)
+}
+
+func accountMintErrorPriority(err error) int {
+	switch {
+	case errors.Is(err, ErrEdgeNodeStale):
+		return 60
+	case errors.Is(err, ErrNoRouteAvailable):
+		return 50
+	case errors.Is(err, ErrEdgeCageRebindRequired):
+		return 40
+	case errors.Is(err, ErrLandingGrantQuotaExhausted),
+		errors.Is(err, ErrLandingGrantExpired),
+		errors.Is(err, ErrLandingGrantInactive):
+		return 30
+	case errors.Is(err, ErrLandingGrantForbidden),
+		errors.Is(err, ErrEdgeLeaseForbidden):
+		return 20
+	case errors.Is(err, ErrLandingGrantNotFound),
+		errors.Is(err, ErrEdgeZoneNotFound):
+		return 15
+	default:
+		return 10
+	}
+}
+
 // MintLease resolves client zone, validates grant & landing node, solves shortest route,
 // persists berth_work_session_leases, and signs a compact Ed25519 SessionLease JWS.
 func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput) (*MintedLeaseResponse, error) {
@@ -694,46 +776,17 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 	if in.PreferredZoneSlug == "" && in.ZonePreference != "" && !strings.EqualFold(strings.TrimSpace(in.ZonePreference), "auto") {
 		in.PreferredZoneSlug = strings.TrimSpace(in.ZonePreference)
 	}
+	in.AccountPreference = normalizeAccountPreference(in.AccountPreference)
 	now := s.now()
 
-	// 1. Resolve and strictly authorize the active schedulable account FIRST (honoring API key group,
-	//    steward ownership, and active marketplace rental orders) so we can pin its landing node.
+	// 1. Resolve and strictly authorize the active schedulable account(s) FIRST (honoring API key group,
+	//    steward ownership, and active marketplace rental orders) so each candidate stays strictly bound
+	//    to its own pinned landing node / exit IP. When caller did not pin an explicit account_id, try
+	//    authorized candidates lazily tier-by-tier so any single working account can launch cleanly
+	//    without unnecessary fallback SQL queries or outage retry amplification.
 	if in.UserID > 0 {
 		if authResolver, ok := s.store.(edgeLeaseAuthorizedAccountResolver); ok {
-			if in.AccountID <= 0 {
-				// If a CohortHint was supplied (e.g. during 409 cage_rebind_required) and no explicit
-				// account preference was pinned, prefer an authorized account matching that cohort first.
-				if hint := strings.TrimSpace(in.CohortHint); hint != "" && len(in.AccountPreference) == 0 {
-					if foResolver, ok := s.store.(edgeLeaseFailoverCandidateResolver); ok {
-						if cands, cErr := foResolver.ListAuthorizedFailoverCandidates(ctx, in.UserID, in.APIKeyID, in.Platform, 0); cErr == nil {
-							for _, cand := range cands {
-								if !strings.EqualFold(strings.TrimSpace(cand.CohortTimezone), hint) &&
-									!strings.EqualFold(strings.TrimSpace(cand.CohortCountryCode), hint) {
-									continue
-								}
-								if s.zones != nil && cand.LandingNodeID > 0 {
-									node, nErr := s.zones.GetNode(ctx, cand.LandingNodeID)
-									if nErr != nil || node == nil || node.Status != EdgeNodeStatusActive || !s.isNodeHeartbeatFresh(node, now) {
-										continue
-									}
-								}
-								in.AccountID = cand.AccountID
-								break
-							}
-						}
-					}
-				}
-			}
-			if in.AccountID <= 0 {
-				resolvedID, rErr := authResolver.ResolveAuthorizedAccountForLease(ctx, in.UserID, in.APIKeyID, in.Platform, in.AccountPreference)
-				if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
-					return nil, fmt.Errorf("resolve authorized account for lease: %w", rErr)
-				}
-				if resolvedID <= 0 {
-					return nil, fmt.Errorf("%w: no authorized active account available for platform %q", ErrEdgeLeaseForbidden, in.Platform)
-				}
-				in.AccountID = resolvedID
-			} else {
+			if in.AccountID > 0 {
 				allowed, vErr := authResolver.VerifyAccountAccessForLease(ctx, in.UserID, in.APIKeyID, in.AccountID)
 				if vErr != nil {
 					return nil, fmt.Errorf("verify account %d lease access: %w", in.AccountID, vErr)
@@ -741,7 +794,150 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 				if !allowed {
 					return nil, fmt.Errorf("%w: caller is not authorized to use account %d", ErrEdgeLeaseForbidden, in.AccountID)
 				}
+				return s.mintLeaseForResolvedAccount(ctx, in, now)
 			}
+
+			explicitGrantPinned := in.GrantID > 0
+			tried := make(map[int64]struct{}, 16)
+			liveAttempted := 0
+			var bestErr error
+			bestPriority := -1
+
+			tryCandidates := func(ids []int64, maxToTry int, stopOnStale bool, countTowardLiveCap bool) (*MintedLeaseResponse, error) {
+				triedThisBatch := 0
+				for _, candID := range ids {
+					if candID <= 0 {
+						continue
+					}
+					if _, dup := tried[candID]; dup {
+						continue
+					}
+					if countTowardLiveCap && liveAttempted >= maxLeaseCandidates {
+						break
+					}
+					if maxToTry > 0 && triedThisBatch >= maxToTry {
+						break
+					}
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					tried[candID] = struct{}{}
+					triedThisBatch++
+					if countTowardLiveCap {
+						liveAttempted++
+					}
+					attempt := in
+					attempt.AccountID = candID
+					resp, err := s.mintLeaseForResolvedAccount(ctx, attempt, now)
+					if err == nil {
+						return resp, nil
+					}
+					if !isAccountMintFailoverableError(err, explicitGrantPinned) {
+						return nil, err
+					}
+					prio := accountMintErrorPriority(err)
+					if bestErr == nil || prio > bestPriority {
+						bestErr = err
+						bestPriority = prio
+					}
+					if stopOnStale && errors.Is(err, ErrEdgeNodeStale) {
+						break
+					}
+				}
+				return nil, nil
+			}
+
+			// Stage 0: CohortHint live accounts first when caller did not specify an account preference.
+			if hint := strings.TrimSpace(in.CohortHint); hint != "" && len(in.AccountPreference) == 0 {
+				if foResolver, ok := s.store.(edgeLeaseFailoverCandidateResolver); ok {
+					if cands, cErr := foResolver.ListAuthorizedFailoverCandidates(ctx, in.UserID, in.APIKeyID, in.Platform, 0); cErr == nil {
+						cohortIDs := make([]int64, 0, min(len(cands), maxCohortHintCandidates))
+						for _, cand := range cands {
+							if len(cohortIDs) >= maxCohortHintCandidates {
+								break
+							}
+							if !strings.EqualFold(strings.TrimSpace(cand.CohortTimezone), hint) &&
+								!strings.EqualFold(strings.TrimSpace(cand.CohortCountryCode), hint) {
+								continue
+							}
+							if s.zones != nil && cand.LandingNodeID > 0 {
+								node, nErr := s.zones.GetNode(ctx, cand.LandingNodeID)
+								if nErr != nil || node == nil || node.Status != EdgeNodeStatusActive || !s.isNodeHeartbeatFresh(node, now) {
+									continue
+								}
+							}
+							cohortIDs = append(cohortIDs, cand.AccountID)
+						}
+						if resp, fatalErr := tryCandidates(cohortIDs, maxCohortHintCandidates, false, true); resp != nil || fatalErr != nil {
+							return resp, fatalErr
+						}
+					}
+				}
+			}
+
+			if tierLister, ok := s.store.(edgeLeaseAuthorizedAccountTierLister); ok {
+				// Stage 1: Healthy accounts on live landing nodes (hot path: zero Pass 3/4 queries on success).
+				if liveAttempted < maxLeaseCandidates {
+					healthyIDs, lErr := tierLister.ListAuthorizedAccountsByTier(ctx, in.UserID, in.APIKeyID, in.Platform, in.AccountPreference, authorizedAccountTierHealthyLive, maxLeaseCandidates-liveAttempted)
+					if lErr != nil && !errors.Is(lErr, sql.ErrNoRows) {
+						return nil, fmt.Errorf("list authorized healthy accounts for lease: %w", lErr)
+					}
+					if resp, fatalErr := tryCandidates(healthyIDs, 0, false, true); resp != nil || fatalErr != nil {
+						return resp, fatalErr
+					}
+				}
+
+				// Stage 2: Cooling accounts on live landing nodes (only queried when Stage 0-1 did not succeed).
+				if liveAttempted < maxLeaseCandidates {
+					coolingIDs, lErr := tierLister.ListAuthorizedAccountsByTier(ctx, in.UserID, in.APIKeyID, in.Platform, in.AccountPreference, authorizedAccountTierCoolingLive, maxLeaseCandidates-liveAttempted)
+					if lErr != nil && !errors.Is(lErr, sql.ErrNoRows) {
+						return nil, fmt.Errorf("list authorized cooling accounts for lease: %w", lErr)
+					}
+					if resp, fatalErr := tryCandidates(coolingIDs, 0, false, true); resp != nil || fatalErr != nil {
+						return resp, fatalErr
+					}
+				}
+
+				// Stage 3: Bounded stale-landing diagnostic fallback (only queried when no live account
+				// succeeded and we have not already captured ErrEdgeNodeStale). Stops on first stale hit.
+				if !errors.Is(bestErr, ErrEdgeNodeStale) {
+					staleIDs, lErr := tierLister.ListAuthorizedAccountsByTier(ctx, in.UserID, in.APIKeyID, in.Platform, in.AccountPreference, authorizedAccountTierStaleFallback, maxStaleDiagnosticCandidates)
+					if lErr != nil && !errors.Is(lErr, sql.ErrNoRows) {
+						return nil, fmt.Errorf("list authorized stale fallback accounts for lease: %w", lErr)
+					}
+					if resp, fatalErr := tryCandidates(staleIDs, maxStaleDiagnosticCandidates, true, false); resp != nil || fatalErr != nil {
+						return resp, fatalErr
+					}
+				}
+			} else {
+				resolvedID, rErr := authResolver.ResolveAuthorizedAccountForLease(ctx, in.UserID, in.APIKeyID, in.Platform, in.AccountPreference)
+				if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
+					return nil, fmt.Errorf("resolve authorized account for lease: %w", rErr)
+				}
+				if resolvedID > 0 {
+					if resp, fatalErr := tryCandidates([]int64{resolvedID}, 1, false, true); resp != nil || fatalErr != nil {
+						return resp, fatalErr
+					}
+				}
+				if liveAttempted < maxLeaseCandidates {
+					if foResolver, ok := s.store.(edgeLeaseFailoverCandidateResolver); ok {
+						if extra, eErr := foResolver.ListAuthorizedFailoverCandidates(ctx, in.UserID, in.APIKeyID, in.Platform, 0); eErr == nil {
+							extraIDs := make([]int64, 0, min(len(extra), maxLeaseCandidates-liveAttempted))
+							for _, cand := range extra {
+								extraIDs = append(extraIDs, cand.AccountID)
+							}
+							if resp, fatalErr := tryCandidates(extraIDs, 0, false, true); resp != nil || fatalErr != nil {
+								return resp, fatalErr
+							}
+						}
+					}
+				}
+			}
+
+			if len(tried) == 0 {
+				return nil, fmt.Errorf("%w: no authorized active account available for platform %q", ErrEdgeLeaseForbidden, in.Platform)
+			}
+			return nil, bestErr
 		} else if in.AccountID <= 0 {
 			if resolver, ok := s.store.(edgeLeaseAccountResolver); ok {
 				if resolvedID, rErr := resolver.ResolveAccountForLease(ctx, in.UserID, in.Platform, in.AccountPreference); rErr == nil && resolvedID > 0 {
@@ -750,6 +946,11 @@ func (s *BerthEdgeLeaseService) MintLease(ctx context.Context, in MintLeaseInput
 			}
 		}
 	}
+
+	return s.mintLeaseForResolvedAccount(ctx, in, now)
+}
+
+func (s *BerthEdgeLeaseService) mintLeaseForResolvedAccount(ctx context.Context, in MintLeaseInput, now time.Time) (*MintedLeaseResponse, error) {
 
 	var pinnedProxyID int64
 	var pinnedEdgeNodeID int64
@@ -3011,21 +3212,67 @@ func RevokeActiveEdgeLeasesForUserGroup(ctx context.Context, userID, groupID int
 }
 
 func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context, userID, apiKeyID int64, platform string, preferred []string) (int64, error) {
-	var keyGroupID int64
-	if apiKeyID > 0 {
-		var gid sql.NullInt64
-		var keyStatus string
-		if err := s.db.QueryRowContext(ctx, `
-			SELECT group_id, status FROM api_keys
-			WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, apiKeyID, userID).Scan(&gid, &keyStatus); err != nil {
-			return 0, err
+	keyGroupID, active, err := s.resolveActiveAPIKeyGroup(ctx, userID, apiKeyID)
+	if err != nil {
+		return 0, err
+	}
+	if !active {
+		return 0, sql.ErrNoRows
+	}
+	prefs := normalizeAccountPreference(preferred)
+	for _, tier := range []authorizedAccountTier{
+		authorizedAccountTierHealthyLive,
+		authorizedAccountTierCoolingLive,
+		authorizedAccountTierStaleFallback,
+	} {
+		ids, lErr := s.listAuthorizedAccountsForTier(ctx, userID, keyGroupID, platform, prefs, tier, 1)
+		if lErr != nil {
+			return 0, lErr
 		}
-		if keyStatus != "active" {
-			return 0, sql.ErrNoRows
+		if len(ids) > 0 {
+			return ids[0], nil
 		}
-		if gid.Valid && gid.Int64 > 0 {
-			keyGroupID = gid.Int64
+	}
+	return 0, sql.ErrNoRows
+}
+
+func (s *sqlEdgeLeaseStore) ListAuthorizedAccountsByTier(ctx context.Context, userID, apiKeyID int64, platform string, preferred []string, tier authorizedAccountTier, limit int) ([]int64, error) {
+	keyGroupID, active, err := s.resolveActiveAPIKeyGroup(ctx, userID, apiKeyID)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, nil
+	}
+	return s.listAuthorizedAccountsForTier(ctx, userID, keyGroupID, platform, normalizeAccountPreference(preferred), tier, limit)
+}
+
+func (s *sqlEdgeLeaseStore) resolveActiveAPIKeyGroup(ctx context.Context, userID, apiKeyID int64) (int64, bool, error) {
+	if apiKeyID <= 0 {
+		return 0, true, nil
+	}
+	var gid sql.NullInt64
+	var keyStatus string
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT group_id, status FROM api_keys
+		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, apiKeyID, userID).Scan(&gid, &keyStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
 		}
+		return 0, false, err
+	}
+	if keyStatus != "active" {
+		return 0, false, nil
+	}
+	if gid.Valid && gid.Int64 > 0 {
+		return gid.Int64, true, nil
+	}
+	return 0, true, nil
+}
+
+func (s *sqlEdgeLeaseStore) listAuthorizedAccountsForTier(ctx context.Context, userID, keyGroupID int64, platform string, preferred []string, tier authorizedAccountTier, limit int) ([]int64, error) {
+	if limit <= 0 {
+		limit = maxLeaseCandidates
 	}
 
 	queryBase := `
@@ -3087,6 +3334,12 @@ func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context
 		  AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
 		  AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
 		  AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())`
+	coolingOnlyPred := `
+		  AND (
+		    a.temp_unschedulable_until > clock_timestamp()
+		    OR a.rate_limit_reset_at > clock_timestamp()
+		    OR a.overload_until > clock_timestamp()
+		  )`
 	freshLandingPred := `
 		  AND (
 		    p.edge_node_id IS NULL
@@ -3098,91 +3351,132 @@ func (s *sqlEdgeLeaseStore) ResolveAuthorizedAccountForLease(ctx context.Context
 		      AND n.last_heartbeat_at <= $5
 		    )
 		  )`
+	staleLandingPred := `
+		  AND p.edge_node_id IS NOT NULL
+		  AND (
+		    n.id IS NULL
+		    OR n.status <> 'active'
+		    OR n.last_heartbeat_at IS NULL
+		    OR n.last_heartbeat_at < $4
+		    OR n.last_heartbeat_at > $5
+		  )`
+	grantReadyExpr := `CASE
+		           WHEN COALESCE(p.source_type, '') <> 'edge_landing_grant'
+		             OR EXISTS(
+		               SELECT 1 FROM berth_landing_node_grants g3
+		               WHERE g3.status = 'active'
+		                 AND (g3.expires_at IS NULL OR g3.expires_at > clock_timestamp())
+		                 AND (g3.max_bytes <= 0 OR (g3.max_bytes - g3.used_bytes - g3.reserved_bytes) > 0)
+		                 AND (g3.proxy_id = p.id OR (g3.node_id = n.id AND g3.grantee_user_id = $1))
+		             ) THEN 0
+		           ELSE 1
+		         END ASC`
+	// Rank accounts whose grant-backed proxy currently has an active non-exhausted landing grant ahead
+	// of exhausted/missing-grant accounts so dead grants never starve healthy accounts under the cap,
+	// while still allowing all-exhausted launches to surface the exact grant error rather than 403.
 	baseOrder := `
-		ORDER BY EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC`
+		ORDER BY ` + grantReadyExpr + `,
+		         EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC`
 	staleDiagnosticOrder := `
 		ORDER BY CASE WHEN p.edge_node_id IS NOT NULL AND n.status = 'active' THEN 0 ELSE 1 END ASC,
+		         ` + grantReadyExpr + `,
 		         EXISTS(SELECT 1 FROM account_groups ag2 WHERE ag2.account_id = a.id) DESC, a.priority ASC, a.id DESC`
 
 	now := s.now()
 	minHeartbeatAt := now.Add(-s.effectiveHeartbeatFreshTTL())
 	maxHeartbeatAt := now.Add(edgeproto.DefaultMaxClockSkew)
 
-	// Pass 1: Preferred accounts that are NOT cooling AND whose pinned edge landing node is live.
-	for _, pref := range preferred {
-		pref = strings.TrimSpace(pref)
-		if pref == "" {
-			continue
+	out := make([]int64, 0, min(limit, 16))
+	seen := make(map[int64]struct{}, min(limit, 16))
+	appendRows := func(query string, args ...any) error {
+		if len(out) >= limit {
+			return nil
 		}
-		var id int64
-		if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+freshLandingPred+`
-			AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+baseOrder+`
-			LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref).Scan(&id); err == nil && id > 0 {
-			return id, nil
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
+		// Query up to `limit` rows (never `limit - len(out)`) so any preferred IDs that also sort at
+		// the top of the general query cannot hide distinct remaining rows behind `seen` duplicates.
+		rows, err := s.db.QueryContext(ctx, fmt.Sprintf("%s\n\t\t\tLIMIT %d", query, limit), args...)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			if id <= 0 {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return rows.Err()
+	}
+
+	switch tier {
+	case authorizedAccountTierHealthyLive:
+		for _, pref := range preferred {
+			if len(out) >= limit {
+				return out, nil
+			}
+			if err := appendRows(queryBase+healthyPred+freshLandingPred+`
+				AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+baseOrder,
+				userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) < limit {
+			if err := appendRows(queryBase+healthyPred+freshLandingPred+baseOrder,
+				userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt); err != nil {
+				return nil, err
+			}
+		}
+	case authorizedAccountTierCoolingLive:
+		for _, pref := range preferred {
+			if len(out) >= limit {
+				return out, nil
+			}
+			if err := appendRows(queryBase+coolingOnlyPred+freshLandingPred+`
+				AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+baseOrder,
+				userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) < limit {
+			if err := appendRows(queryBase+coolingOnlyPred+freshLandingPred+baseOrder,
+				userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt); err != nil {
+				return nil, err
+			}
+		}
+	case authorizedAccountTierStaleFallback:
+		for _, pref := range preferred {
+			if len(out) >= limit {
+				return out, nil
+			}
+			if err := appendRows(queryBase+staleLandingPred+`
+				AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+staleDiagnosticOrder,
+				userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) < limit {
+			if err := appendRows(queryBase+staleLandingPred+staleDiagnosticOrder,
+				userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt); err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	// Pass 2: Any authorized healthy account on a live landing node (automatic failover away
-	// from stale-heartbeat or cooling accounts).
-	var id int64
-	if err := s.db.QueryRowContext(ctx, queryBase+healthyPred+freshLandingPred+baseOrder+`
-		LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt).Scan(&id); err == nil && id > 0 {
-		return id, nil
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-
-	// Pass 3: Cooling fallback ONLY when zero non-cooling live accounts exist; still requires
-	// a fresh landing node so we never prefer a dead edge node over a live one.
-	for _, pref := range preferred {
-		pref = strings.TrimSpace(pref)
-		if pref == "" {
-			continue
-		}
-		var fallbackID int64
-		if err := s.db.QueryRowContext(ctx, queryBase+freshLandingPred+`
-			AND (a.id::text = $6 OR LOWER(a.name) = LOWER($6))`+baseOrder+`
-			LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt, pref).Scan(&fallbackID); err == nil && fallbackID > 0 {
-			return fallbackID, nil
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
-	}
-	if err := s.db.QueryRowContext(ctx, queryBase+freshLandingPred+baseOrder+`
-		LIMIT 1`, userID, platform, keyGroupID, minHeartbeatAt, maxHeartbeatAt).Scan(&id); err == nil && id > 0 {
-		return id, nil
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-
-	// Pass 4: Zero accounts have a fresh landing node. If an authorized account with an active
-	// proxy binding exists on a stale/inactive edge landing node, return it so MintLease fails
-	// closed with 503 EDGE_NODE_STALE (or EDGE_NO_ROUTE) rather than misreporting 403.
-	for _, pref := range preferred {
-		pref = strings.TrimSpace(pref)
-		if pref == "" {
-			continue
-		}
-		var staleID int64
-		if err := s.db.QueryRowContext(ctx, queryBase+`
-			AND p.edge_node_id IS NOT NULL
-			AND (a.id::text = $4 OR LOWER(a.name) = LOWER($4))`+staleDiagnosticOrder+`
-			LIMIT 1`, userID, platform, keyGroupID, pref).Scan(&staleID); err == nil && staleID > 0 {
-			return staleID, nil
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
-	}
-
-	err := s.db.QueryRowContext(ctx, queryBase+`
-		AND p.edge_node_id IS NOT NULL`+staleDiagnosticOrder+`
-		LIMIT 1`, userID, platform, keyGroupID).Scan(&id)
-	if err != nil {
-		return 0, err
-	}
-	return id, nil
+	return out, nil
 }
 
 func (s *sqlEdgeLeaseStore) VerifyAccountAccessForLease(ctx context.Context, userID, apiKeyID, accountID int64) (bool, error) {
@@ -3525,7 +3819,8 @@ func (s *sqlEdgeLeaseStore) ListAuthorizedFailoverCandidates(ctx context.Context
 		      )
 		    ))
 		  )
-		ORDER BY a.priority ASC, a.id ASC`, userID, platform, keyGroupID, excludeAccountID, minHeartbeatAt, maxHeartbeatAt)
+		ORDER BY a.priority ASC, a.id ASC
+		LIMIT 64`, userID, platform, keyGroupID, excludeAccountID, minHeartbeatAt, maxHeartbeatAt)
 	if err != nil {
 		return nil, err
 	}
