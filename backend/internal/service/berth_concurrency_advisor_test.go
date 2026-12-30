@@ -394,7 +394,7 @@ func TestBerthConcurrencyAdvisor_T18Fixes(t *testing.T) {
 		to := time.Date(2026, 12, 22, 12, 15, 0, 0, time.UTC)
 
 		mock.ExpectBegin()
-		mock.ExpectExec(`DELETE FROM berth_concurrency_bucket_hourly\s+WHERE bucket_hour >= date_trunc\('hour', \$1\)\s+AND bucket_hour < \$2`).
+		mock.ExpectExec(`DELETE FROM berth_concurrency_bucket_hourly\s+WHERE bucket_hour >= date_trunc\('hour', \$1::timestamptz\)\s+AND bucket_hour < \$2::timestamptz`).
 			WithArgs(from, to).
 			WillReturnResult(sqlmock.NewResult(0, 4))
 		mock.ExpectExec(`INSERT INTO berth_concurrency_bucket_hourly`).

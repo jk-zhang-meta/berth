@@ -884,8 +884,8 @@ func (a *BerthConcurrencyAdvisor) RollupHourlyWindow(ctx context.Context, from, 
 
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM berth_concurrency_bucket_hourly
-		WHERE bucket_hour >= date_trunc('hour', $1)
-		  AND bucket_hour < $2
+		WHERE bucket_hour >= date_trunc('hour', $1::timestamptz)
+		  AND bucket_hour < $2::timestamptz
 	`, fromUTC, toUTC); err != nil {
 		return err
 	}
