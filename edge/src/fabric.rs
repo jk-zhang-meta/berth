@@ -3328,7 +3328,6 @@ mod tests {
                     capabilities: DataplaneCapabilityStatus::default(),
                     active_businesses: 1,
                     active_routes: 0,
-                    replay_ready: true,
                 },
             ),
             ("POST", "/v1/businesses/register") => {
