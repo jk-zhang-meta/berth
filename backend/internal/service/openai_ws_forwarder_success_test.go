@@ -561,7 +561,7 @@ func TestOpenAIGatewayService_Forward_WSv2_ResponseFailedIsNotSchedulingSuccess(
 	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
 	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.98.0")
 
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
@@ -814,7 +814,7 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthSanitizesInvalidNativeToolItemID
 	groupID := int64(5662)
 	c.Set("api_key", &APIKey{GroupID: &groupID})
 
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1

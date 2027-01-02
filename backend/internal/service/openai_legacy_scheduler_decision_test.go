@@ -112,7 +112,7 @@ func TestLegacySchedulerDecision_WebSocketProbePreservesHTTPBinding(t *testing.T
 				accounts[i].Extra = map[string]any{mode: OpenAIWSIngressModeOff}
 			}
 			svc := newLegacySchedulerDecisionTestService(accounts, tc.batch, schedulerTestConcurrencyCache{loadBatchErr: tc.loadErr})
-			svc.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			svc.cfg.Gateway.OpenAIWS.ModeRouterEnabled = true
 			selectFor := func(transport OpenAIUpstreamTransport) (*AccountSelectionResult, error) {
 				selection, _, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", session, "gpt-6.3-astra", nil, transport, false)
 				releaseLegacySchedulerDecisionSelection(selection)

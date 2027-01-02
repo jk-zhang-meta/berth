@@ -193,11 +193,11 @@ export function getChannelMonitorMode(): ChannelMonitorMode {
   return mode === 'v2' ? 'v2' : 'v1'
 }
 
-export function isChannelMonitorV1Mode(): boolean {
+export function isChannelMonitorProbeMode(): boolean {
   return isChannelMonitorRouteEnabled() && getChannelMonitorMode() === 'v1'
 }
 
-export function isChannelMonitorV2Mode(): boolean {
+export function isChannelMonitorPassiveMode(): boolean {
   return isChannelMonitorRouteEnabled() && getChannelMonitorMode() === 'v2'
 }
 
@@ -224,7 +224,7 @@ export function isChannelMonitorQuotaVisible(): boolean {
   return appStore.cachedPublicSettings?.channel_monitor_show_quota === true
 }
 
-/** Hide the user ranking tab on user-facing monitor v2. Admin always keeps it. */
+/** Hide the user ranking tab on user-facing passive monitor. Admin always keeps it. */
 export function isChannelMonitorUserRankingHidden(): boolean {
   const appStore = useAppStore()
   return Boolean(appStore.cachedPublicSettings?.channel_monitor_hide_user_ranking)

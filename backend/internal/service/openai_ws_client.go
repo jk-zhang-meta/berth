@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/jk-zhang-meta/berth/internal/pkg/proxyutil"
-	openaiwsv2 "github.com/jk-zhang-meta/berth/internal/service/openai_ws_v2"
+	openaiws "github.com/jk-zhang-meta/berth/internal/service/openai_ws"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
@@ -303,7 +303,7 @@ func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {
 	return c.upstreamPings.Load()
 }
 
-var _ openaiwsv2.FrameConn = (*coderOpenAIWSClientConn)(nil)
+var _ openaiws.FrameConn = (*coderOpenAIWSClientConn)(nil)
 
 func (c *coderOpenAIWSClientConn) WriteJSON(ctx context.Context, value any) error {
 	if c == nil || c.conn == nil {

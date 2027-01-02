@@ -98,7 +98,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 	body []byte,
 	reqModel string,
 	legacyCompact bool,
-	nativeV2 bool,
+	nativeCompaction bool,
 	requestPlatform string,
 ) (videoRead bool, release func(), handled bool) {
 	if h == nil || h.gatewayService == nil || !openaivideo.MayContainVideoReference(body) {
@@ -111,7 +111,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 	if !h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey) {
 		return false, nil, false
 	}
-	if legacyCompact || nativeV2 {
+	if legacyCompact || nativeCompaction {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read is not supported on compaction requests")
 		return true, nil, true
 	}

@@ -9,12 +9,12 @@ const {
   userQuery,
   userGetStats,
   userGetDashboardModels,
-  userGetDashboardSnapshotV2,
+  userGetDashboardSnapshot,
   userKeysList,
   userGroupsGetAvailable,
   adminList,
   adminGetStats,
-  adminGetSnapshotV2,
+  adminGetSnapshot,
   adminGetModelStats,
   adminGetById,
   listErrorLogs,
@@ -22,12 +22,12 @@ const {
   userQuery: vi.fn(),
   userGetStats: vi.fn(),
   userGetDashboardModels: vi.fn(),
-  userGetDashboardSnapshotV2: vi.fn(),
+  userGetDashboardSnapshot: vi.fn(),
   userKeysList: vi.fn(),
   userGroupsGetAvailable: vi.fn(),
   adminList: vi.fn(),
   adminGetStats: vi.fn(),
-  adminGetSnapshotV2: vi.fn(),
+  adminGetSnapshot: vi.fn(),
   adminGetModelStats: vi.fn(),
   adminGetById: vi.fn(),
   listErrorLogs: vi.fn(),
@@ -83,7 +83,7 @@ vi.mock('@/api', () => ({
     query: userQuery,
     getStats: userGetStats,
     getDashboardModels: userGetDashboardModels,
-    getDashboardSnapshotV2: userGetDashboardSnapshotV2,
+    getDashboardSnapshot: userGetDashboardSnapshot,
   },
   keysAPI: {
     list: userKeysList,
@@ -100,7 +100,7 @@ vi.mock('@/api/admin', () => ({
       getStats: adminGetStats,
     },
     dashboard: {
-      getSnapshotV2: adminGetSnapshotV2,
+      getSnapshot: adminGetSnapshot,
       getModelStats: adminGetModelStats,
     },
     users: {
@@ -223,7 +223,7 @@ describe('usage reasoning effort page display', () => {
     userQuery.mockReset().mockResolvedValue({ items: [userMappedLog], total: 1, pages: 1 })
     userGetStats.mockReset().mockResolvedValue(emptyStats)
     userGetDashboardModels.mockReset().mockResolvedValue({ models: [], start_date: '2026-08-25', end_date: '2026-08-25' })
-    userGetDashboardSnapshotV2.mockReset().mockResolvedValue({
+    userGetDashboardSnapshot.mockReset().mockResolvedValue({
       generated_at: '2026-08-25T00:00:00Z',
       start_date: '2026-08-25',
       end_date: '2026-08-25',
@@ -236,7 +236,7 @@ describe('usage reasoning effort page display', () => {
 
     adminList.mockReset().mockResolvedValue({ items: [adminMappedLog], total: 1, pages: 1 })
     adminGetStats.mockReset().mockResolvedValue(emptyStats)
-    adminGetSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+    adminGetSnapshot.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
     adminGetModelStats.mockReset().mockResolvedValue({ models: [] })
     adminGetById.mockReset().mockResolvedValue({ id: 7, email: 'liu.jialin@code-dance.com' })
     listErrorLogs.mockReset().mockResolvedValue({ items: [], total: 0 })

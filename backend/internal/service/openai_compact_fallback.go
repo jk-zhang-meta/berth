@@ -31,7 +31,7 @@ func asOpenAICompactFallbackSignal(err error) (*openAICompactFallbackSignal, boo
 }
 
 func isExplicitOpenAICompactContext(c *gin.Context) bool {
-	return isOpenAIResponsesCompactPath(c) || isOpenAINativeCompactionV2(c)
+	return isOpenAIResponsesCompactPath(c) || isOpenAINativeCompaction(c)
 }
 
 func newOpenAICompactFallbackSignal(c *gin.Context, payload []byte, message string) error {

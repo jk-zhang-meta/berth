@@ -634,7 +634,7 @@ async function refreshCoreSnapshotWithCancel(fetchSeq: number, signal: AbortSign
   loadingTrend.value = true
   loadingErrorTrend.value = true
   try {
-    const data = await opsAPI.getDashboardSnapshotV2(buildApiParams(), { signal })
+    const data = await opsAPI.getDashboardSnapshot(buildApiParams(), { signal })
     if (fetchSeq !== dashboardFetchSeq) return
     overview.value = data.overview
     throughputTrend.value = data.throughput_trend

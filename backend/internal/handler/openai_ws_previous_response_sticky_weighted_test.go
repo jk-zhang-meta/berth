@@ -111,7 +111,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 	cfg.Gateway.OpenAIWS.Enabled = true
 	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
-	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.ModeRouterEnabled = true
 	cfg.Gateway.OpenAIWS.LBTopK = 1
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3

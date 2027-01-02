@@ -56,11 +56,11 @@ type GeminiUsageTotals struct {
 
 const geminiQuotaCacheTTL = time.Minute
 
-type geminiQuotaOverridesV1 struct {
+type geminiQuotaTierOverrides struct {
 	Tiers map[string]config.GeminiTierQuotaConfig `json:"tiers"`
 }
 
-type geminiQuotaOverridesV2 struct {
+type geminiQuotaRulesOverrides struct {
 	QuotaRules map[string]geminiQuotaRuleOverride `json:"quota_rules"`
 }
 
@@ -111,15 +111,15 @@ func (s *GeminiQuotaService) Policy(ctx context.Context) *GeminiQuotaPolicy {
 		policy.ApplyOverrides(s.cfg.Gemini.Quota.Tiers)
 		if strings.TrimSpace(s.cfg.Gemini.Quota.Policy) != "" {
 			raw := []byte(s.cfg.Gemini.Quota.Policy)
-			var overridesV2 geminiQuotaOverridesV2
-			if err := json.Unmarshal(raw, &overridesV2); err == nil && len(overridesV2.QuotaRules) > 0 {
-				policy.ApplyQuotaRulesOverrides(overridesV2.QuotaRules)
+			var rulesOverrides geminiQuotaRulesOverrides
+			if err := json.Unmarshal(raw, &rulesOverrides); err == nil && len(rulesOverrides.QuotaRules) > 0 {
+				policy.ApplyQuotaRulesOverrides(rulesOverrides.QuotaRules)
 			} else {
-				var overridesV1 geminiQuotaOverridesV1
-				if err := json.Unmarshal(raw, &overridesV1); err != nil {
+				var tierOverrides geminiQuotaTierOverrides
+				if err := json.Unmarshal(raw, &tierOverrides); err != nil {
 					log.Printf("gemini quota: parse config policy failed: %v", err)
 				} else {
-					policy.ApplyOverrides(overridesV1.Tiers)
+					policy.ApplyOverrides(tierOverrides.Tiers)
 				}
 			}
 		}
@@ -131,15 +131,15 @@ func (s *GeminiQuotaService) Policy(ctx context.Context) *GeminiQuotaPolicy {
 			log.Printf("gemini quota: load setting failed: %v", err)
 		} else if strings.TrimSpace(value) != "" {
 			raw := []byte(value)
-			var overridesV2 geminiQuotaOverridesV2
-			if err := json.Unmarshal(raw, &overridesV2); err == nil && len(overridesV2.QuotaRules) > 0 {
-				policy.ApplyQuotaRulesOverrides(overridesV2.QuotaRules)
+			var rulesOverrides geminiQuotaRulesOverrides
+			if err := json.Unmarshal(raw, &rulesOverrides); err == nil && len(rulesOverrides.QuotaRules) > 0 {
+				policy.ApplyQuotaRulesOverrides(rulesOverrides.QuotaRules)
 			} else {
-				var overridesV1 geminiQuotaOverridesV1
-				if err := json.Unmarshal(raw, &overridesV1); err != nil {
+				var tierOverrides geminiQuotaTierOverrides
+				if err := json.Unmarshal(raw, &tierOverrides); err != nil {
 					log.Printf("gemini quota: parse setting failed: %v", err)
 				} else {
-					policy.ApplyOverrides(overridesV1.Tiers)
+					policy.ApplyOverrides(tierOverrides.Tiers)
 				}
 			}
 		}

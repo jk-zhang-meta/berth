@@ -1362,7 +1362,7 @@ func TestOpenAIWSConnPool_EffectiveMaxConnsByAccount_ModeRouterV2(t *testing.T) 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.ModeRouterEnabled = true
 			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 8
 			cfg.Gateway.OpenAIWS.DynamicMaxConnsByAccountConcurrencyEnabled = tt.dynamic
 			cfg.Gateway.OpenAIWS.OAuthMaxConnsFactor = 1
@@ -1391,7 +1391,7 @@ func TestOpenAIWSConnPool_AcquireRetainedSessionsUsesScaledCapacity(t *testing.T
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = mode.v2
+			cfg.Gateway.OpenAIWS.ModeRouterEnabled = mode.v2
 			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 3
 			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 3
 			cfg.Gateway.OpenAIWS.PoolTargetUtilization = 1
@@ -1431,7 +1431,7 @@ func TestOpenAIWSConnPool_AcquireRetainedSessionsUsesScaledCapacity(t *testing.T
 
 func TestOpenAIWSConnPool_AcquireRejectsWhenEffectiveMaxConnsIsZero(t *testing.T) {
 	cfg := &config.Config{}
-	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.ModeRouterEnabled = true
 	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 8
 	pool := newOpenAIWSConnPool(cfg)
 

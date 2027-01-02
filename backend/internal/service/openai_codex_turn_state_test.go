@@ -264,24 +264,24 @@ func TestWriteOpenAIPassthroughResponseHeaders_RelaysReasoningIncluded(t *testin
 	require.Equal(t, "1", dst.Get("X-Reasoning-Included"))
 }
 
-func TestEnsureOpenAIRemoteCompactionV2BetaFeature(t *testing.T) {
+func TestEnsureOpenAIRemoteCompactionBetaFeature(t *testing.T) {
 	t.Run("absent_sets_feature", func(t *testing.T) {
 		h := http.Header{}
-		ensureOpenAIRemoteCompactionV2BetaFeature(h)
+		ensureOpenAIRemoteCompactionBetaFeature(h)
 		require.Equal(t, "remote_compaction_v2", h.Get("x-codex-beta-features"))
 	})
 
 	t.Run("present_unchanged", func(t *testing.T) {
 		h := http.Header{}
 		h.Set("x-codex-beta-features", "responses_websockets_v2, remote_compaction_v2")
-		ensureOpenAIRemoteCompactionV2BetaFeature(h)
+		ensureOpenAIRemoteCompactionBetaFeature(h)
 		require.Equal(t, "responses_websockets_v2, remote_compaction_v2", h.Get("x-codex-beta-features"))
 	})
 
 	t.Run("other_tokens_merged", func(t *testing.T) {
 		h := http.Header{}
 		h.Set("x-codex-beta-features", "responses_websockets_v2")
-		ensureOpenAIRemoteCompactionV2BetaFeature(h)
+		ensureOpenAIRemoteCompactionBetaFeature(h)
 		require.Equal(t, "responses_websockets_v2,remote_compaction_v2", h.Get("x-codex-beta-features"))
 	})
 
@@ -289,7 +289,7 @@ func TestEnsureOpenAIRemoteCompactionV2BetaFeature(t *testing.T) {
 		h := http.Header{}
 		h.Add("x-codex-beta-features", "feature_a")
 		h.Add("x-codex-beta-features", "feature_b")
-		ensureOpenAIRemoteCompactionV2BetaFeature(h)
+		ensureOpenAIRemoteCompactionBetaFeature(h)
 		require.Equal(t, []string{"feature_a,feature_b,remote_compaction_v2"}, h.Values("x-codex-beta-features"))
 	})
 }
@@ -319,7 +319,7 @@ func TestApplyOpenAICodexBetaFeatures(t *testing.T) {
 
 	t.Run("native_v2_forces_feature_even_when_client_trimmed_it", func(t *testing.T) {
 		c, _ := newTurnStateTestContext(t, 7, "sess-beta")
-		MarkOpenAINativeCompactionV2(c)
+		MarkOpenAINativeCompaction(c)
 		h := http.Header{}
 		h.Set("x-codex-beta-features", "some_other_feature")
 		applyOpenAICodexBetaFeatures(c, oauthAccount, h)
@@ -330,7 +330,7 @@ func TestApplyOpenAICodexBetaFeatures(t *testing.T) {
 
 	t.Run("native_v2_applies_to_non_oauth_too", func(t *testing.T) {
 		c, _ := newTurnStateTestContext(t, 7, "sess-beta")
-		MarkOpenAINativeCompactionV2(c)
+		MarkOpenAINativeCompaction(c)
 		h := http.Header{}
 		applyOpenAICodexBetaFeatures(c, apiKeyAccount, h)
 		require.Equal(t, "remote_compaction_v2", h.Get("x-codex-beta-features"))

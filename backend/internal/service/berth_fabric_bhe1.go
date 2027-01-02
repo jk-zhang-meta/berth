@@ -187,9 +187,9 @@ func (b *BerthFabricBHE1Bridge) Start(parentCtx context.Context) error {
 	b.cancel = cancel
 
 	if err := b.syncRegistration(ctx); err != nil {
-		log.Printf("Berth-v2: initial HarborFabric %s registration deferred (will retry): %v", b.cfg.ServiceTag, err)
+		log.Printf("Berth: initial HarborFabric %s registration deferred (will retry): %v", b.cfg.ServiceTag, err)
 	} else {
-		log.Printf("Berth-v2: registered HarborFabric %s -> %s (listening on %s -> upstream %s)",
+		log.Printf("Berth: registered HarborFabric %s -> %s (listening on %s -> upstream %s)",
 			b.cfg.ServiceTag, b.cfg.RegisterAddr, ln.Addr().String(), b.cfg.UpstreamAddr)
 	}
 
@@ -298,7 +298,7 @@ func (b *BerthFabricBHE1Bridge) handleConn(ctx context.Context, client net.Conn)
 		}, b.nonceGuard, time.Now())
 		lookupCancel()
 		if verifyErr != nil {
-			log.Printf("Berth-v2: rejected BHE1 preface on %s: %v", b.cfg.ServiceTag, verifyErr)
+			log.Printf("Berth: rejected BHE1 preface on %s: %v", b.cfg.ServiceTag, verifyErr)
 			return
 		}
 	} else {
@@ -405,7 +405,7 @@ func (b *BerthFabricBHE1Bridge) renewLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := b.syncRegistration(ctx); err != nil {
-				log.Printf("Berth-v2: HarborFabric %s lease renewal failed (retrying): %v", b.cfg.ServiceTag, err)
+				log.Printf("Berth: HarborFabric %s lease renewal failed (retrying): %v", b.cfg.ServiceTag, err)
 			}
 		}
 	}

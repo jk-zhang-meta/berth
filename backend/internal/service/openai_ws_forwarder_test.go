@@ -61,7 +61,7 @@ func TestIsOpenAIWSTokenEvent_TerminalEventsExcluded(t *testing.T) {
 
 // TestOpenAIWSCyberPolicyMark_ResponseFailed 验证 WS 路径 response.failed cyber_policy 标记逻辑。
 //
-// 全量转发循环（forwardOpenAIWSV2 / sendAndRelay）依赖真实 WebSocket 连接，
+// 全量转发循环（forwardOpenAIWS / sendAndRelay）依赖真实 WebSocket 连接，
 // 无法在单元测试中驱动。本测试通过直接调用转发循环内使用的两个函数
 // detectOpenAICyberPolicy + MarkOpsCyberPolicy，覆盖「从 response.failed 帧
 // 到 gin context 写入」的完整调用序列，等同于循环体内对应代码段的逻辑验证。

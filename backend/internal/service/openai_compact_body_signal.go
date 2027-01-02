@@ -12,17 +12,17 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// openAINativeCompactionV2Key 标记本请求是原生 remote compaction v2
+// openAINativeCompactionKey 标记本请求是原生 remote compaction v2
 // （裸 /responses + stream:true + compaction_trigger），由 handler 在判定后
 // 写入，供上游请求构造时补注协商头。
-const openAINativeCompactionV2Key = "openai_native_compaction_v2"
+const openAINativeCompactionKey = "openai_native_compaction"
 
-const openAIRemoteCompactionV2Feature = "remote_compaction_v2"
+const openAIRemoteCompactionBetaFeature = "remote_compaction_v2"
 
-// MarkOpenAINativeCompactionV2 由 handler 在识别出原生 v2 压缩请求时调用。
-func MarkOpenAINativeCompactionV2(c *gin.Context) {
+// MarkOpenAINativeCompaction 由 handler 在识别出原生 v2 压缩请求时调用。
+func MarkOpenAINativeCompaction(c *gin.Context) {
 	if c != nil {
-		c.Set(openAINativeCompactionV2Key, true)
+		c.Set(openAINativeCompactionKey, true)
 	}
 }
 
@@ -170,27 +170,27 @@ func compactionTriggerIsLastInputItem(body []byte) bool {
 	return last.IsObject() && last.Get("type").String() == "compaction_trigger"
 }
 
-func isOpenAINativeCompactionV2(c *gin.Context) bool {
+func isOpenAINativeCompaction(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
-	return c.GetBool(openAINativeCompactionV2Key)
+	return c.GetBool(openAINativeCompactionKey)
 }
 
-// IsOpenAINativeCompactionV2 reports whether the handler identified this
+// IsOpenAINativeCompaction reports whether the handler identified this
 // request as the native remote compaction v2 wire. It exposes only the
 // request-scoped boolean marker; no request payload is retained.
-func IsOpenAINativeCompactionV2(c *gin.Context) bool {
-	return isOpenAINativeCompactionV2(c)
+func IsOpenAINativeCompaction(c *gin.Context) bool {
+	return isOpenAINativeCompaction(c)
 }
 
-// ensureOpenAIRemoteCompactionV2BetaFeature 确保出站 x-codex-beta-features
+// ensureOpenAIRemoteCompactionBetaFeature 确保出站 x-codex-beta-features
 // 头包含 remote_compaction_v2。真实 Codex 发送 compaction_trigger 时总会同时
 // 携带该协商头（codex-rs build_model_client_beta_features_header 对该 feature
 // 特判 advertise）；上游或下游网关链剥掉它后，请求会在依赖该头做门控的
 // 环节被降级（#5586）。这里在原生 v2 请求出站前补齐，使线型与真实 Codex
 // 一致。已存在时保持原样，不重复追加。
-func ensureOpenAIRemoteCompactionV2BetaFeature(h http.Header) {
+func ensureOpenAIRemoteCompactionBetaFeature(h http.Header) {
 	if h == nil {
 		return
 	}
@@ -201,13 +201,13 @@ func ensureOpenAIRemoteCompactionV2BetaFeature(h http.Header) {
 			if token == "" {
 				continue
 			}
-			if token == openAIRemoteCompactionV2Feature {
+			if token == openAIRemoteCompactionBetaFeature {
 				return
 			}
 			tokens = append(tokens, token)
 		}
 	}
-	tokens = append(tokens, openAIRemoteCompactionV2Feature)
+	tokens = append(tokens, openAIRemoteCompactionBetaFeature)
 	h.Set("x-codex-beta-features", strings.Join(tokens, ","))
 }
 
@@ -252,8 +252,8 @@ func applyOpenAICodexBetaFeatures(c *gin.Context, account *Account, h http.Heade
 	if h == nil {
 		return
 	}
-	if isOpenAINativeCompactionV2(c) {
-		ensureOpenAIRemoteCompactionV2BetaFeature(h)
+	if isOpenAINativeCompaction(c) {
+		ensureOpenAIRemoteCompactionBetaFeature(h)
 		return
 	}
 	if account == nil || !account.IsOpenAIOAuthLike() {
@@ -262,7 +262,7 @@ func applyOpenAICodexBetaFeatures(c *gin.Context, account *Account, h http.Heade
 	if hasOpenAICodexBetaFeaturesHeader(h) {
 		return
 	}
-	h.Set("x-codex-beta-features", openAIRemoteCompactionV2Feature)
+	h.Set("x-codex-beta-features", openAIRemoteCompactionBetaFeature)
 }
 
 // HasCompactionTriggerInInput detects an input item with

@@ -4,7 +4,7 @@ import { defineComponent, ref } from 'vue'
 
 import UsageView from '../UsageView.vue'
 
-const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery, aoaToSheet, sheetAddAoa, saveAs, xlsxWrite } = vi.hoisted(() => {
+const { list, exportList, getStats, getSnapshot, getById, getModelStats, listErrorLogs, routeQuery, aoaToSheet, sheetAddAoa, saveAs, xlsxWrite } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -15,7 +15,7 @@ const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listE
     list: vi.fn(),
 		exportList: vi.fn(),
     getStats: vi.fn(),
-    getSnapshotV2: vi.fn(),
+    getSnapshot: vi.fn(),
     getById: vi.fn(),
     getModelStats: vi.fn(),
     listErrorLogs: vi.fn(),
@@ -58,7 +58,7 @@ vi.mock('@/api/admin', () => ({
       getStats,
     },
     dashboard: {
-      getSnapshotV2,
+      getSnapshot,
       getModelStats,
     },
     users: {
@@ -192,7 +192,7 @@ describe('admin UsageView route filters', () => {
       total_actual_cost: 0,
       average_duration_ms: 0,
     })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+    getSnapshot.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
     getModelStats.mockReset().mockResolvedValue({ models: [] })
     getById.mockReset()
   })
@@ -288,7 +288,7 @@ describe('admin UsageView native compaction filter', () => {
       total_actual_cost: 0,
       average_duration_ms: 0,
     })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+    getSnapshot.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
     getModelStats.mockReset().mockResolvedValue({ models: [] })
   })
 
@@ -304,7 +304,7 @@ describe('admin UsageView native compaction filter', () => {
     list.mockClear()
     getStats.mockClear()
     getModelStats.mockClear()
-    getSnapshotV2.mockClear()
+    getSnapshot.mockClear()
 
     ;(wrapper.vm as any).filters.native_compaction_v2 = true
     ;(wrapper.vm as any).applyFilters()
@@ -317,12 +317,12 @@ describe('admin UsageView native compaction filter', () => {
     )
     expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
     expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
+    expect(getSnapshot).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
 
     list.mockClear()
     getStats.mockClear()
     getModelStats.mockClear()
-    getSnapshotV2.mockClear()
+    getSnapshot.mockClear()
 
     ;(wrapper.vm as any).resetFilters()
     await flushPromises()
@@ -335,7 +335,7 @@ describe('admin UsageView native compaction filter', () => {
     )
     expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
     expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
+    expect(getSnapshot).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
   })
 })
 
@@ -344,7 +344,7 @@ describe('admin UsageView distribution metric toggles', () => {
     vi.useFakeTimers()
     list.mockReset()
     getStats.mockReset()
-    getSnapshotV2.mockReset()
+    getSnapshot.mockReset()
     getById.mockReset()
     getModelStats.mockReset()
 
@@ -363,7 +363,7 @@ describe('admin UsageView distribution metric toggles', () => {
       total_actual_cost: 0,
       average_duration_ms: 0,
     })
-    getSnapshotV2.mockResolvedValue({
+    getSnapshot.mockResolvedValue({
       trend: [],
       models: [],
       groups: [],
@@ -432,10 +432,10 @@ describe('admin UsageView distribution metric toggles', () => {
     vi.advanceTimersByTime(120)
     await flushPromises()
 
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshot).toHaveBeenCalledTimes(1)
     const now = new Date()
     const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000)
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
+    expect(getSnapshot).toHaveBeenCalledWith(expect.objectContaining({
       start_date: formatLocalDate(yesterday),
       end_date: formatLocalDate(now),
       granularity: 'hour'
@@ -452,14 +452,14 @@ describe('admin UsageView distribution metric toggles', () => {
 
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('tokens')
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshot).toHaveBeenCalledTimes(1)
 
     await groupChart.find('.switch-metric').trigger('click')
     await flushPromises()
 
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('actual_cost')
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshot).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -473,7 +473,7 @@ describe('admin UsageView request ID column visibility', () => {
       total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
       total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
     })
-    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+    getSnapshot.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
     getModelStats.mockReset().mockResolvedValue({ models: [] })
   })
 
@@ -613,7 +613,7 @@ describe('admin UsageView handleUserClick', () => {
     vi.useFakeTimers()
     list.mockReset()
     getStats.mockReset()
-    getSnapshotV2.mockReset()
+    getSnapshot.mockReset()
     getById.mockReset()
 
     list.mockResolvedValue({ items: [], total: 0, pages: 0 })
@@ -621,7 +621,7 @@ describe('admin UsageView handleUserClick', () => {
       total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
       total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
     })
-    getSnapshotV2.mockResolvedValue({ trend: [], models: [], groups: [] })
+    getSnapshot.mockResolvedValue({ trend: [], models: [], groups: [] })
   })
 
   afterEach(() => {
@@ -670,7 +670,7 @@ describe('admin UsageView errors tab filter forwarding', () => {
     vi.useFakeTimers()
     list.mockReset()
     getStats.mockReset()
-    getSnapshotV2.mockReset()
+    getSnapshot.mockReset()
     getModelStats.mockReset()
     listErrorLogs.mockReset()
 
@@ -679,7 +679,7 @@ describe('admin UsageView errors tab filter forwarding', () => {
       total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
       total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
     })
-    getSnapshotV2.mockResolvedValue({ trend: [], models: [], groups: [] })
+    getSnapshot.mockResolvedValue({ trend: [], models: [], groups: [] })
     getModelStats.mockResolvedValue({ models: [] })
     listErrorLogs.mockResolvedValue({ items: [], total: 0, pages: 0 })
   })
@@ -728,7 +728,7 @@ describe('admin UsageView ranking tab', () => {
     vi.useFakeTimers()
     list.mockReset()
     getStats.mockReset()
-    getSnapshotV2.mockReset()
+    getSnapshot.mockReset()
     getModelStats.mockReset()
 
     list.mockResolvedValue({ items: [], total: 0, pages: 0 })
@@ -736,7 +736,7 @@ describe('admin UsageView ranking tab', () => {
       total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
       total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
     })
-    getSnapshotV2.mockResolvedValue({ trend: [], models: [], groups: [] })
+    getSnapshot.mockResolvedValue({ trend: [], models: [], groups: [] })
     getModelStats.mockResolvedValue({ models: [] })
   })
 
@@ -805,7 +805,7 @@ describe('admin UsageView Excel export', () => {
 			total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
 			total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
 		})
-		getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+		getSnapshot.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
 		getModelStats.mockReset().mockResolvedValue({ models: [] })
 		aoaToSheet.mockClear()
 		sheetAddAoa.mockClear()

@@ -125,7 +125,7 @@ func provideCleanup(
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
 	channelMonitorRunner *service.ChannelMonitorRunner,
-	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
+	channelMonitorPassiveAggregator *service.ChannelMonitorPassiveAggregator,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
@@ -382,9 +382,9 @@ func provideCleanup(
 				}
 				return nil
 			}},
-			{"ChannelMonitorV2Aggregator", func() error {
-				if channelMonitorV2Aggregator != nil {
-					channelMonitorV2Aggregator.Stop()
+			{"ChannelMonitorPassiveAggregator", func() error {
+				if channelMonitorPassiveAggregator != nil {
+					channelMonitorPassiveAggregator.Stop()
 				}
 				return nil
 			}},

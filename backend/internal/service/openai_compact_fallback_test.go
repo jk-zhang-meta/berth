@@ -46,7 +46,7 @@ func TestPrepareOpenAICompactFallbackRetryPreservesNativeTriggerAndContext(t *te
 	gin.SetMode(gin.TestMode)
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-5.4"}}}
 	c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 	body := []byte(`{"model":"gpt-5.5","stream":true,"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
 	errorBody := []byte(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)
 	pathBefore := openAIResponsesRequestPathSuffix(c)
@@ -59,7 +59,7 @@ func TestPrepareOpenAICompactFallbackRetryPreservesNativeTriggerAndContext(t *te
 	require.Equal(t, "gpt-5.4", fallbackModel)
 	require.Equal(t, "gpt-5.4", gjson.GetBytes(retryBody, "model").String())
 	require.True(t, HasCompactionTriggerInInput(retryBody))
-	require.True(t, isOpenAINativeCompactionV2(c))
+	require.True(t, isOpenAINativeCompaction(c))
 	require.Equal(t, pathBefore, openAIResponsesRequestPathSuffix(c))
 }
 
@@ -183,7 +183,7 @@ func TestOpenAIGatewayForwardRetriesExplicitNativeCompactHTTPFailureOnce(t *test
 	c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{
@@ -257,7 +257,7 @@ func TestOpenAIGatewayForwardNonStreamCompactRetryRecordsAttemptWithManagedProxy
 	c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{
@@ -305,7 +305,7 @@ func TestOpenAIGatewayForwardCompactFailoverEventCarriesManagedProxy(t *testing.
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	contextFailed := "event: response.failed\n" +
 		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"context window exceeded"}}}` + "\n\n"
@@ -347,7 +347,7 @@ func TestOpenAIGatewayForwardRetriesExplicitNativeCompactSSEFailureBeforeOutput(
 	c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{
@@ -391,7 +391,7 @@ func TestOpenAIGatewayForwardRetriesStreamingCompactFailureBeforeOutput(t *testi
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	failed := "event: response.failed\n" +
 		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"context window exceeded"}}}` + "\n\n"
@@ -429,7 +429,7 @@ func TestOpenAIGatewayForwardDoesNotRecurseWhenCompactFallbackAlsoFails(t *testi
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	failed := "event: response.failed\n" +
 		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"model_not_found","message":"model not found"}}}` + "\n\n"
@@ -482,7 +482,7 @@ func TestOpenAIPassthroughCompactFallbackSecondStreamFailureUsesStandardErrorPat
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 
 	failed := "event: response.failed\n" +
 		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"context window exceeded"}}}` + "\n\n"

@@ -2371,7 +2371,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	req.Header.Set("Content-Type", "application/json")
 	// v2 探测是流式请求；同时补注协商头，与真实 codex 出站线型一致。
 	req.Header.Set("Accept", "text/event-stream")
-	ensureOpenAIRemoteCompactionV2BetaFeature(req.Header)
+	ensureOpenAIRemoteCompactionBetaFeature(req.Header)
 	if credentialAccount.IsOpenAIAgentIdentity() {
 		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {

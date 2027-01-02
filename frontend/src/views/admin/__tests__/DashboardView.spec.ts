@@ -5,8 +5,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import type { DashboardStats } from '@/types'
 import DashboardView from '../DashboardView.vue'
 
-const { getSnapshotV2, getUserUsageTrend, getUserSpendingRanking } = vi.hoisted(() => ({
-  getSnapshotV2: vi.fn(),
+const { getSnapshot, getUserUsageTrend, getUserSpendingRanking } = vi.hoisted(() => ({
+  getSnapshot: vi.fn(),
   getUserUsageTrend: vi.fn(),
   getUserSpendingRanking: vi.fn()
 }))
@@ -18,7 +18,7 @@ vi.mock('vue-chartjs', () => ({
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     dashboard: {
-      getSnapshotV2,
+      getSnapshot,
       getUserUsageTrend,
       getUserSpendingRanking
     }
@@ -94,11 +94,11 @@ describe('admin DashboardView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
 
-    getSnapshotV2.mockReset()
+    getSnapshot.mockReset()
     getUserUsageTrend.mockReset()
     getUserSpendingRanking.mockReset()
 
-    getSnapshotV2.mockResolvedValue({
+    getSnapshot.mockResolvedValue({
       stats: createDashboardStats(),
       trend: [],
       models: []
@@ -164,8 +164,8 @@ describe('admin DashboardView', () => {
     const now = new Date()
     const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000)
 
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
+    expect(getSnapshot).toHaveBeenCalledTimes(1)
+    expect(getSnapshot).toHaveBeenCalledWith(expect.objectContaining({
       start_date: formatLocalDate(yesterday),
       end_date: formatLocalDate(now),
       granularity: 'hour'

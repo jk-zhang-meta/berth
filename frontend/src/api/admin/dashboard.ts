@@ -129,7 +129,7 @@ export interface GroupStatsResponse {
   end_date: string
 }
 
-export interface DashboardSnapshotV2Params extends TrendParams {
+export interface DashboardSnapshotParams extends TrendParams {
   include_stats?: boolean
   include_trend?: boolean
   include_model_stats?: boolean
@@ -138,16 +138,16 @@ export interface DashboardSnapshotV2Params extends TrendParams {
   users_trend_limit?: number
 }
 
-export interface DashboardSnapshotV2Stats extends DashboardStats {
+export interface DashboardSnapshotStats extends DashboardStats {
   uptime: number
 }
 
-export interface DashboardSnapshotV2Response {
+export interface DashboardSnapshotResponse {
   generated_at: string
   start_date: string
   end_date: string
   granularity: string
-  stats?: DashboardSnapshotV2Stats
+  stats?: DashboardSnapshotStats
   trend?: TrendDataPoint[]
   models?: ModelStat[]
   groups?: GroupStat[]
@@ -201,8 +201,8 @@ export async function getUserBreakdown(params: UserBreakdownParams): Promise<Use
 /**
  * Get dashboard snapshot v2 (aggregated response for heavy admin pages).
  */
-export async function getSnapshotV2(params?: DashboardSnapshotV2Params): Promise<DashboardSnapshotV2Response> {
-  const { data } = await apiClient.get<DashboardSnapshotV2Response>('/admin/dashboard/snapshot-v2', {
+export async function getSnapshot(params?: DashboardSnapshotParams): Promise<DashboardSnapshotResponse> {
+  const { data } = await apiClient.get<DashboardSnapshotResponse>('/admin/dashboard/snapshot-v2', {
     params
   })
   return data
@@ -338,7 +338,7 @@ export const dashboardAPI = {
   getUsageTrend,
   getModelStats,
   getGroupStats,
-  getSnapshotV2,
+  getSnapshot,
   getApiKeyUsageTrend,
   getUserUsageTrend,
   getUserSpendingRanking,

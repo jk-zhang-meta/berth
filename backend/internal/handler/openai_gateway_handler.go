@@ -494,11 +494,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	legacyCompact := service.IsOpenAIResponsesCompactPath(c)
-	nativeV2 := isBareOpenAIResponsesPath(c) && isOpenAIRemoteCompactionV2Request(body)
-	if nativeV2 {
+	nativeCompaction := isBareOpenAIResponsesPath(c) && isOpenAIRemoteCompactionRequest(body)
+	if nativeCompaction {
 		// 原生 v2 压缩出站前补注 x-codex-beta-features: remote_compaction_v2，
 		// 与真实 Codex 线型一致（网关链剥头后本级负责恢复，#5586）。
-		service.MarkOpenAINativeCompactionV2(c)
+		service.MarkOpenAINativeCompaction(c)
 	}
 	// body-signal compact：上游 unary 等待期间向下游发 SSE 注释行心跳，防止
 	// 反向代理空闲超时掐断长压缩连接（#3887）。首拍延迟一个心跳间隔，快速
@@ -669,7 +669,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
-	videoRead, videoRelease, videoHandled := h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeV2, requestPlatform)
+	videoRead, videoRelease, videoHandled := h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeCompaction, requestPlatform)
 	if videoRelease != nil {
 		defer videoRelease()
 	}
@@ -757,7 +757,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 仅对 OpenAI 平台生效：Grok 生图走独立的 forwardGrokResponses 路径，不应被过滤。
 	// 复用前置权限与并发阶段在未修改 body 上确认的显式生图意图，避免大 tools 请求重复扫描。
 	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
-	needsResponses := nativeV2 || legacyCompact
+	needsResponses := nativeCompaction || legacyCompact
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
 	requiredTransport := service.OpenAIUpstreamTransportAny
 	if videoRead {
@@ -1131,7 +1131,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					ChannelUsageFields: channelUsageFields,
 					PricingAt:          pricingAt,
 					CyberBlocked:       cyberBlocked,
-					NativeCompactionV2: nativeV2,
+					NativeCompactionV2: nativeCompaction,
 				}); err != nil {
 					logger.L().With(
 						zap.String("component", "handler.openai_gateway.responses"),
@@ -1337,7 +1337,7 @@ func isBareOpenAIResponsesPath(c *gin.Context) bool {
 	}
 }
 
-func isOpenAIRemoteCompactionV2Request(body []byte) bool {
+func isOpenAIRemoteCompactionRequest(body []byte) bool {
 	stream, valid := parseOpenAICompatibleStream(body)
 	return valid && stream && service.HasCompactionTriggerInInput(body)
 }
@@ -1354,7 +1354,7 @@ func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequest(c *gin.Con
 		} else if changed {
 			body = normalized
 		}
-		if isOpenAIRemoteCompactionV2Request(body) {
+		if isOpenAIRemoteCompactionRequest(body) {
 			return body, true
 		}
 		c.Request.URL.Path = strings.TrimRight(c.Request.URL.Path, "/") + "/compact"
@@ -3979,7 +3979,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				sessionID := service.ExtractClientSessionID(c)
 				turnRecordPricingAt := turnPricing.currentOr(turnStart)
 				cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-				nativeV2 := service.HasCompactionTriggerInInput(cyberBlockBody)
+				nativeCompaction := service.HasCompactionTriggerInInput(cyberBlockBody)
 				turnUsageParentCtx := ctx
 				if resHandle := rentalTurnReservation.Swap(nil); resHandle != nil {
 					turnUsageParentCtx = service.WithMarketplaceQuotaReservation(turnUsageParentCtx, resHandle)
@@ -4003,7 +4003,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						QuotaPlatform:      quotaPlatform,
 						SessionID:          sessionID,
 						ChannelUsageFields: turnUsageFields,
-						NativeCompactionV2: nativeV2,
+						NativeCompactionV2: nativeCompaction,
 						PricingAt:          turnRecordPricingAt,
 						CyberBlocked:       cyberBlocked,
 					}); err != nil {
@@ -5353,7 +5353,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 	}
 	// 提前拍成标量，避免在下方 goroutine 内访问 gin.Context。
 	sessionID := service.ExtractClientSessionID(c)
-	nativeCompactionV2 := service.IsOpenAINativeCompactionV2(c)
+	nativeCompactionV2 := service.IsOpenAINativeCompaction(c)
 	upstreamModel := strings.TrimSpace(c.GetString(service.OpsUpstreamModelKey))
 	pricingAt := service.RequestPricingAtFromContext(requestCtx)
 	apiKeyPrefix := ""

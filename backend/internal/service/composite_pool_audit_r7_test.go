@@ -140,7 +140,7 @@ func TestPreviousResponseDBRecheck_ErrAccountNotFoundDeletesBindingInPool(t *tes
 		accountRepo:        r7NotFoundAccountRepo{},
 		schedulerSnapshot:  snapSvc,
 		cache:              cache,
-		cfg:                newOpenAIWSV2TestConfig(),
+		cfg:                newOpenAIWSTestConfig(),
 		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
 		openaiWSStateStore: store,
 	}

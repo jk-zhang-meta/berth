@@ -123,7 +123,7 @@ func RegisterAdminRoutes(
 
 		// 渠道监控
 		registerChannelMonitorRoutes(admin, h, settingService)
-		registerChannelMonitorV2Routes(admin, h, settingService)
+		registerChannelMonitorPassiveRoutes(admin, h, settingService)
 
 		// 风控中心
 		registerContentModerationRoutes(admin, h)
@@ -275,7 +275,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		ops.GET("/system-logs/health", h.Admin.Ops.GetSystemLogIngestionHealth)
 
 		// Dashboard (vNext - raw path for MVP)
-		ops.GET("/dashboard/snapshot-v2", h.Admin.Ops.GetDashboardSnapshotV2)
+		ops.GET("/dashboard/snapshot-v2", h.Admin.Ops.GetDashboardSnapshot)
 		ops.GET("/dashboard/overview", h.Admin.Ops.GetDashboardOverview)
 		ops.GET("/dashboard/throughput-trend", h.Admin.Ops.GetDashboardThroughputTrend)
 		ops.GET("/dashboard/latency-histogram", h.Admin.Ops.GetDashboardLatencyHistogram)
@@ -288,7 +288,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	dashboard := admin.Group("/dashboard")
 	{
-		dashboard.GET("/snapshot-v2", h.Admin.Dashboard.GetSnapshotV2)
+		dashboard.GET("/snapshot-v2", h.Admin.Dashboard.GetSnapshot)
 		dashboard.GET("/stats", h.Admin.Dashboard.GetStats)
 		dashboard.GET("/realtime", h.Admin.Dashboard.GetRealtimeMetrics)
 		dashboard.GET("/trend", h.Admin.Dashboard.GetUsageTrend)
@@ -868,7 +868,7 @@ func registerAffiliateRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerChannelMonitorV2Routes(admin *gin.RouterGroup, h *handler.Handlers, settingService *service.SettingService) {
+func registerChannelMonitorPassiveRoutes(admin *gin.RouterGroup, h *handler.Handlers, settingService *service.SettingService) {
 	// Config GET/PUT: feature enabled only (operators can prepare V2 before flipping mode).
 	// Read/matrix endpoints: require mode=v2 so V1 deployments do not serve passive data.
 	featureGuard := channelMonitorAdminFeatureGuard(settingService)
@@ -879,18 +879,18 @@ func registerChannelMonitorV2Routes(admin *gin.RouterGroup, h *handler.Handlers,
 		config := monitor.Group("")
 		config.Use(featureGuard)
 		{
-			config.GET("/config", h.ChannelMonitorV2.GetConfig)
-			config.PUT("/config", h.ChannelMonitorV2.UpdateConfig)
+			config.GET("/config", h.ChannelMonitorPassive.GetConfig)
+			config.PUT("/config", h.ChannelMonitorPassive.UpdateConfig)
 		}
 		reads := monitor.Group("")
 		reads.Use(modeV2Guard)
 		{
-			reads.GET("/dimensions", h.ChannelMonitorV2.Dimensions)
-			reads.GET("/snapshot", h.ChannelMonitorV2.AdminSnapshot)
-			reads.GET("/models", h.ChannelMonitorV2.AdminModels)
-			reads.GET("/matrix", h.ChannelMonitorV2.AdminMatrix)
-			reads.GET("/errors", h.ChannelMonitorV2.Errors)
-			reads.GET("/users", h.ChannelMonitorV2.AdminUsers)
+			reads.GET("/dimensions", h.ChannelMonitorPassive.Dimensions)
+			reads.GET("/snapshot", h.ChannelMonitorPassive.AdminSnapshot)
+			reads.GET("/models", h.ChannelMonitorPassive.AdminModels)
+			reads.GET("/matrix", h.ChannelMonitorPassive.AdminMatrix)
+			reads.GET("/errors", h.ChannelMonitorPassive.Errors)
+			reads.GET("/users", h.ChannelMonitorPassive.AdminUsers)
 		}
 	}
 }

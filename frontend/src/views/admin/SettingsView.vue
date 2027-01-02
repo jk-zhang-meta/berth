@@ -7173,7 +7173,7 @@
                     "
                     @click="form.channel_monitor_mode = 'v2'"
                   >
-                    {{ t('admin.settings.features.channelMonitor.modeV2') }}
+                    {{ t('admin.settings.features.channelMonitor.modePassive') }}
                   </button>
                   <button
                     type="button"
@@ -7185,14 +7185,14 @@
                     "
                     @click="form.channel_monitor_mode = 'v1'"
                   >
-                    {{ t('admin.settings.features.channelMonitor.modeV1') }}
+                    {{ t('admin.settings.features.channelMonitor.modeProbe') }}
                   </button>
                 </div>
                 <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
                   {{
                     form.channel_monitor_mode === 'v1'
-                      ? t('admin.settings.features.channelMonitor.modeV1Hint')
-                      : t('admin.settings.features.channelMonitor.modeV2Hint')
+                      ? t('admin.settings.features.channelMonitor.modeProbeHint')
+                      : t('admin.settings.features.channelMonitor.modePassiveHint')
                   }}
                 </p>
                 <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">

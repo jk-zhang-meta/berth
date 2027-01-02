@@ -102,13 +102,13 @@ export interface ApiKeyDailyUsageResponse {
   end_date: string
 }
 
-export interface UsageDashboardSnapshotV2Params extends TrendParams {
+export interface UsageDashboardSnapshotParams extends TrendParams {
   include_trend?: boolean
   include_model_stats?: boolean
   include_group_stats?: boolean
 }
 
-export interface UsageDashboardSnapshotV2Response {
+export interface UsageDashboardSnapshotResponse {
   generated_at: string
   start_date: string
   end_date: string
@@ -312,10 +312,10 @@ export async function getMyApiKeyDailyUsage(
   return data
 }
 
-export async function getDashboardSnapshotV2(
-  params?: UsageDashboardSnapshotV2Params
-): Promise<UsageDashboardSnapshotV2Response> {
-  const { data } = await apiClient.get<UsageDashboardSnapshotV2Response>(
+export async function getDashboardSnapshot(
+  params?: UsageDashboardSnapshotParams
+): Promise<UsageDashboardSnapshotResponse> {
+  const { data } = await apiClient.get<UsageDashboardSnapshotResponse>(
     '/usage/dashboard/snapshot-v2',
     { params }
   )
@@ -382,7 +382,7 @@ export const usageAPI = {
   getDashboardTrend,
   getDashboardModels,
   getMyApiKeyDailyUsage,
-  getDashboardSnapshotV2,
+  getDashboardSnapshot,
   getDashboardApiKeysUsage,
   // Error requests
   listMyErrorRequests,

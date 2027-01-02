@@ -517,7 +517,7 @@ const loadChartData = async () => {
   const seq = ++chartReqSeq
   chartsLoading.value = true
   try {
-    const snapshot = await usageAPI.getDashboardSnapshotV2({
+    const snapshot = await usageAPI.getDashboardSnapshot({
       ...normalizedFilters.value,
       granularity: granularity.value,
       include_trend: true,

@@ -214,7 +214,7 @@ export interface OpsErrorDistributionResponse {
   items: OpsErrorDistributionItem[]
 }
 
-export interface OpsDashboardSnapshotV2Response {
+export interface OpsDashboardSnapshotResponse {
   generated_at: string
   overview: OpsDashboardOverview
   throughput_trend: OpsThroughputTrendResponse
@@ -991,7 +991,7 @@ export async function getDashboardOverview(
   return data
 }
 
-export async function getDashboardSnapshotV2(
+export async function getDashboardSnapshot(
   params: {
   time_range?: '5m' | '30m' | '1h' | '6h' | '24h'
   start_time?: string
@@ -1001,8 +1001,8 @@ export async function getDashboardSnapshotV2(
   mode?: OpsQueryMode
   },
   options: OpsRequestOptions = {}
-): Promise<OpsDashboardSnapshotV2Response> {
-  const { data } = await apiClient.get<OpsDashboardSnapshotV2Response>('/admin/ops/dashboard/snapshot-v2', {
+): Promise<OpsDashboardSnapshotResponse> {
+  const { data } = await apiClient.get<OpsDashboardSnapshotResponse>('/admin/ops/dashboard/snapshot-v2', {
     params,
     signal: options.signal
   })
@@ -1319,7 +1319,7 @@ async function updateMetricThresholds(thresholds: OpsMetricThresholds): Promise<
 }
 
 export const opsAPI = {
-  getDashboardSnapshotV2,
+  getDashboardSnapshot,
   getDashboardOverview,
   getThroughputTrend,
   getLatencyHistogram,

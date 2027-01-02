@@ -40,7 +40,7 @@ func TestProfitControl_PreviousResponseStickyVetoKeepsBinding(t *testing.T) {
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{expensive}},
 		cache:              cache,
-		cfg:                newOpenAIWSV2TestConfig(),
+		cfg:                newOpenAIWSTestConfig(),
 		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
 		openaiWSStateStore: store,
 	}

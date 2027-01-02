@@ -268,7 +268,7 @@ func TestOpenAIWSIngressSessionPreemptionRespectsResolvedMode(t *testing.T) {
 	}
 	firstMessage := []byte(`{"type":"response.create","prompt_cache_key":"session-1","input":"hello"}`)
 	cfg := &config.Config{}
-	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.ModeRouterEnabled = true
 	cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeCtxPool
 	svc := &OpenAIGatewayService{cfg: cfg}
 
@@ -336,7 +336,7 @@ func TestOpenAIWSHTTPBridgeSessionPreemptionEligibility(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = tt.routerEnabled
+			cfg.Gateway.OpenAIWS.ModeRouterEnabled = tt.routerEnabled
 			cfg.Gateway.OpenAIWS.IngressModeDefault = tt.defaultMode
 			cache := &openAIWSSessionPreemptCacheStub{}
 			svc := &OpenAIGatewayService{cfg: cfg, cache: cache}

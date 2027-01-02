@@ -25,7 +25,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_Hit(t *testing.T
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
@@ -66,7 +66,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_QuotaAutoPausedM
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 		cache:              cache,
@@ -106,7 +106,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_RateLimitedMiss(
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 		cache:              cache,
@@ -154,7 +154,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_DBRuntimeRecheck
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	snapshotCache := &openAISnapshotCacheStub{
 		accountsByID: map[int64]*Account{dbAccount.ID: staleAccount},
 	}
@@ -193,7 +193,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_Excluded(t *test
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 		cache:              cache,
@@ -226,7 +226,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_APIKeyForceHTTPH
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 		cache:              cache,
@@ -267,7 +267,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_OAuthForceHTTPIg
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 		cache:              cache,
-		cfg:                newOpenAIWSV2TestConfig(),
+		cfg:                newOpenAIWSTestConfig(),
 		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
 		openaiWSStateStore: store,
 	}
@@ -311,7 +311,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(
 
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 2
 	cfg.Gateway.Scheduling.StickySessionWaitTimeout = 30 * time.Second
 
@@ -364,7 +364,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CapabilityMismat
 	}
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	svc := &OpenAIGatewayService{
 		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 		cache:              cache,
@@ -391,7 +391,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CapabilityMismat
 	require.Equal(t, account.ID, boundAccountID)
 }
 
-func newOpenAIWSV2TestConfig() *config.Config {
+func newOpenAIWSTestConfig() *config.Config {
 	cfg := &config.Config{}
 	cfg.Gateway.OpenAIWS.Enabled = true
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true

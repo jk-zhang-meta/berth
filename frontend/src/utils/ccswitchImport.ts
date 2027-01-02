@@ -24,7 +24,7 @@ export interface CcSwitchImportDeeplinkInput {
 /**
  * Balance query CC Switch runs against the imported provider. CC Switch fills
  * `{{baseUrl}}` with the provider's base URL as stored — Grok imports carry a
- * trailing `/v1` (see `withV1Endpoint`), Codex and Claude ones do not, and users
+ * trailing `/v1` (see `withOpenAIBasePath`), Codex and Claude ones do not, and users
  * may edit it either way afterwards — then evaluates the script, so the URL
  * strips an existing `/v1` instead of blindly appending one (`/v1/v1/usage`
  * is a 404 and CC Switch shows "query failed").
@@ -46,7 +46,7 @@ export const CC_SWITCH_USAGE_SCRIPT = `({
     }
   })`
 
-function withV1Endpoint(baseUrl: string): string {
+function withOpenAIBasePath(baseUrl: string): string {
   const normalizedBaseUrl = baseUrl.replace(/\/+$/, '')
   return normalizedBaseUrl.endsWith('/v1') ? normalizedBaseUrl : `${normalizedBaseUrl}/v1`
 }
@@ -102,7 +102,7 @@ export function resolveCcSwitchImportConfig(
     case 'grok':
       return {
         app: 'grokbuild',
-        endpoint: withV1Endpoint(baseUrl),
+        endpoint: withOpenAIBasePath(baseUrl),
         model: GROK_CC_SWITCH_MODEL
       }
     default:

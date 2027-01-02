@@ -126,7 +126,7 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 		},
 	}
 
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 
@@ -196,7 +196,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 		},
 	}
 
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 
@@ -249,7 +249,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake502RecordsModelTransient(t *t
 	}))
 	defer server.Close()
 
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	account := Account{
@@ -288,7 +288,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake502RecordsModelTransient(t *t
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageLimitPersistsRateLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1

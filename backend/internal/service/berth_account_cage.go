@@ -2086,7 +2086,7 @@ func (s *BerthAccountCageService) syncCredentialVersionForAccount(
 	if shouldReopen {
 		reconcileBeforeReturn = false
 		if _, gateErr := s.LiveGate(lockedCageID).ReopenQuarantinedWithReasonPrefixUntil(oauthRefreshQuarantineErrorPrefix, leaseUntil); gateErr != nil {
-			log.Printf("Warning: berth-v2 live gate reopen skipped for cage=%d account=%d: %v", lockedCageID, accountID, gateErr)
+			log.Printf("Warning: berth live gate reopen skipped for cage=%d account=%d: %v", lockedCageID, accountID, gateErr)
 		}
 	}
 	return syncSeq, true, nil
@@ -2110,7 +2110,7 @@ func (s *BerthAccountCageService) BackfillMissingCages(ctx context.Context) (int
 		   AND c.landing_binding_mode = 'exclusive_1to1'
 		   AND p.deleted_at IS NULL
 		   AND COALESCE(p.max_accounts, 0) <> 1`); alignErr != nil {
-		log.Printf("Warning: berth-v2 align shared_capped cages failed: %v", alignErr)
+		log.Printf("Warning: berth align shared_capped cages failed: %v", alignErr)
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT a.id, a.platform, a.proxy_id
@@ -2149,13 +2149,13 @@ func (s *BerthAccountCageService) BackfillMissingCages(ctx context.Context) (int
 	created := 0
 	for _, item := range pending {
 		if c, cErr := s.EnsureCageForAccount(ctx, item.accountID, item.platform, item.proxyID); cErr != nil {
-			log.Printf("Warning: berth-v2 cage backfill skipped account=%d proxy=%d: %v", item.accountID, item.proxyID, cErr)
+			log.Printf("Warning: berth cage backfill skipped account=%d proxy=%d: %v", item.accountID, item.proxyID, cErr)
 		} else if c != nil {
 			created++
 		}
 	}
 	if _, syncErr := s.SyncStaleAppVersions(ctx); syncErr != nil {
-		log.Printf("Warning: berth-v2 sync stale cage app versions failed: %v", syncErr)
+		log.Printf("Warning: berth sync stale cage app versions failed: %v", syncErr)
 	}
 	return created, nil
 }
@@ -2392,7 +2392,7 @@ func (s *adminServiceImpl) syncAccountCageCredentialVersion(
 			// Safe to ignore: monotonic last_cred_sync_seq prevents double
 			// increments on retry, and OAuthReauthSeq <= lastSyncSeq ensures
 			// consumed OAuth reopen intent cannot be replayed by later edits.
-			log.Printf("Warning: berth-v2 clear pending cage cred sync failed for account=%d seq=%d: %v", accountID, appliedSeq, clearErr)
+			log.Printf("Warning: berth clear pending cage cred sync failed for account=%d seq=%d: %v", accountID, appliedSeq, clearErr)
 		}
 	}
 	return nil

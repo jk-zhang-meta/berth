@@ -140,7 +140,7 @@ func RegisterUserRoutes(
 			usage.GET("/dashboard/stats", h.Usage.DashboardStats)
 			usage.GET("/dashboard/trend", h.Usage.DashboardTrend)
 			usage.GET("/dashboard/models", h.Usage.DashboardModels)
-			usage.GET("/dashboard/snapshot-v2", h.Usage.DashboardSnapshotV2)
+			usage.GET("/dashboard/snapshot-v2", h.Usage.DashboardSnapshot)
 			usage.POST("/dashboard/api-keys-usage", h.Usage.DashboardAPIKeysUsage)
 		}
 
@@ -193,12 +193,12 @@ func RegisterUserRoutes(
 		monitorV2.Use(panelRateLimiter.Heavy())
 		monitorV2.Use(channelMonitorModeV2Guard(settingService))
 		{
-			monitorV2.GET("/dimensions", h.ChannelMonitorV2.Dimensions)
-			monitorV2.GET("/snapshot", h.ChannelMonitorV2.Snapshot)
-			monitorV2.GET("/models", h.ChannelMonitorV2.Models)
-			monitorV2.GET("/matrix", h.ChannelMonitorV2.Matrix)
-			monitorV2.GET("/errors", h.ChannelMonitorV2.Errors)
-			monitorV2.GET("/users", h.ChannelMonitorV2.Users)
+			monitorV2.GET("/dimensions", h.ChannelMonitorPassive.Dimensions)
+			monitorV2.GET("/snapshot", h.ChannelMonitorPassive.Snapshot)
+			monitorV2.GET("/models", h.ChannelMonitorPassive.Models)
+			monitorV2.GET("/matrix", h.ChannelMonitorPassive.Matrix)
+			monitorV2.GET("/errors", h.ChannelMonitorPassive.Errors)
+			monitorV2.GET("/users", h.ChannelMonitorPassive.Users)
 		}
 	}
 }

@@ -10,7 +10,7 @@ const {
   query,
   getStats,
   getDashboardModels,
-  getDashboardSnapshotV2,
+  getDashboardSnapshot,
   listMyErrorRequests,
   list,
   getAvailable,
@@ -22,7 +22,7 @@ const {
   query: vi.fn(),
   getStats: vi.fn(),
   getDashboardModels: vi.fn(),
-  getDashboardSnapshotV2: vi.fn(),
+  getDashboardSnapshot: vi.fn(),
   listMyErrorRequests: vi.fn(),
   list: vi.fn(),
   getAvailable: vi.fn(),
@@ -81,7 +81,7 @@ vi.mock('@/api', () => ({
     query,
     getStats,
     getDashboardModels,
-    getDashboardSnapshotV2,
+    getDashboardSnapshot,
     listMyErrorRequests,
   },
   keysAPI: {
@@ -176,7 +176,7 @@ describe('user UsageView', () => {
     query.mockReset()
     getStats.mockReset()
     getDashboardModels.mockReset()
-    getDashboardSnapshotV2.mockReset()
+    getDashboardSnapshot.mockReset()
     listMyErrorRequests.mockReset()
     list.mockReset()
     getAvailable.mockReset()
@@ -204,7 +204,7 @@ describe('user UsageView', () => {
       start_date: '2026-03-08',
       end_date: '2026-03-08',
     })
-    getDashboardSnapshotV2.mockResolvedValue({
+    getDashboardSnapshot.mockResolvedValue({
       generated_at: '2026-03-08T00:00:00Z',
       start_date: '2026-03-08',
       end_date: '2026-03-08',
@@ -278,7 +278,7 @@ describe('user UsageView', () => {
     expect(query).toHaveBeenCalled()
     expect(getStats).toHaveBeenCalled()
     expect(getDashboardModels).toHaveBeenCalled()
-    expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
+    expect(getDashboardSnapshot).toHaveBeenCalledWith(expect.objectContaining({
       include_trend: true,
       include_model_stats: false,
       include_group_stats: true,
@@ -387,7 +387,7 @@ describe('user UsageView', () => {
     query.mockClear()
     getStats.mockClear()
     getDashboardModels.mockClear()
-    getDashboardSnapshotV2.mockClear()
+    getDashboardSnapshot.mockClear()
 
     ;(wrapper.vm as any).filters.native_compaction_v2 = true
     ;(wrapper.vm as any).applyFilters()
@@ -399,12 +399,12 @@ describe('user UsageView', () => {
     )
     expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
     expect(getDashboardModels).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
-    expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
+    expect(getDashboardSnapshot).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
 
     query.mockClear()
     getStats.mockClear()
     getDashboardModels.mockClear()
-    getDashboardSnapshotV2.mockClear()
+    getDashboardSnapshot.mockClear()
 
     ;(wrapper.vm as any).resetFilters()
     await flushPromises()
@@ -416,7 +416,7 @@ describe('user UsageView', () => {
     )
     expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
     expect(getDashboardModels).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
-    expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
+    expect(getDashboardSnapshot).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
   })
 
   it('exports csv with current filters and without admin-only fields', async () => {

@@ -38,7 +38,7 @@ var openAIResponsesNamespaceFieldBytes = []byte(`"namespace"`)
 //
 // 账号开关 openai_responses_flatten_namespaces 为不认识 namespace 的兼容上游保留
 // 退路，打开后恢复旧行为：WSv2 上游原生支持 namespace，且 WS 出口
-// （openai_ws_forwarder_v2）原样转发上游事件、不经 HTTP 回程还原，摊平后的平名
+// （openai_ws_forwarder_relay）原样转发上游事件、不经 HTTP 回程还原，摊平后的平名
 // 无法还原会破坏客户端工具匹配，因此实际走 WSv2 分支的请求仍保持 namespace 原样；
 // 透传账号先于 WSv2 分支经 HTTP 转发返回，仍需摊平。
 func shouldFlattenOpenAIResponsesNamespaces(

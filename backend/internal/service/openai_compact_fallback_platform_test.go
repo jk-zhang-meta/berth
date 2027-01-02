@@ -71,7 +71,7 @@ func deepSeekNativeCompactRequest(t *testing.T) (*gin.Context, []byte) {
 	c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
-	MarkOpenAINativeCompactionV2(c)
+	MarkOpenAINativeCompaction(c)
 	return c, body
 }
 

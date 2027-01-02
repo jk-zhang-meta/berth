@@ -1005,7 +1005,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	wsRetryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			wsAttempts = attempt
-			wsResult, wsErr = s.forwardOpenAIWSV2(
+			wsResult, wsErr = s.forwardOpenAIWS(
 				ctx,
 				c,
 				account,

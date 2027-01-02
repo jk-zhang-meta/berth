@@ -62,7 +62,7 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := newOpenAIWSV2TestConfig()
+			cfg := newOpenAIWSTestConfig()
 			cfg.Security.URLAllowlist.Enabled = false
 			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
@@ -239,7 +239,7 @@ func TestOpenAIWSClientFrameConnWriteFrameStripsSafetyReviewDetails(t *testing.T
 
 func newSafetyReviewForwardV2Service(t *testing.T, events ...string) (*OpenAIGatewayService, *Account) {
 	t.Helper()
-	cfg := newOpenAIWSV2TestConfig()
+	cfg := newOpenAIWSTestConfig()
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0

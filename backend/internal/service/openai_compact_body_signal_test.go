@@ -11,13 +11,13 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestIsOpenAINativeCompactionV2ReadsOnlyRequestMarker(t *testing.T) {
+func TestIsOpenAINativeCompactionReadsOnlyRequestMarker(t *testing.T) {
 	c, _ := gin.CreateTestContext(nil)
-	require.False(t, IsOpenAINativeCompactionV2(c))
+	require.False(t, IsOpenAINativeCompaction(c))
 
-	MarkOpenAINativeCompactionV2(c)
-	require.True(t, IsOpenAINativeCompactionV2(c))
-	require.False(t, IsOpenAINativeCompactionV2(nil))
+	MarkOpenAINativeCompaction(c)
+	require.True(t, IsOpenAINativeCompaction(c))
+	require.False(t, IsOpenAINativeCompaction(nil))
 }
 
 func TestHasCompactionTriggerInInput_DetectsCompactSignal(t *testing.T) {

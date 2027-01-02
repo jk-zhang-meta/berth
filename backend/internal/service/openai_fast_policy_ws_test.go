@@ -820,7 +820,7 @@ func TestPolicyEnforcingFrameConn_SessionUpdateRotatesCapturedModel(t *testing.T
 
 	inner := &fakePassthroughFrameConn{reads: [][]byte{first, rotate, followup}}
 
-	// Replicate the production wiring in openai_ws_v2_passthrough_adapter.go
+	// Replicate the production wiring in openai_ws_passthrough_adapter.go
 	// so capturedSessionModel state is shared across frames.
 	capturedSessionModel := openAIWSPassthroughPolicyModelForFrame(account, first)
 	require.Equal(t, "gpt-4o", capturedSessionModel)
@@ -932,7 +932,7 @@ func TestApplyOpenAIFastPolicyToBody_PassNormalizesFastAlias(t *testing.T) {
 // --- Fix3: passthrough billing must reflect post-filter service_tier ---
 
 // TestPassthroughBilling_PostFilterServiceTier is the fix3 regression. The
-// passthrough adapter (openai_ws_v2_passthrough_adapter.go) now extracts
+// passthrough adapter (openai_ws_passthrough_adapter.go) now extracts
 // requestServiceTier from firstClientMessage AFTER applyOpenAIFastPolicy
 // has rewritten it, so a filter hit preserves a nil outbound tier instead of
 // the user-requested "priority". This test pins the
@@ -1033,8 +1033,8 @@ func TestPassthroughBilling_MultiTurnServiceTierFollowsFilteredFrames(t *testing
 	svc := newOpenAIGatewayServiceWithSettings(t, openAIFastFilterPriorityPolicy())
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 
-	// Mirror the production filter closure (openai_ws_v2_passthrough_adapter.go
-	// proxyResponsesWebSocketV2Passthrough) so this test fails if the
+	// Mirror the production filter closure (openai_ws_passthrough_adapter.go
+	// proxyResponsesWebSocketPassthrough) so this test fails if the
 	// production code drops the per-frame Store.
 	var requestServiceTierPtr atomic.Pointer[string]
 	capturedSessionModel := ""

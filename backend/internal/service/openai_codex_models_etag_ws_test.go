@@ -46,7 +46,7 @@ func runCodexMetadataWSTurn(t *testing.T, passthrough bool, groupID int64, upstr
 	}
 	extra := map[string]any{"responses_websockets_v2_enabled": true}
 	if passthrough {
-		cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+		cfg.Gateway.OpenAIWS.ModeRouterEnabled = true
 		cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeCtxPool
 		svc.openaiWSPassthroughDialer = dialer
 		extra = map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModePassthrough}

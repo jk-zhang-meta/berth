@@ -662,7 +662,7 @@ const loadDashboardSnapshot = async (includeStats: boolean) => {
   }
   chartsLoading.value = true
   try {
-    const response = await adminAPI.dashboard.getSnapshotV2({
+    const response = await adminAPI.dashboard.getSnapshot({
       start_date: startDate.value,
       end_date: endDate.value,
       granularity: granularity.value,

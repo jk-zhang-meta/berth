@@ -20,7 +20,7 @@ func TestSelectAccountByPreviousResponseIDKeepsBindingOnTransientOwnerStateInPoo
 		return &OpenAIGatewayService{
 			accountRepo:        stubOpenAIAccountRepo{accounts: []Account{account}},
 			cache:              cache,
-			cfg:                newOpenAIWSV2TestConfig(),
+			cfg:                newOpenAIWSTestConfig(),
 			concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
 			openaiWSStateStore: store,
 		}, store
